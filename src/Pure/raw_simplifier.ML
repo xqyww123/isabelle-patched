@@ -141,6 +141,8 @@ sig
   val add_loop: string * (Proof.context -> int -> tactic) -> Proof.context -> Proof.context
   val del_loop: string -> Proof.context -> Proof.context
   val mk_solver: string -> (Proof.context -> int -> tactic) -> solver
+  val solver_name: solver -> string
+  val eq_solver: solver * solver -> bool
   val solvers: Proof.context -> solver list * solver list
   val solver: Proof.context -> solver -> int -> tactic
   val set_safe_solver: solver -> Proof.context -> Proof.context
