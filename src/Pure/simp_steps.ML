@@ -19,16 +19,22 @@ open counter of its context.  A step is refused by EXCEEDED when one of them
 has counted its bound; the refused step is still counted once, so that this
 counter has reached its bound (bound + 1), and it refuses every later step
 while it is open.  Without an open counter nothing is counted.
+
+A meter "meter ctxt" is a counter without a bound in front of the open
+counters of ctxt: it counts as they do, refuses nothing, and is never closed.
 *)
 
 signature SIMP_STEPS =
 sig
   exception EXCEEDED
   val limited: int -> (Proof.context -> 'a) -> Proof.context -> 'a option
+  val meter: Proof.context -> Proof.context * (unit -> int)
   val step: Proof.context -> unit
   val charge: int -> Proof.context -> unit
+  val room: Proof.context -> int option
   val count: Proof.context -> int option
   val inherit: Proof.context -> Proof.context -> Proof.context
+  val uncounted: Proof.context -> Proof.context
 end;
 
 structure Simp_Steps: SIMP_STEPS =
@@ -39,13 +45,20 @@ exception EXCEEDED;
 
 (* step counters *)
 
-(*steps < 0: closed; steps = bound + 1: has reached its bound*)
-type counter = {bound: int, steps: int Unsynchronized.ref};
+(*steps < 0: closed; steps = bound + 1: has reached its bound; without a
+  bound: a meter*)
+type counter = {bound: int option, steps: int Unsynchronized.ref};
 
 fun is_open ({steps, ...}: counter) = ! steps >= 0;
-fun has_reached_bound ({bound, steps}: counter) = ! steps > bound;
 
-(*the counters of the enclosing bounded runs, innermost first*)
+(*the steps that a counter takes before it refuses one; negative: it has
+  reached its bound*)
+fun room_of ({bound, steps}: counter) = Option.map (fn b => b - ! steps) bound;
+
+fun has_reached_bound counter =
+  (case room_of counter of SOME n => n < 0 | NONE => false);
+
+(*the counters of the enclosing bounded runs and the meters, innermost first*)
 structure Data = Proof_Data
 (
   type T = counter list;
@@ -54,27 +67,37 @@ structure Data = Proof_Data
 
 val open_counters = filter is_open o Data.get;
 
+(*with a new counter in front of the open ones*)
+fun add_counter counter ctxt = Data.put (counter :: open_counters ctxt) ctxt;
+
 
 (* counting *)
+
+fun least_room counters =
+  (case map_filter room_of counters of
+    [] => NONE
+  | rooms => SOME (foldl1 Int.min rooms));
+
+(*the greatest k that charge takes without EXCEEDED: the steps before the
+  refused one; negative: a counter has reached its bound; NONE: no open
+  counter has a bound, nothing is refused*)
+val room = least_room o open_counters;
 
 (*k steps, up to the first refused one, which counts unless a counter has
   already reached its bound; all open counters change by the same amount*)
 fun charge k ctxt =
-  (case open_counters ctxt of
-    [] => ()
-  | counters =>
-      let
-        (*the steps before the refused one; negative: a counter has reached
-          its bound*)
-        val room =
-          fold (fn {bound, steps} => Integer.min (bound - ! steps)) counters k;
-        fun add n =
-          List.app (fn {steps, ...}: counter => steps := ! steps + n) counters;
-      in
-        if room < 0 then raise EXCEEDED
-        else if room >= k then add k
-        else (add (room + 1); raise EXCEEDED)
-      end);
+  let
+    val counters = open_counters ctxt;
+    fun add n =
+      List.app (fn {steps, ...}: counter => steps := ! steps + n) counters;
+  in
+    (case least_room counters of
+      NONE => add k
+    | SOME n =>
+        if n < 0 then raise EXCEEDED
+        else if n >= k then add k
+        else (add (n + 1); raise EXCEEDED))
+  end;
 
 val step = charge 1;
 
@@ -86,6 +109,9 @@ fun count ctxt =
 
 fun inherit from = Data.put (open_counters from);
 
+(*without a counter: nothing is counted, and nothing refused*)
+val uncounted = Data.put [];
+
 
 (* bounded runs *)
 
@@ -96,8 +122,7 @@ fun limited bound f ctxt =
   let
     (*open only while f runs*)
     val steps = Unsynchronized.ref ~1;
-    val ctxt' =
-      Data.put ({bound = bound, steps = steps} :: open_counters ctxt) ctxt;
+    val ctxt' = add_counter {bound = SOME bound, steps = steps} ctxt;
     val (result, n) =
       Unsynchronized.setmp steps 0
         (fn () => let val result = Exn.result f ctxt' in (result, ! steps) end)
@@ -107,5 +132,14 @@ fun limited bound f ctxt =
     else if n > bound then NONE
     else SOME (Exn.release result)
   end;
+
+
+(* meters *)
+
+(*the context that counts on a new meter too, and the steps the meter has
+  counted*)
+fun meter ctxt =
+  let val steps = Unsynchronized.ref 0
+  in (add_counter {bound = NONE, steps = steps} ctxt, fn () => ! steps) end;
 
 end;
