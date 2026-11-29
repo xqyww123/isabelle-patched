@@ -9,6 +9,8 @@ signature SPECIFICATION =
 sig
   val read_props: string list -> (binding * string option * mixfix) list -> Proof.context ->
     term list * Proof.context
+  val close_form: Proof.context -> string list -> term list -> term -> term
+  val dummy_frees: Proof.context -> string list -> term list list -> term list list
   val check_spec_open: (binding * typ option * mixfix) list ->
     (binding * typ option * mixfix) list -> term list -> term -> Proof.context ->
     ((binding * typ option * mixfix) list * string list * (string -> Position.T list) * term) *
@@ -102,8 +104,6 @@ fun get_positions ctxt x =
       | get _ _ = [];
   in map #pos o get [] end;
 
-local
-
 fun prep_decls prep_var raw_vars ctxt =
   let
     val (vars, ctxt') = fold_map prep_var raw_vars ctxt;
@@ -134,6 +134,8 @@ fun dummy_frees ctxt xs tss =
       |> fold Name.declare xs;
     val (tss', _) = (fold_map o fold_map) Term.free_dummy_patterns tss names;
   in tss' end;
+
+local
 
 fun prep_spec_open prep_var parse_prop raw_vars raw_params raw_prems raw_concl ctxt =
   let
