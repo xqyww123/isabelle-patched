@@ -324,8 +324,9 @@ fun solve_all_tac solvers ctxt =
   in DEPTH_SOLVE (solve_tac 1) end;
 
 (*NOTE: may instantiate unknowns that appear also in other subgoals*)
-fun generic_simp_tac safe mode ctxt =
+fun generic_simp_tac safe mode ctxt0 =
   let
+    val ctxt = Concept.simp_entry ctxt0;
     val loop_tac = loop_tac ctxt;
     val (unsafe_solvers, solvers) = solvers ctxt;
     val solve_tac = FIRST' (map (solver ctxt)
@@ -338,8 +339,9 @@ fun generic_simp_tac safe mode ctxt =
 
 local
 
-fun simp rew mode ctxt thm =
+fun simp rew mode ctxt0 thm =
   let
+    val ctxt = Concept.simp_entry ctxt0;
     val (unsafe_solvers, _) = solvers ctxt;
     val tacf = solve_all_tac (rev unsafe_solvers);
     fun prover s th = Option.map #1 (Seq.pull (tacf s th));

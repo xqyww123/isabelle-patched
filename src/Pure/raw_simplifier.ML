@@ -150,6 +150,7 @@ sig
   val set_unsafe_solver: solver -> Proof.context -> Proof.context
   val add_unsafe_solver: solver -> Proof.context -> Proof.context
   val set_solvers: solver list -> Proof.context -> Proof.context
+  val put_solvers: solver list * solver list -> Proof.context -> Proof.context
   val prems_of: Proof.context -> thm list
   val add_prems: thm list -> Proof.context -> Proof.context
   type trace_ops
@@ -1097,6 +1098,11 @@ fun add_unsafe_solver solver = map_ss2' (fn (congs, procs, mk_rews, term_ord,
 fun set_solvers solvers = map_ss2' (fn (congs, procs, mk_rews, term_ord,
   subgoal_tac, loop_tacs, _) => (congs, procs, mk_rews, term_ord,
   subgoal_tac, loop_tacs, (solvers, solvers)));
+
+(*the unsafe solvers and the solvers, as solvers gives them*)
+fun put_solvers solvers = map_ss2' (fn (congs, procs, mk_rews, term_ord,
+  subgoal_tac, loop_tacs, _) => (congs, procs, mk_rews, term_ord,
+  subgoal_tac, loop_tacs, solvers));
 
 
 (* trace operations *)
