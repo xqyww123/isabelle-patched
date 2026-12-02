@@ -105,6 +105,9 @@ sig
       to keep them, add_prems (prems_of outer_ctxt) after the switch, which also hands them
       to the nested solver.*)
   val simproc_can_use_thm: Proof.context -> thm -> bool
+  (*assumed_prems ctxt: the premises in prems_of ctxt that simproc_can_use_thm counts, in the
+    order of prems_of.  (9) above applies too.*)
+  val assumed_prems: Proof.context -> thm list
   val default_mk_sym: Proof.context -> thm -> thm option
   val set_mksym: (Proof.context -> thm -> thm option) -> Proof.context -> Proof.context
   val set_mkeqTrue: (Proof.context -> thm -> thm option) -> Proof.context -> Proof.context
@@ -138,6 +141,8 @@ sig
   val add_loop: string * (Proof.context -> int -> tactic) -> Proof.context -> Proof.context
   val del_loop: string -> Proof.context -> Proof.context
   val mk_solver: string -> (Proof.context -> int -> tactic) -> solver
+  val solver_name: solver -> string
+  val eq_solver: solver * solver -> bool
   val solvers: Proof.context -> solver list * solver list
   val solver: Proof.context -> solver -> int -> tactic
   val set_safe_solver: solver -> Proof.context -> Proof.context
@@ -166,6 +171,12 @@ sig
   exception SIMPLIFIER of string * thm list
   val simp_depth_limit: int Config.T
   val simp_trace_depth_limit: int Config.T
+  (*reset_simp_depth ctxt: ctxt with its simpset at simp depth 0, as outside any simplification,
+    and a new exceeded flag.  A simplification started with it inside another one counts its
+    depth from 0 again, so simp_depth_limit treats it as one started outside, and its tracing
+    leaves the flag of the one around alone.  So simp_depth_limit does not cut a recursion
+    through it: a simproc, solver or handler that starts it again must end by itself.*)
+  val reset_simp_depth: Proof.context -> Proof.context
   val simp_debug: bool Config.T
   val simp_trace: bool Config.T
 end;
@@ -683,6 +694,9 @@ fun simp_depth ctxt =
   let val Simpset ({depth = (depth, _), ...}, _) = simpset_of ctxt
   in depth end;
 
+fun reset_simp_depth ctxt =
+  ctxt |> map_ss1' (fn (rules, prems, _) => (rules, prems, (0, Unsynchronized.ref false)));
+
 
 (* diagnostics *)
 
@@ -732,15 +746,19 @@ fun prems_of ctxt =
 fun add_prems ths =
   map_ss1' (fn (rules, prems, depth) => (rules, ths @ prems, depth));
 
-(*the propositions of premises that assume their own proposition, unlike proved facts put by
-  add_prems*)
+(*premises that assume their own proposition, unlike proved facts put by add_prems*)
+fun assumed_prems ctxt =
+  prems_of ctxt |> filter (fn prem =>
+    member (op aconv) (Thm.hyps_of prem) (Thm.prop_of prem));
+
+(*the propositions of such premises in a given list of premises*)
 fun assumed_props_of prems =
   prems |> map_filter (fn prem =>
     let val t = Thm.prop_of prem
     in if member (op aconv) (Thm.hyps_of prem) t then SOME t else NONE end);
 
 fun simproc_can_use_thm ctxt th =
-  let val assumed = assumed_props_of (prems_of ctxt)
+  let val assumed = map Thm.prop_of (assumed_prems ctxt)
   in forall (member (op aconv) assumed) (Thm.hyps_of th) end;
 
 
