@@ -17,6 +17,13 @@ open.  Without an open counter nothing is counted.
 A meter "meter ctxt" is a counter without a bound in front of the open
 counters of ctxt: it counts as they do, refuses nothing, and is never closed.
 
+A bounded run alone, "limited_alone N f ctxt" or "counting_alone N f ctxt",
+gives f a context with a new counter in place of the open counters of ctxt,
+meters included.  No other operation takes an open counter away (inherit only
+adds), so an event on a context derived from the one that a bounded run gave
+counts on the counter of that run, or on the counter of a bounded run alone
+inside it.
+
 Simp_Steps is the instance for the steps of the simplifier.  A step is a
 change of the term that the simplifier has made: a rule instance applied,
 given or made by a simproc, a conditional one once its conditions are proved
@@ -35,13 +42,15 @@ sig
   val counting: int -> (Proof.context -> 'a) -> Proof.context ->
     'a Exn.result * int
   val limited: int -> (Proof.context -> 'a) -> Proof.context -> 'a option
+  val counting_alone: int -> (Proof.context -> 'a) -> Proof.context ->
+    'a Exn.result * int
+  val limited_alone: int -> (Proof.context -> 'a) -> Proof.context -> 'a option
   val meter: Proof.context -> Proof.context * (unit -> int)
   val step: Proof.context -> unit
   val charge: int -> Proof.context -> unit
   val room: Proof.context -> int option
   val count: Proof.context -> int option
   val inherit: Proof.context -> Proof.context -> Proof.context
-  val uncounted: Proof.context -> Proof.context
 end;
 
 functor Bounded_Count(exception EXCEEDED): BOUNDED_COUNT =
@@ -115,10 +124,10 @@ fun count ctxt =
     {events, ...} :: _ => SOME (! events)
   | [] => NONE);
 
-fun inherit from = Data.put (open_counters from);
-
-(*without a counter: nothing is counted, and nothing refused*)
-val uncounted = Data.put [];
+(*ctxt counting on the open counters of from too: those it lacks go in front
+  of its own; none of its own is taken away*)
+fun inherit from ctxt =
+  Data.put (merge (op =) (open_counters ctxt, open_counters from)) ctxt;
 
 
 (* bounded runs *)
@@ -145,6 +154,16 @@ fun limited bound f ctxt =
     else if n > bound then NONE
     else SOME (Exn.release result)
   end;
+
+
+(* bounded runs alone *)
+
+(*counting and limited with the new counter in place of the open counters of
+  ctxt, meters included: f counts on it alone, and no counter of ctxt counts
+  what f does or ends it.  The only way to leave the open counters of a
+  context.*)
+fun counting_alone bound f = counting bound f o Data.put [];
+fun limited_alone bound f = limited bound f o Data.put [];
 
 
 (* meters *)
