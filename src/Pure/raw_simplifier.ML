@@ -1541,8 +1541,10 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) =
           val (rews, ctxt'') = extract_safe_rrules asm ctxt';
         in ((rews, SOME asm), ctxt'') end
 
+    (*a batch of premises goes in front of prems reversed, so that prems is the reverse of the
+      order in which their rules were inserted*)
     and add_rrules (rrss, asms) ctxt =
-      (fold o fold) insert_rrule rrss ctxt |> add_prems (map_filter I asms)
+      (fold o fold) insert_rrule rrss ctxt |> add_prems (rev (map_filter I asms))
 
     and disch r prem eq =
       let
