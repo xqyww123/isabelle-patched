@@ -512,7 +512,8 @@ fun remove_ext_cong rule (ext as (tab, heads)) =
 type condition_solver =
  {priority: int,
   accepts: Proof.context -> term -> bool,                (*by shape*)
-  solve: (Proof.context -> cterm -> thm option) option}; (*NONE: the prover*)
+  (*NONE: the prover.  The premises of its result are conditions, proved in turn*)
+  solve: (Proof.context -> cterm -> thm option) option};
 
 (*decreasing priority, then name*)
 fun condition_solver_ord ((name1, s1: condition_solver), (name2, s2: condition_solver)) =
@@ -2372,7 +2373,9 @@ and prove_condition (run: run) ctxt ct =
             fun slot_or_prover () =
               (case find_first (fn (_, {accepts, ...}: condition_solver) => accepts ctxt key)
                   (condition_solvers_of ctxt) of
-                SOME (_, {solve = SOME solve, ...}) => solve ctxt ct
+                SOME (_, {solve = SOME solve, ...}) =>
+                  Option.mapPartial (fn th => discharge run ctxt (Thm.nprems_of th) th)
+                    (solve ctxt ct)
               | _ => #prover run ctxt (Thm.trivial ct));
             fun prove () =
               (case
