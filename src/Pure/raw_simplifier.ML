@@ -1647,10 +1647,39 @@ and form_deps (App (m1, m2)) = mark_deps m1 @ mark_deps m2
 (*thm: S lhs rhs, S = #rel member*)
 type step = {member: member, thm: thm, lhs: cterm, rhs: cterm};
 
+(*steps in their order with both ends at hand, so that joining two costs nothing: one, or
+  the first, those between, the last*)
+datatype inner = No_inner | Inner of step | Inners of inner * inner;
+datatype steps = Single of step | Ends of step * inner * step;
+
+fun first_step (Single s) = s
+  | first_step (Ends (s, _, _)) = s;
+
+fun last_step (Single s) = s
+  | last_step (Ends (_, _, s)) = s;
+
+fun map_first_step f (Single s) = Single (f s)
+  | map_first_step f (Ends (a, i, z)) = Ends (f a, i, z);
+
+fun map_last_step f (Single s) = Single (f s)
+  | map_last_step f (Ends (a, i, z)) = Ends (a, i, f z);
+
+fun inners No_inner i = i
+  | inners i No_inner = i
+  | inners i1 i2 = Inners (i1, i2);
+
+fun steps_list (Single s) = [s]
+  | steps_list (Ends (a, i, z)) =
+      let
+        fun add No_inner acc = acc
+          | add (Inner s) acc = s :: acc
+          | add (Inners (i1, i2)) acc = add i1 (add i2 acc);
+      in a :: add i [z] end;
+
 datatype result =
     Same of mark                (*the term is unchanged; its mark*)
   | Eq of thm * mark            (*t \<equiv> t'; the mark of t'*)
-  | Steps of step list * mark;  (*t S1 t1 ... Sk t', k >= 1, each in one member; the mark of t'*)
+  | Steps of steps * mark;      (*t S1 t1 ... Sk t', k >= 1, each in one member; the mark of t'*)
 
 val same_plain = shared (Same plain);    (*today's NONE*)
 
@@ -1665,7 +1694,7 @@ fun is_same (Same _) = true
 
 fun rhs_of t (Same _) = t
   | rhs_of _ (Eq (th, _)) = Thm.rhs_of th
-  | rhs_of _ (Steps (steps, _)) = #rhs (List.last steps);
+  | rhs_of _ (Steps (steps, _)) = #rhs (last_step steps);
 
 fun with_mark (r as Same m0) m = if pointer_eq (m0, m) then r else same m
   | with_mark (r as Eq (th, m0)) m = if pointer_eq (m0, m) then r else Eq (th, m)
@@ -1706,16 +1735,30 @@ fun trans_step ({member, thm = th1, lhs, rhs = mid}: step) ({thm = th2, rhs, ...
     thm = implies_elim_fit (implies_elim_fit (#trans_at member (lhs, mid, rhs)) th1) th2};
 
 (*an \<equiv> piece next to a step, or two neighbouring steps of one member: joined by its of_eq
-  and trans; steps of two members are concatenated (F2.2)*)
-fun join_steps (Eq (th, _)) (Steps (s :: ss, m)) =
-      Steps (trans_step (eq_step (#member s) th) s :: ss, m)
+  and trans; steps of two members stay apart (F2.2)*)
+fun join_steps (Eq (th, _)) (Steps (ss, m)) =
+      Steps (map_first_step (fn s => trans_step (eq_step (#member s) th) s) ss, m)
   | join_steps (Steps (ss, _)) (Eq (th, m)) =
-      let val (front, s) = split_last ss
-      in Steps (front @ [trans_step s (eq_step (#member s) th)], m) end
-  | join_steps (Steps (ss1, _)) (Steps (s2 :: ss2, m)) =
-      let val (front, s1) = split_last ss1 in
-        if same_member (#member s1, #member s2) then Steps (front @ trans_step s1 s2 :: ss2, m)
-        else Steps (ss1 @ s2 :: ss2, m)
+      Steps (map_last_step (fn s => trans_step s (eq_step (#member s) th)) ss, m)
+  | join_steps (Steps (ss1, _)) (Steps (ss2, m)) =
+      let val s1 = last_step ss1 and s2 = first_step ss2 in
+        if same_member (#member s1, #member s2) then
+          let val s = trans_step s1 s2 in
+            Steps
+             (case (ss1, ss2) of
+                (Single _, _) => map_first_step (K s) ss2
+              | (_, Single _) => map_last_step (K s) ss1
+              | (Ends (a, i1, _), Ends (_, i2, z)) =>
+                  Ends (a, inners i1 (inners (Inner s) i2), z), m)
+          end
+        else
+          Steps
+           (case (ss1, ss2) of
+              (Single a, Single z) => Ends (a, No_inner, z)
+            | (Single a, Ends (b, i, z)) => Ends (a, inners (Inner b) i, z)
+            | (Ends (a, i, y), Single z) => Ends (a, inners i (Inner y), z)
+            | (Ends (a, i1, y), Ends (b, i2, z)) =>
+                Ends (a, inners i1 (inners (Inner y) (inners (Inner b) i2)), z), m)
       end
   | join_steps _ _ = raise Fail "join_steps";
 
@@ -1847,8 +1890,8 @@ datatype target =
 (*th: kappa L R, the conclusion of a rule instance, as the result at the position*)
 fun target_result To_Eq _ th = Eq (th, plain)
   | target_result (Into (n, opt_f)) (cL, cR) th =
-      Steps ([{member = n, lhs = cL, rhs = cR,
-        thm = (case opt_f of NONE => th | SOME f => implies_elim_fit (f (cL, cR)) th)}], plain);
+      Steps (Single {member = n, lhs = cL, rhs = cR,
+        thm = (case opt_f of NONE => th | SOME f => implies_elim_fit (f (cL, cR)) th)}, plain);
 
 datatype arg_use =
     Frozen                                      (*the rule gives the argument no premise*)
@@ -3581,14 +3624,14 @@ fun strip_hyps 0 p = ([], p)
 fun close_premise hyps zs th =
   fold_rev (Thm.forall_intr o #2) zs (fold_rev Thm.implies_intr hyps th);
 
+(*the body of prem, a premise of an instance, its \<And>-variables fixed as zs*)
+fun premise_body zs prem =
+  fold (fn (_, z) => fn p =>
+    Thm.rhs_of (Thm.beta_conversion false (Thm.apply (Thm.dest_arg p) z))) zs prem;
+
 (*th closed by the k hypotheses and the \<And>-variables of prem, a premise of an instance, its
   variables fixed as zs*)
-fun close_at prem zs k th =
-  let
-    fun fix [] p = p
-      | fix ((_, z) :: zs') p =
-          fix zs' (Thm.rhs_of (Thm.beta_conversion false (Thm.apply (Thm.dest_arg p) z)));
-  in close_premise (#1 (strip_hyps k (fix zs prem))) zs th end;
+fun close_at prem zs k th = close_premise (#1 (strip_hyps k (premise_body zs prem))) zs th;
 
 (*a premise whose new value is its old one: refl, closed*)
 fun fill run (p: premise) (r: rel) prem v ctxt =
@@ -3678,12 +3721,20 @@ fun merge_plan (run: run) ctxt (taken: taken list) t0 : (pass list * term list) 
             (frame_premises true run (#rule a, #rthm a, #inst a) t))
         (map_index I taken);
     fun implies (_, _, p) (_, _, q) = implies_here run ctxt note p q;
-    (*step 1: a premise that implies another is dropped; of two that imply each other the
-      later rule's*)
+    (*step 1: a premise that implies another is dropped.  Of two that imply each other the one
+      stays whose rule has a hypothesis about the argument in another premise (MQ 2.4: one
+      instance of that rule can then lift both arguments), else the earlier rule's*)
+    fun wants k i =
+      exists (fn p: premise => #arg p <> i andalso member (op =) (#hyp_vars p) i)
+        (#premises (#rule (nth taken k)));
+    fun preferred i k' k =
+      let val w' = wants k' i and w = wants k i
+      in if w' = w then k' < k else w' end;
     fun kept ps =
-      filter (fn x as (k, _, _) =>
+      filter (fn x as (k, p: premise, _) =>
         not (exists (fn y as (k', _, _) =>
-          k' <> k andalso implies x y andalso (k' < k orelse not (implies y x))) ps)) ps;
+          k' <> k andalso implies x y andalso
+          (preferred (#arg p) k' k orelse not (implies y x))) ps)) ps;
     (*step 2: groups by \<And>-types, left related term and set of hypotheses; one group per
       premise when the hypotheses mention the argument's own placeholder*)
     fun same_group (_, _, p: frame) (_, _, q: frame) =
@@ -3817,6 +3868,84 @@ fun merge_plan_memo (run: run) ctxt (rel: rel) (taken: taken list) t0 =
         in plan end)
   end;
 
+(*the instantiation of the taken rule a at the arguments cargs: the new value of an argument
+  from news, else the argument itself*)
+fun new_inst (run: run) (a: taken) cargs news =
+  let val (instT, insts1, key, inc) = unread_inst run a cargs in
+    (instT,
+      fold (fn p: premise =>
+          Vars.update (key (incr_var inc (#new p)),
+            (case AList.lookup (op =) news (#arg p) of
+              SOME v => v
+            | NONE => nth cargs (#arg p))))
+        (#premises (#rule a)) insts1)
+  end;
+
+(*a result at L as one at ct, which is L up to beta-eta*)
+fun from_term ct L r =
+  if Thm.term_of L aconv Thm.term_of ct then r
+  else
+    compose (Eq (Thm.transitive (Drule.beta_eta_conversion ct)
+      (Thm.symmetric (Drule.beta_eta_conversion L)), plain)) r;
+
+(*the instance inst of the taken rule a at the term ct, each premise proved by proof (from the
+  premise and its instance), the conditions as proved at selection: the result at the position*)
+fun rule_instance (run: run) ctxt (a: taken) ct inst proof =
+  let
+    val rule = #rule a;
+    val (clhs, crhs) = #sides a;
+    val th0 =
+      Thm.instantiate_beta inst
+        (Thm.rename_boundvars (Thm.term_of clhs) (Thm.term_of ct) (#rthm a));
+    val _ = cond_tracing ctxt (fn () => print_thm0 ctxt "Applying congruence rule:" th0);
+    fun proof_at j =
+      (case find_index (fn c => c = j) (#conds rule) of
+        ~1 =>
+          proof (the (find_first (fn p: premise => #index p = j) (#premises rule)))
+            (Thm.cprem_of th0 (j + 1))
+      | k => nth (#conds a) k);
+    val th = implies_elim_list_fit th0 (map proof_at (0 upto Thm.nprems_of th0 - 1));
+    val L = Thm.instantiate_beta_cterm inst clhs;
+    val R = Thm.instantiate_beta_cterm inst crhs;
+  in
+    tick run Simp_Stats.Instances;
+    from_term ct L (target_result (#target a) (L, R) th)
+  end;
+
+(*way M, a change of one argument that waits for its lift: the lifting rule's premise for the
+  argument, the run's theorem in that premise's relation, the new value, the \<And>-variables
+  and the hypotheses its pass entered the argument under; alone: how the pass lifts it by
+  itself, from the node's term and arguments (set where the pass has several runs for the
+  rule)*)
+type change =
+ {arg: int, premise: premise, thm: thm, new: cterm, zs: (string * cterm) list,
+  hyps: cterm list, alone: (cterm -> cterm list -> result) option};
+
+(*one instance of the taken rule a at the arguments cargs can lift the changes together: each
+  hypothesis an argument was entered under is a hypothesis of its premise in that instance*)
+fun lifts_together (run: run) (a: taken) cargs (changes: change list) =
+  forall (null o #hyps) changes orelse
+  let
+    val inst = new_inst run a cargs (map (fn c: change => (#arg c, #new c)) changes);
+    fun holds ({premise = p, zs, hyps, ...}: change) =
+      null hyps orelse
+      let
+        val prem = Thm.instantiate_beta_cterm inst (Thm.cprem_of (#rthm a) (#index p + 1));
+        val hs = map Thm.term_of (#1 (strip_hyps (length (#hyps p)) (premise_body zs prem)));
+      in forall (member (op aconv) hs o Thm.term_of) hyps end;
+  in forall holds changes end;
+
+(*the changes, of different arguments, lifted by one instance of the taken rule a at the term
+  ct with the arguments cargs (F5.6 step 3.2 for several arguments): every other premise
+  filled*)
+fun lift_together (run: run) ctxt (a: taken) ct cargs (changes: change list) =
+  rule_instance run ctxt a ct
+    (new_inst run a cargs (map (fn c: change => (#arg c, #new c)) changes))
+    (fn p => fn prem =>
+      (case find_first (fn c: change => #arg c = #arg p) changes of
+        SOME c => close_at prem (#zs c) (length (#hyps p)) (#thm c)
+      | NONE => fill run p (arg_rel a (#arg p)) prem (nth cargs (#arg p)) ctxt));
+
 (*the lifter of taken rule a for argument i at the arguments cargs of ct (F5.6 step 3.2):
   (\<And>z. H \<Longrightarrow> S (?s z) (?t z)) \<Longrightarrow> kappa L R, every other premise filled, the
   conditions discharged (the premise of i moved last, not assumed: it has schematic
@@ -3829,12 +3958,7 @@ fun make_lifter (run: run) ctxt (a: taken) i ct cargs =
     val T = Thm.typ_of_cterm (nth cargs i);
     val vs = (("s", idx), T) and vt = (("t", idx), T);
     val cargs' = if reads_i then cargs else nth_map i (K (Thm.cterm_of ctxt (Var vs))) cargs;
-    val (instT, insts1, key, inc) = unread_inst run a cargs';
-    val insts =
-      fold (fn p: premise =>
-          Vars.update (key (incr_var inc (#new p)),
-            if #arg p = i then Thm.cterm_of ctxt (Var vt) else nth cargs (#arg p)))
-        (#premises rule) insts1;
+    val (instT, insts) = new_inst run a cargs' [(i, Thm.cterm_of ctxt (Var vt))];
     val (clhs, crhs) = #sides a;
     val th0 =
       Thm.instantiate_beta (instT, insts)
@@ -4072,11 +4196,14 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
           end
 
         (*one sweep of a merge (F5.6 with check_1): each pass enters its argument at its group's
-          relation under the hypotheses of the group's first premise read at the current term;
-          each run of its result is lifted at once through its member's lifting rule, while the
-          arguments that rule reads keep their values at selection, else the sweep ends early.
-          The result, the arguments' marks, the passes run (whether each changed its argument),
-          whether the sweep ended early*)
+          relation under the hypotheses of the group's first premise read at the current
+          arguments; each run of its result waits for its lift through its member's lifting
+          rule.  Changes of different arguments that wait for one rule are lifted by one
+          instance of it, where that instance gives each the hypotheses it was entered under;
+          else the waiting ones are lifted first.  A pass is entered, and a run taken up, only
+          while the arguments its lifting rules read keep their values at selection, else the
+          sweep ends early.  The result, the arguments' marks, the passes run (whether each
+          changed its argument), whether the sweep ended early*)
         and merge_round (taken: taken list) passes spine0 ctxt t0 =
           let
             val _ = tick run Simp_Stats.Rounds;
@@ -4086,130 +4213,172 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
               forall (fn j =>
                   j = except orelse Thm.term_of (nth cargs j) aconv Thm.term_of (nth cargs0 j))
                 (#reads (#rule a));
-            fun go [] r spine log = (r, spine, rev log, false)
+            (*the state: the result r of what is lifted, its right side with its arguments;
+              the rule and the changes that wait; the arguments with the waiting new values*)
+            fun at r =
+              let val cur = rhs_of t0 r; val (_, start) = strip_args n cur
+              in (r, cur, start, NONE, start) end;
+            fun lifted (st as (_, _, _, NONE, _)) = st
+              | lifted (r, cur, start, SOME (k, changes), _) =
+                  at (compose r
+                    (case changes of
+                      [{alone = SOME lift, ...}: change] => lift cur start
+                    | _ => lift_together run ctxt (nth taken k) cur start changes));
+            fun waits st k (c: change) =
+              let
+                val joined =
+                  (case st of
+                    (_, _, start, SOME (k', changes), _) =>
+                      if k' = k andalso
+                        not (exists (fn c': change => #arg c' = #arg c) changes) andalso
+                        lifts_together run (nth taken k) start (c :: changes)
+                      then SOME (c :: changes) else NONE
+                  | _ => NONE);
+                val (r, cur, start, _, cargs) = if is_some joined then st else lifted st;
+              in
+                (r, cur, start, SOME (k, the_default [c] joined),
+                  nth_map (#arg c) (K (#new c)) cargs)
+              end;
+            fun go [] st spine log = (#1 (lifted st), spine, rev log, false)
               | go ((pass as {arg = i, first = (k0, p0), rel = grel, lifting, ...}: pass) :: rest)
-                  r spine log =
-                  let
-                    val ct = rhs_of t0 r;
-                    val (cf, cargs) = strip_args n ct;
-                  in
-                    if not (forall (fn {taken = k, ...}: lifting => keeps cargs (nth taken k) i)
-                      lifting)
-                    then (r, spine, rev log, true)    (*not entered: a read argument changed*)
-                    else
-                      let
-                        val _ = tick run Simp_Stats.Passes;
-                        (*the group's first premise at the current term*)
-                        val a0 = nth taken k0;
-                        val (instT, insts1, key, inc) = unread_inst run a0 cargs;
-                        val insts =
-                          fold (fn p: premise =>
-                              if #arg p = i then I
-                              else Vars.update (key (incr_var inc (#new p)), nth cargs (#arg p)))
-                            (#premises (#rule a0)) insts1;
-                        fun prem () =
-                          Thm.instantiate_beta_cterm (instT, insts)
-                            (Thm.cprem_of (#rthm a0) (#index p0 + 1));
-                        val (res, lt, hyps, zs) = enter_premise p0 grel prem (nth cargs i)
-                          (nth spine i) ctxt;
-                        fun next r' m changed =
-                          go rest r' (nth_map i (K m) spine) ((pass, changed) :: log);
-                        fun no_hyp th =
-                          not (exists (fn h =>
-                            member (op aconv) (Thm.hyps_of th) (Thm.term_of h)) hyps);
-                        (*each run (its member's index, its step) lifted at once, the lifter of
-                          a rule built at its first run*)
-                        val lifters = Unsynchronized.ref ([]: (int * (thm * (indexname * typ)
-                          option * (indexname * typ) * cterm * cterm)) list);
-                        fun lifter_of k =
-                          (case AList.lookup (op =) (! lifters) k of
-                            SOME x => x
-                          | NONE =>
-                              let val x = make_lifter run ctxt (nth taken k) i ct cargs
-                              in lifters := (k, x) :: ! lifters; x end);
-                        fun lift [] r' = (r', false)
-                          | lift ((j, th, a_lhs, a_rhs) :: runs) r' =
-                              let
-                                val {taken = k, premise = pk, conv} = nth lifting j;
-                                val a = nth taken k;
-                                val cur = rhs_of t0 r';
-                                val (_, cargs') = strip_args n cur;
-                              in
-                                if not (keeps cargs' a ~1) then (r', true)
-                                else
-                                  let
-                                    val (lifter, vs, vt, L, R) = lifter_of k;
-                                    val th1 =
-                                      (case conv of
-                                        NONE => th
-                                      | SOME f => implies_elim_fit (f (a_lhs, a_rhs)) th);
-                                    val d = fold_rev Thm.lambda_name zs a_rhs;
-                                    val inst =
-                                      (TVars.empty,
-                                        (case vs of
-                                          SOME s => Vars.make2 (s, nth cargs' i) (vt, d)
-                                        | NONE => Vars.make1 (vt, d)));
-                                    val lifter' = Thm.instantiate_beta inst lifter;
-                                    val _ =
-                                      cond_tracing ctxt (fn () =>
-                                        print_thm0 ctxt "Applying congruence rule:" lifter');
-                                    val closed =
-                                      close_at (Thm.cprem_of lifter' 1) zs (length (#hyps pk)) th1;
-                                    val step = implies_elim_fit lifter' closed;
-                                    val L' = Thm.instantiate_beta_cterm inst L;
-                                    val R' = Thm.instantiate_beta_cterm inst R;
-                                    val piece = target_result (#target a) (L', R') step;
-                                    val piece' =
-                                      if Thm.term_of L' aconv Thm.term_of cur then piece
-                                      else
-                                        compose (Eq (Thm.transitive (Drule.beta_eta_conversion cur)
-                                          (Thm.symmetric (Drule.beta_eta_conversion L')), plain))
-                                          piece;
-                                  in
-                                    tick run Simp_Stats.Instances;
-                                    lift runs (compose r' piece')
-                                  end
-                              end;
-                        fun index_of (s: step) =
-                          (case find_index (fn mb => same_member (mb, #member s)) grel of
-                            ~1 => raise Fail "merge_round"
-                          | j => j);
-                        fun lifted runs m =
-                          (case lift runs r of
-                            (r', false) => next r' (wrap zs m) true
-                          | (r', true) =>
+                  (st as (_, cur, _, _, cargs)) spine log =
+                  if not (forall (fn {taken = k, ...}: lifting => keeps cargs (nth taken k) i)
+                    lifting)
+                  then (#1 (lifted st), spine, rev log, true)  (*not entered: a read argument
+                                                                 changed*)
+                  else
+                    let
+                      val _ = tick run Simp_Stats.Passes;
+                      (*the group's first premise at the current arguments*)
+                      val a0 = nth taken k0;
+                      val (instT, insts1, key, inc) = unread_inst run a0 cargs;
+                      val insts =
+                        fold (fn p: premise =>
+                            if #arg p = i then I
+                            else Vars.update (key (incr_var inc (#new p)), nth cargs (#arg p)))
+                          (#premises (#rule a0)) insts1;
+                      fun prem () =
+                        Thm.instantiate_beta_cterm (instT, insts)
+                          (Thm.cprem_of (#rthm a0) (#index p0 + 1));
+                      val (res, lt, hyps, zs) =
+                        enter_premise p0 grel prem (nth cargs i) (nth spine i) ctxt;
+                      fun next st' m changed =
+                        go rest st' (nth_map i (K m) spine) ((pass, changed) :: log);
+                      fun no_hyp th =
+                        not (exists (fn h =>
+                          member (op aconv) (Thm.hyps_of th) (Thm.term_of h)) hyps);
+                      (*a run lifted by itself through the lifter of its rule, which is built
+                        at the rule's first such run*)
+                      val lifters = Unsynchronized.ref ([]: (int * (thm * (indexname * typ)
+                        option * (indexname * typ) * cterm * cterm)) list);
+                      fun lifter_of k =
+                        (case AList.lookup (op =) (! lifters) k of
+                          SOME x => x
+                        | NONE =>
+                            let val x = make_lifter run ctxt (nth taken k) i cur cargs
+                            in lifters := (k, x) :: ! lifters; x end);
+                      fun alone k (pk: premise) th d cur' cargs' =
+                        let
+                          val (lifter, vs, vt, L, R) = lifter_of k;
+                          val inst =
+                            (TVars.empty,
+                              (case vs of
+                                SOME s => Vars.make2 (s, nth cargs' i) (vt, d)
+                              | NONE => Vars.make1 (vt, d)));
+                          val lifter' = Thm.instantiate_beta inst lifter;
+                          val _ =
+                            cond_tracing ctxt (fn () =>
+                              print_thm0 ctxt "Applying congruence rule:" lifter');
+                          val closed =
+                            close_at (Thm.cprem_of lifter' 1) zs (length (#hyps pk)) th;
+                          val L' = Thm.instantiate_beta_cterm inst L;
+                          val R' = Thm.instantiate_beta_cterm inst R;
+                        in
+                          tick run Simp_Stats.Instances;
+                          from_term cur' L'
+                            (target_result (#target (nth taken k)) (L', R')
+                              (implies_elim_fit lifter' closed))
+                        end;
+                      (*the runs (its member's index, its step) taken up in turn; whether
+                        the sweep ends early*)
+                      fun take_up _ [] st' = (st', false)
+                        | take_up several ((j, th, a_lhs, a_rhs) :: runs)
+                            (st' as (_, _, _, _, cargs')) =
+                            let val {taken = k, premise = pk, conv} = nth lifting j in
+                              if not (keeps cargs' (nth taken k) ~1) then (st', true)
+                              else
+                                let
+                                  val th1 =
+                                    (case conv of
+                                      NONE => th
+                                    | SOME f => implies_elim_fit (f (a_lhs, a_rhs)) th);
+                                  val d = fold_rev Thm.lambda_name zs a_rhs;
+                                in
+                                  take_up several runs
+                                    (waits st' k
+                                      {arg = i, premise = pk, thm = th1, new = d, zs = zs,
+                                        hyps = hyps,
+                                        alone =
+                                          if several k then SOME (alone k pk th1 d) else NONE})
+                                end
+                            end;
+                      fun index_of (s: step) =
+                        (case find_index (fn mb => same_member (mb, #member s)) grel of
+                          ~1 => raise Fail "merge_round"
+                        | j => j);
+                      fun changed_by runs m =
+                        let
+                          (*the rules that lift several runs of this pass*)
+                          val counts =
+                            (case runs of
+                              [_] => []
+                            | _ =>
+                                fold (fn (j, _, _, _) =>
+                                    AList.map_default (op =) (#taken (nth lifting j), 0)
+                                      (fn c => c + 1))
+                                  runs []);
+                          fun several k = the_default 0 (AList.lookup (op =) counts k) > 1;
+                        in
+                          (case take_up several runs st of
+                            (st', false) => next st' (wrap zs m) true
+                          | (st', true) =>
                               (*the sweep ends; an argument lifted only in part: fresh*)
-                              (r', if pointer_eq (r', r) then spine else nth_map i (K fresh) spine,
-                                rev ((pass, not (pointer_eq (r', r))) :: log), true));
-                      in
-                        (case res of
-                          Same m => next r (wrap zs m) false
-                        | Eq (th, m) =>
-                            if Thm.term_of (Thm.rhs_of th) aconv Thm.term_of lt then
-                              next r (wrap zs m) false
-                            else if no_hyp th then
-                              let
-                                val e = abstracted (th, zs) (nth cargs i);
-                                val eqT =
-                                  fold (fn e' => fn acc => Thm.combination acc e')
-                                    (map_index (fn (j, v) => if j = i then e else Thm.reflexive v)
-                                      cargs)
-                                    (Thm.reflexive cf);
-                              in
-                                tick run Simp_Stats.Combinations;
-                                next (compose r (Eq (eqT, plain))) (wrap zs m) true
-                              end
-                            else
-                              (case grel of
-                                [] => lifted [(0, th, Thm.lhs_of th, Thm.rhs_of th)] m
-                              | mb :: _ =>
-                                  let val s = eq_step mb th
-                                  in lifted [(0, #thm s, #lhs s, #rhs s)] m end)
-                        | Steps (ss, m) =>
-                            lifted (map (fn s => (index_of s, #thm s, #lhs s, #rhs s)) ss) m)
-                      end
-                  end;
-          in go passes same_plain spine0 [] end
+                              let val part = not (pointer_eq (st', st)) in
+                                (#1 (lifted st'), if part then nth_map i (K fresh) spine else spine,
+                                  rev ((pass, part) :: log), true)
+                              end)
+                        end;
+                    in
+                      (case res of
+                        Same m => next st (wrap zs m) false
+                      | Eq (th, m) =>
+                          if Thm.term_of (Thm.rhs_of th) aconv Thm.term_of lt then
+                            next st (wrap zs m) false
+                          else if no_hyp th then
+                            let
+                              val (r1, cur1, start1, _, _) = lifted st;
+                              val (cf, _) = strip_args n cur1;
+                              val e = abstracted (th, zs) (nth start1 i);
+                              val eqT =
+                                fold (fn e' => fn acc => Thm.combination acc e')
+                                  (map_index (fn (j, v) => if j = i then e else Thm.reflexive v)
+                                    start1)
+                                  (Thm.reflexive cf);
+                            in
+                              tick run Simp_Stats.Combinations;
+                              next (at (compose r1 (Eq (eqT, plain)))) (wrap zs m) true
+                            end
+                          else
+                            (case grel of
+                              [] => changed_by [(0, th, Thm.lhs_of th, Thm.rhs_of th)] m
+                            | mb :: _ =>
+                                let val s = eq_step mb th
+                                in changed_by [(0, #thm s, #lhs s, #rhs s)] m end)
+                      | Steps (ss, m) =>
+                          changed_by
+                            (map (fn s => (index_of s, #thm s, #lhs s, #rhs s)) (steps_list ss)) m)
+                    end;
+          in go passes (same_plain, t0, cargs0, NONE, cargs0) spine0 [] end
 
         (*the argument v entered at the premise of p (prem makes its instance, needed only for
           \<And>-variables and hypotheses) at the relation r, under its hypotheses: the result,
@@ -4273,7 +4442,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                                       | mb :: _ => Thm.implies_elim (#of_eq mb (lt, rhs)) th))
                                     (if no_hyp th then SOME (th, zs) else NONE) m
                               end
-                          | Steps ([st], m) =>
+                          | Steps (Single st, m) =>
                               changed (fold_rev Thm.lambda_name zs (#rhs st))
                                 (close_premise hyps zs (#thm st)) NONE m
                           | Steps _ => raise Fail "apply_one")
@@ -4308,37 +4477,10 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                         plain)
                     end
                   else
-                    let
-                      val (clhs, crhs) = #sides a;
-                      val th0 =
-                        Thm.instantiate_beta (instT, insts)
-                          (Thm.rename_boundvars (Thm.term_of clhs) (Thm.term_of ct) (#rthm a));
-                      val _ =
-                        cond_tracing ctxt (fn () =>
-                          print_thm0 ctxt "Applying congruence rule:" th0);
-                      fun proof j =
-                        (case find_index (fn c => c = j) (#conds rule) of
-                          ~1 =>
-                            let val p = the (find_first (fn p: premise => #index p = j) prems) in
-                              (case out (#arg p) of
-                                SOME (_, SOME (pr, _)) => pr
-                              | _ =>
-                                  fill run p (arg_rel a (#arg p)) (Thm.cprem_of th0 (j + 1))
-                                    (nth cargs (#arg p)) ctxt)
-                            end
-                        | k => nth (#conds a) k);
-                      val th =
-                        implies_elim_list_fit th0 (map proof (0 upto Thm.nprems_of th0 - 1));
-                      val L = Thm.instantiate_beta_cterm (instT, insts) clhs;
-                      val R = Thm.instantiate_beta_cterm (instT, insts) crhs;
-                      val r0 = target_result (#target a) (L, R) th;
-                    in
-                      tick run Simp_Stats.Instances;
-                      if Thm.term_of L aconv Thm.term_of ct then r0
-                      else
-                        compose (Eq (Thm.transitive (Drule.beta_eta_conversion ct)
-                          (Thm.symmetric (Drule.beta_eta_conversion L)), plain)) r0
-                    end;
+                    rule_instance run ctxt a ct (instT, insts) (fn p => fn prem =>
+                      (case out (#arg p) of
+                        SOME (_, SOME (pr, _)) => pr
+                      | _ => fill run p (arg_rel a (#arg p)) prem (nth cargs (#arg p)) ctxt));
               in (Simp_Steps.step ctxt; (result, spine', changed)) end
           end
 
