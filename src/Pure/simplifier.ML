@@ -691,10 +691,14 @@ fun read_extended ctxt th0 thm kappa (l, r) concl_converted =
                   positions |> filter (fn k =>
                     exists (meets (arg_vars k)) hyps orelse
                     exists (fn (_, a) => #arg a = k andalso exists (occurs (#new a)) hyps) args);
+                fun hyp_news hyps =
+                  args |> map_filter (fn (_, a) =>
+                    if exists (occurs (#new a)) hyps then SOME (#arg a) else NONE);
                 val premises =
                   args |> map (fn (j, a) =>
                     {arg = #arg a, index = j, params = #params a, hyps = #hyps a, rel = #rel a,
-                      new = #new a, hyp_vars = hyp_vars (#hyps a)});
+                      new = #new a, hyp_vars = hyp_vars (#hyps a),
+                      hyp_news = hyp_news (#hyps a)});
                 val position_fixed =
                   exists (not o member (op =) lvars) kvars orelse
                   exists (not o member (op =) (Term.add_tvars l [])) (Term.add_tvars kappa []);
