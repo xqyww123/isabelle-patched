@@ -2263,10 +2263,11 @@ and prove_condition (run: run) ctxt ct =
 (* relations compared at a place (F5.1 step 3, F5.2, F7.5) *)
 
 (*a relation instance, beta-eta normal as the engine keeps relations (a value matched in the
-  term may be an eta-redex); the same term when it is normal already*)
-fun inst_relation (instT, insts) R =
-  Term_Subst.instantiate (TVars.map (K Thm.typ_of) instT, Vars.map (K Thm.term_of) insts) R
-  |> Envir.beta_eta_contract;
+  term may be an eta-redex); the same term when it is normal already; applied to the
+  instantiation alone it prepares it once for several relations*)
+fun inst_relation (instT, insts) =
+  let val inst = (TVars.map (K Thm.typ_of) instT, Vars.map (K Thm.term_of) insts)
+  in fn R => Envir.beta_eta_contract (Term_Subst.instantiate inst R) end;
 
 fun incr_var inc ((x, i), T) = ((x, i + inc), Logic.incr_tvar inc T);
 
@@ -2478,7 +2479,9 @@ fun candidate_key (c: candidate) = (#id (#rule c), #pos c);
 fun match_rule (run: run) ctxt (rel: rel) t0 (rule: ext_cong) =
   let
     val (rthm, sides) = rthm_of run ctxt rule;
-    val inst = Thm.match (#1 sides, t0);
+    val inst =
+      if Pattern.first_order (#lhs rule) then Thm.first_order_match (#1 sides, t0)
+      else Thm.match (#1 sides, t0);
     val kappa = inst_relation inst (Logic.incr_indexes ([], #maxidx run + 1) (#concl rule));
   in
     if not (#position_fixed rule) then [(rthm, sides, inst, kappa, 0)]
@@ -2585,8 +2588,9 @@ fun examine (run: run) ctxt (rel: rel) (c: candidate) =
   let
     val rule = #rule c;
     val inc = #maxidx run + 1;
+    val inst_rel = inst_relation (#inst c);
     fun prem_rel (p: premise) =
-      let val R = inst_relation (#inst c) (Logic.incr_indexes ([], inc) (#rel p)) in
+      let val R = inst_rel (Logic.incr_indexes ([], inc) (#rel p)) in
         if is_eq_relation R then SOME ([], [])
         else
           (case find_first (fn n => R aconv Thm.term_of (#rel n)) rel of
@@ -3970,7 +3974,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                               if #arg p = i then I
                               else Vars.update (key (incr_var inc (#new p)), nth cargs (#arg p)))
                             (#premises (#rule a0)) insts1;
-                        val prem =
+                        fun prem () =
                           Thm.instantiate_beta_cterm (instT, insts)
                             (Thm.cprem_of (#rthm a0) (#index p0 + 1));
                         val (res, lt, hyps, zs) = enter_premise p0 grel prem (nth cargs i)
@@ -4074,12 +4078,15 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                   end;
           in go passes same_plain spine0 [] end
 
-        (*the argument v entered at the premise prem (instantiated) of p at the relation r,
-          under its hypotheses: the result, the left related term, the hypotheses, the
-          \<And>-variables*)
-        and enter_premise (p: premise) r prem v m ctxt =
+        (*the argument v entered at the premise of p (prem makes its instance, needed only for
+          \<And>-variables and hypotheses) at the relation r, under its hypotheses: the result,
+          the left related term, the hypotheses, the \<And>-variables*)
+        and enter_premise (p: premise) r prem v (m as Mark (s0, e0)) ctxt =
+          if null (#params p) andalso null (#hyps p) then (botc r s0 e0 ctxt v, v, [], [])
+          else
           let
-            val (body, lt, zs, ctxt1, m1) = fix_params run (length (#params p)) prem v m [] ctxt;
+            val (body, lt, zs, ctxt1, m1) =
+              fix_params run (length (#params p)) (prem ()) v m [] ctxt;
             val (hyps, _) = strip_hyps (length (#hyps p)) body;
             val ((rrss, asms), ctxt2) = fold_map rules_of_prem hyps ctxt1 |>> split_list;
             val ctxt3 = if null hyps then ctxt1 else add_rrules (rrss, asms) ctxt2;
@@ -4109,7 +4116,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                     (case nth (#args a) i of
                       Enter (_, r) =>
                         let
-                          val prem =
+                          fun prem () =
                             Thm.instantiate_beta_cterm (instT, insts)
                               (Thm.cprem_of (#rthm a) (#index p + 1));
                           val (res, lt, hyps, zs) = enter_premise p r prem v (nth spine i) ctxt;
