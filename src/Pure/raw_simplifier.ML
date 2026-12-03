@@ -1741,10 +1741,23 @@ fun eq_opt_then NONE r = r
 type entailment =
  {member: int, conditions: term list, hyps: term list, thm: cterm * cterm -> thm};
 
+(*way M, the plan of a merge (F5.5)*)
+
+(*how a run in a member of a group's relation is lifted: the taken rule (its index), its
+  premise for the argument, the conversion from the member to that premise's relation*)
+type lifting = {taken: int, premise: premise, conv: (cterm * cterm -> thm) option};
+
+type pass =
+ {arg: int,
+  first: int * premise,    (*the group's first premise in the visiting order: its hypotheses*)
+  rel: rel,                (*the group's relation*)
+  lifting: lifting list,   (*per member; for \<equiv> one*)
+  hyp_args: int list};     (*the other arguments whose placeholder its hypotheses mention*)
+
 datatype 'a record =
     Theorem of 'a * term list        (*valid where these assumed propositions are assumed*)
-  | Answer of 'a * term list * int   (*valid under exactly this set of assumed propositions
-                                       and depth*)
+  | Answer of 'a * int * int         (*valid under exactly this set of assumed propositions
+                                       (its number in this call) and at this depth*)
 
 type cache =
  {conditions: thm option record list Termtab.table,    (*key: the condition, beta-eta contracted*)
@@ -1753,50 +1766,62 @@ type cache =
   joins: (term list * entailment list) Termtab.table,  (*key: the input list as a term*)
   rthms: (thm * (cterm * cterm) * bool) Inttab.table,
     (*incremented extended rules with the two sides of their conclusion, by id*)
-  assumed: (thm list * term list) option,
-    (*memo: the last prems_of list and its assumed propositions, sorted by fast_term_ord*)
-  covers: (thm list * thm list * term list) option};
+  assumed: (thm list * term list * int) option,
+    (*memo: the last prems_of list, its assumed propositions sorted by fast_term_ord, and the
+      number of that set*)
+  covers: (thm list * thm list * term list) option,
     (*memo: a pair of premise lists (a mark's, here) and the propositions of the second that
       the first does not hold*)
+  memos:
+    term list option record list Termtab.table *      (*entails_here; key: the two relations*)
+    (pass list * term list) record list Termtab.table *
+      (*merge_plan; key: the taken rules with what their frames read of the node*)
+    int Termtab.table};
+      (*the sets of assumed propositions met in this call, numbered; key: the set as a term*)
 
-fun make_cache (conditions, normal_forms, members, joins, rthms, assumed, covers) : cache =
+fun make_cache (conditions, normal_forms, members, joins, rthms, assumed, covers, memos) : cache =
   {conditions = conditions, normal_forms = normal_forms, members = members, joins = joins,
-    rthms = rthms, assumed = assumed, covers = covers};
+    rthms = rthms, assumed = assumed, covers = covers, memos = memos};
 
-fun map_cache f ({conditions, normal_forms, members, joins, rthms, assumed, covers}: cache) =
-  make_cache (f (conditions, normal_forms, members, joins, rthms, assumed, covers));
+fun map_cache f
+    ({conditions, normal_forms, members, joins, rthms, assumed, covers, memos}: cache) =
+  make_cache (f (conditions, normal_forms, members, joins, rthms, assumed, covers, memos));
 
 val empty_cache =
   make_cache (Termtab.empty, Termtab.empty, Termtab.empty, Termtab.empty, Inttab.empty, NONE,
-    NONE);
+    NONE, (Termtab.empty, Termtab.empty, Termtab.empty));
 
 fun put_cache_assumed assumed =
-  map_cache (fn (conditions, normal_forms, members, joins, rthms, _, covers) =>
-    (conditions, normal_forms, members, joins, rthms, assumed, covers));
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, _, covers, memos) =>
+    (conditions, normal_forms, members, joins, rthms, assumed, covers, memos));
 
 fun put_cache_covers covers =
-  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, _) =>
-    (conditions, normal_forms, members, joins, rthms, assumed, covers));
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, _, memos) =>
+    (conditions, normal_forms, members, joins, rthms, assumed, covers, memos));
 
 fun map_cache_conditions f =
-  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers) =>
-    (f conditions, normal_forms, members, joins, rthms, assumed, covers));
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers, memos) =>
+    (f conditions, normal_forms, members, joins, rthms, assumed, covers, memos));
 
 fun map_cache_normal_forms f =
-  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers) =>
-    (conditions, f normal_forms, members, joins, rthms, assumed, covers));
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers, memos) =>
+    (conditions, f normal_forms, members, joins, rthms, assumed, covers, memos));
 
 fun map_cache_members f =
-  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers) =>
-    (conditions, normal_forms, f members, joins, rthms, assumed, covers));
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers, memos) =>
+    (conditions, normal_forms, f members, joins, rthms, assumed, covers, memos));
 
 fun map_cache_joins f =
-  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers) =>
-    (conditions, normal_forms, members, f joins, rthms, assumed, covers));
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers, memos) =>
+    (conditions, normal_forms, members, f joins, rthms, assumed, covers, memos));
 
 fun map_cache_rthms f =
-  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers) =>
-    (conditions, normal_forms, members, joins, f rthms, assumed, covers));
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers, memos) =>
+    (conditions, normal_forms, members, joins, f rthms, assumed, covers, memos));
+
+fun map_cache_memos f =
+  map_cache (fn (conditions, normal_forms, members, joins, rthms, assumed, covers, memos) =>
+    (conditions, normal_forms, members, joins, rthms, assumed, covers, f memos));
 
 type run =
  {prover: Proof.context -> thm -> thm option,   (*rewrite_cterm's prover*)
@@ -1970,18 +1995,34 @@ fun under_hyps (m as Mark (skel, ext)) =
   | Done _ => m
   | Kept m' => under_hyps m');
 
-(*the assumed propositions of the premises of ctxt, sorted, memoised by the premise list*)
-fun assumed_props (run: run) ctxt =
+(*the assumed propositions of the premises of ctxt, sorted, and the number of that set in
+  this call (equal sets have one number, so a record is tested by comparing two numbers);
+  memoised by the premise list*)
+fun assumed_here (run: run) ctxt =
   let
     val prems = prems_of ctxt;
     fun compute () =
-      let val props = sort_distinct Term_Ord.fast_term_ord (assumed_props_of prems)
-      in update_cache run (put_cache_assumed (SOME (prems, props))); props end;
+      let
+        val props = sort_distinct Term_Ord.fast_term_ord (assumed_props_of prems);
+        val key = Term.list_comb (Const ("extended_cong assumed", dummyT), props);
+        val id =
+          (case Termtab.lookup (#3 (#memos (! (#cache run)))) key of
+            SOME id => id
+          | NONE =>
+              let
+                val id = serial ();
+                val _ =
+                  update_cache run
+                    (map_cache_memos (fn (a, b, sets) => (a, b, Termtab.update (key, id) sets)));
+              in id end);
+      in update_cache run (put_cache_assumed (SOME (prems, props, id))); (props, id) end;
   in
     (case #assumed (! (#cache run)) of
-      SOME (prems', props) => if pointer_eq (prems', prems) then props else compute ()
+      SOME (prems', props, id) => if pointer_eq (prems', prems) then (props, id) else compute ()
     | NONE => compute ())
   end;
+
+fun assumed_props run ctxt = #1 (assumed_here run ctxt);
 
 fun dep_assumed run ctxt dep =
   null dep orelse
@@ -2039,8 +2080,8 @@ fun lookup_record run ctxt tab key =
   | SOME records =>
       let
         fun valid (Theorem (x, dep)) = if dep_assumed run ctxt dep then SOME x else NONE
-          | valid (Answer (x, props, depth)) =
-              if depth = simp_depth ctxt andalso eq_list (op aconv) (props, assumed_props run ctxt)
+          | valid (Answer (x, id, depth)) =
+              if depth = simp_depth ctxt andalso id = #2 (assumed_here run ctxt)
               then SOME x else NONE;
       in get_first valid records end);
 
@@ -2048,9 +2089,13 @@ fun lookup_record run ctxt tab key =
 fun locally_assumed run ctxt hyps =
   if null hyps then [] else filter (member (op aconv) (assumed_props run ctxt)) hyps;
 
-fun answer_record run ctxt x = Answer (x, assumed_props run ctxt, simp_depth ctxt);
+fun answer_record run ctxt x = Answer (x, #2 (assumed_here run ctxt), simp_depth ctxt);
 
-fun add_record key record = Termtab.map_default (key, []) (cons record);
+(*the newest records of a key first, and no more than 64: under ever new sets of assumed
+  propositions the list of a key would grow without bound and every lookup would walk it; a
+  record that is dropped is computed again when it is needed*)
+fun add_record key record =
+  Termtab.map_default (key, []) (fn records => record :: take 63 records);
 
 fun check_proposition ctxt ct th =
   (case conform ct th of
@@ -2348,21 +2393,36 @@ fun entails_here run ctxt A B : term list option =
   else if is_eq_relation B then NONE
   else if is_eq_relation A then Option.map #dep (member_of run ctxt (Thm.cterm_of ctxt B))
   else
-    let
-      val eqA = normal_form run ctxt A and eqB = normal_form run ctxt B;
-      val A' = normal_term A eqA and B' = normal_term B eqB;
-      val deps = locally_assumed run ctxt (maps Thm.hyps_of (the_list eqA @ the_list eqB));
-    in
-      if A' aconv B' then SOME deps
-      else
-        (tick run Simp_Stats.Engine_Questions;
-         case Cong_Entailment.entailed ctxt [B'] [A'] of
-          [Cong_Entailment.Entails e] =>
-            let val (fx, fy) = related_frees ctxt [A', B'] in
-              proved_path run ctxt e (Thm.cterm_of ctxt fx, Thm.cterm_of ctxt fy)
-              |> Option.map (fn th => deps @ locally_assumed run ctxt (Thm.hyps_of th))
-            end
-        | _ => NONE)
+    let val key = Term.list_comb (Const ("extended_cong entails", dummyT), [A, B]) in
+      (case lookup_record run ctxt (#1 (#memos (! (#cache run)))) key of
+        SOME answer => answer
+      | NONE =>
+          let
+            val eqA = normal_form run ctxt A and eqB = normal_form run ctxt B;
+            val A' = normal_term A eqA and B' = normal_term B eqB;
+            val deps =
+              locally_assumed run ctxt (maps Thm.hyps_of (the_list eqA @ the_list eqB));
+            val answer =
+              if A' aconv B' then SOME deps
+              else
+                (tick run Simp_Stats.Engine_Questions;
+                 case Cong_Entailment.entailed ctxt [B'] [A'] of
+                  [Cong_Entailment.Entails e] =>
+                    let val (fx, fy) = related_frees ctxt [A', B'] in
+                      proved_path run ctxt e (Thm.cterm_of ctxt fx, Thm.cterm_of ctxt fy)
+                      |> Option.map (fn th => deps @ locally_assumed run ctxt (Thm.hyps_of th))
+                    end
+                | _ => NONE);
+            (*a proved entailment holds where its hypotheses are assumed; a failure is kept
+              for this set of assumed propositions and this depth only (F7.4)*)
+            val record =
+              (case answer of
+                SOME dep => Theorem (answer, dep)
+              | NONE => answer_record run ctxt answer);
+            val _ =
+              update_cache run
+                (map_cache_memos (fn (a, b, sets) => (add_record key record a, b, sets)));
+          in answer end)
     end;
 
 (*how a closed relation U reaches the relation of a position, member j*)
@@ -3562,17 +3622,6 @@ fun arg_rel (a: taken) i =
 
 (* way M: the plan of a merge (F5.5 with check_1 and check_8) *)
 
-(*how a run in a member of a group's relation is lifted: the taken rule (its index), its
-  premise for the argument, the conversion from the member to that premise's relation*)
-type lifting = {taken: int, premise: premise, conv: (cterm * cterm -> thm) option};
-
-type pass =
- {arg: int,
-  first: int * premise,    (*the group's first premise in the visiting order: its hypotheses*)
-  rel: rel,                (*the group's relation*)
-  lifting: lifting list,   (*per member; for \<equiv> one*)
-  hyp_args: int list};     (*the other arguments whose placeholder its hypotheses mention*)
-
 (*the standard list of members of the normal forms Rs (Cong_Entailment.join), cached*)
 fun join_of (run: run) ctxt Rs =
   let
@@ -3589,12 +3638,34 @@ fun join_of (run: run) ctxt Rs =
         in #1 x end)
   end;
 
-(*the passes in their order, and the locally assumed hypotheses the plan used; taken in the
-  visiting order*)
-fun merge_plan (run: run) ctxt (taken: taken list) t0 : pass list * term list =
+(*the size of t, counted no further than just above the bound*)
+fun size_upto bound t =
+  let
+    fun count (Abs (_, _, b)) n = if n > bound then n else count b (n + 1)
+      | count (f $ u) n = if n > bound then n else count u (count f (n + 1))
+      | count _ n = n + 1;
+  in count t 0 end;
+
+(*of the arguments is (not empty) the one with the smallest term, then the smallest index; the
+  sizes are counted only as far as the smallest one reaches*)
+fun smallest_arg _ [i] = i
+  | smallest_arg args is =
+      let
+        fun pick bound =
+          (case filter (fn (_, k) => k <= bound)
+              (map (fn i => (i, size_upto bound (nth args i))) is) of
+            [] => pick (4 * bound)
+          | sized => #1 (hd (sort (prod_ord int_ord int_ord o apply2 swap) sized)));
+      in pick 16 end;
+
+(*the passes in their order and the locally assumed hypotheses the plan used, taken in the
+  visiting order; and whether the order rests on the sizes of the node's arguments*)
+fun merge_plan (run: run) ctxt (taken: taken list) t0 : (pass list * term list) * bool =
   let
     val t = Thm.term_of t0;
-    val n = length (snd (strip_comb t));
+    val args = snd (strip_comb t);
+    val n = length args;
+    val by_size = Unsynchronized.ref false;
     val dep = Unsynchronized.ref ([]: term list);
     fun note d = dep := d @ ! dep;
     fun reads k j = member (op =) (#reads (#rule (nth taken k))) j;
@@ -3675,7 +3746,8 @@ fun merge_plan (run: run) ctxt (taken: taken list) t0 : pass list * term list =
     val per_arg = map (fn i => (i, passes_of i)) (0 upto n - 1) |> filter_out (null o #2);
     fun passes i = the (AList.lookup (op =) per_arg i);
     (*edges, i before j: hard when a lifting rule of i reads j; soft when a group of j has
-      hypotheses about i*)
+      hypotheses about i.  On a cycle of soft edges the smallest argument goes first: its pass
+      is the cheap one to run again when a later change makes it stale*)
     fun hard i j =
       exists (fn {lifting, ...}: pass =>
         exists (fn {taken = k, ...}: lifting => reads k j) lifting) (passes i);
@@ -3687,13 +3759,63 @@ fun merge_plan (run: run) ctxt (taken: taken list) t0 : pass list * term list =
             val next =
               (case find_first (free (fn j => fn i => hard j i orelse soft j i)) rest of
                 SOME i => i
-              | NONE => (case find_first (free hard) rest of SOME i => i | NONE => hd rest));
+              | NONE =>
+                  (case filter (free hard) rest of
+                    [] => hd rest
+                  | [i] => i
+                  | is => (by_size := true; smallest_arg args is)));
           in kahn (remove (op =) next rest) (next :: acc) end;
     val order = kahn (map #1 per_arg) [];
     (*the passes of one argument together, by the visiting order of their first rule*)
     val plan =
       maps (fn i => sort (int_ord o apply2 (fn p: pass => #1 (#first p))) (passes i)) order;
-  in (plan, ! dep) end;
+  in ((plan, ! dep), ! by_size) end;
+
+(*The plan depends on the node only through the frames of the taken rules (frame_premises):
+  the rules, the members they reach, and the node's arguments except those that are a plain
+  variable of the left side which the rule does not read (of these only the type).  That is
+  the key.  The plan holds where the hypotheses are assumed on which it and the members of
+  its passes rest: what it proved it proved from them, and where it could not prove that one
+  premise implies another it keeps both, which is right everywhere.  A plan whose order
+  rests on the sizes of the arguments is not kept.*)
+fun merge_plan_memo (run: run) ctxt (rel: rel) (taken: taken list) t0 =
+  let
+    val (_, args) = strip_comb (Thm.term_of t0);
+    fun part (a: taken) =
+      let
+        val rule = #rule a;
+        val lhs_args = snd (strip_comb (#lhs rule));
+        fun arg j u =
+          if not (member (op =) (#reads rule) j) andalso is_Var (nth lhs_args j)
+          then Free (placeholder_name j, Term.fastype_of u) else u;
+        val reached =
+          (case #target a of
+            To_Eq => []
+          | Into (n, _) => [Thm.term_of (#rel n)]);
+      in
+        (*the rule's id as the head of its part of the key*)
+        Term.list_comb (Bound (#id rule), reached @ map_index (fn (j, u) => arg j u) args)
+      end;
+    val key =
+      Term.list_comb (Const ("extended_cong plan", dummyT),
+        map (Thm.term_of o #rel) rel @ map part taken);
+  in
+    (case lookup_record run ctxt (#2 (#memos (! (#cache run)))) key of
+      SOME plan => plan
+    | NONE =>
+        let
+          val (plan as (passes, plan_dep), by_size) = merge_plan run ctxt taken t0;
+          val dep =
+            fold (fn p: pass => fold (fn n: member => union (op aconv) (#dep n)) (#rel p))
+              passes plan_dep;
+          val _ =
+            if by_size then ()
+            else
+              update_cache run
+                (map_cache_memos (fn (a, plans, sets) =>
+                  (a, add_record key (Theorem (plan, dep)) plans, sets)));
+        in plan end)
+  end;
 
 (*the lifter of taken rule a for argument i at the arguments cargs of ct (F5.6 step 3.2):
   (\<And>z. H \<Longrightarrow> S (?s z) (?t z)) \<Longrightarrow> kappa L R, every other premise filled, the
@@ -3926,7 +4048,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
         and merge_extc rel skel ext (taken: taken list) (report: report) entry h ctxt t0 =
           let
             val n = length (#args (hd taken));
-            val (passes, plan_dep) = merge_plan run ctxt taken t0;
+            val (passes, plan_dep) = merge_plan_memo run ctxt rel taken t0;
             val (r, spine, log, early) =
               merge_round taken passes (spine_knowledge run ctxt (Thm.term_of t0) skel ext n)
                 ctxt t0;
