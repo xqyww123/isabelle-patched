@@ -64,6 +64,17 @@ sig
   val safe_solver_tac: Proof.context -> int -> tactic
   val safe_solver: solver
   val prune_params_tac: Proof.context -> tactic
+  (*extended_cong: a theorem read as a congruence rule; the relation argument, if any, is a
+    relation 'a => 'a => prop*)
+  datatype cong_reading =
+      Ordinary                  (*no registered relation other than \<equiv> in it*)
+    | Reflexivity of term       (*C \<Longrightarrow> R x x: the relation R*)
+    | Extended of ext_cong      (*checked*)
+    | Refused of string         (*a failed check, with its message*)
+  val read_cong: Proof.context -> term option -> thm -> cong_reading
+  (*the relations read from the theorem; NONE: nothing added, never an error*)
+  val add_extended_cong: thm -> Context.generic -> Context.generic option
+  val del_extended_cong: thm -> Context.generic -> Context.generic
 end;
 
 structure Simplifier: SIMPLIFIER =
@@ -297,16 +308,30 @@ fun pretty_simpset verbose ctxt =
             ", kept_by_clear_simpset " ^ Bool.toString kept_by_clear_simpset) :: Pretty.fbrk ::
           Pretty.fbreaks (map (Pretty.item o single o pretty_term) patterns));
 
+    (*extended_cong: printed only when not empty*)
+    fun pretty_ext_cong (name, thms) =
+      Pretty.block
+        (pretty_cong_name name :: Pretty.str ":" :: Pretty.fbrk ::
+          Pretty.fbreaks (map pretty_thm_item thms));
+    fun pretty_condition_solver (name, {priority, has_solver}) =
+      Pretty.str (name ^ ": priority " ^ string_of_int priority ^
+        (if has_solver then ", with its solver" else ", by the prover"));
+    fun nonempty_list title f xs = if null xs then [] else [Pretty.big_list title (map f xs)];
+
     val ss = dest_ss (simpset_of ctxt);
+    val ext = dest_extended (simpset_of ctxt);
     val simproc_space = Name_Space.space_of_table (get_simprocs ctxt);
     val simprocs = Name_Space.markups_entries verbose ctxt simproc_space (#simprocs ss);
     val congprocs = Name_Space.markups_entries verbose ctxt simproc_space (#congprocs ss);
   in
-    [Pretty.big_list "simplification rules:" (map (pretty_thm_item o #2) (#simps ss)),
-      Pretty.big_list "simplification procedures:" (map pretty_simproc simprocs),
+    [Pretty.big_list "simplification rules:" (map (pretty_thm_item o #2) (#simps ss))] @
+    nonempty_list "rules of relations:" (pretty_thm_item o #2) (#relation_simps ext) @
+     [Pretty.big_list "simplification procedures:" (map pretty_simproc simprocs),
       Pretty.big_list "congruence procedures:" (map pretty_congproc congprocs),
-      Pretty.big_list "congruences:" (map pretty_cong (#congs ss)),
-      Pretty.big_list "mksimps handlers:" (map pretty_mksimps_handler (#mksimps_handlers ss)),
+      Pretty.big_list "congruences:" (map pretty_cong (#congs ss))] @
+    nonempty_list "extended congruences:" pretty_ext_cong (#extended_congs ext) @
+    nonempty_list "condition solvers:" pretty_condition_solver (#condition_solvers ext) @
+     [Pretty.big_list "mksimps handlers:" (map pretty_mksimps_handler (#mksimps_handlers ss)),
       Pretty.strs ("loopers:" :: map quote (#loopers ss)),
       Pretty.strs ("unsafe solvers:" :: map quote (#unsafe_solvers ss)),
       Pretty.strs ("safe solvers:" :: map quote (#safe_solvers ss))]
@@ -336,14 +361,16 @@ fun generic_simp_tac safe mode ctxt =
       (solve_tac i ORELSE TRY ((loop_tac THEN_ALL_NEW simp_loop_tac) i));
   in PREFER_GOAL (simp_loop_tac 1) end;
 
-local
-
-fun simp rew mode ctxt thm =
+(*the prover of the simplification tactics: the subgoaler with the unsafe solvers of ctxt*)
+fun simp_prover ctxt =
   let
     val (unsafe_solvers, _) = solvers ctxt;
     val tacf = solve_all_tac (rev unsafe_solvers);
-    fun prover s th = Option.map #1 (Seq.pull (tacf s th));
-  in rew mode prover ctxt thm end;
+  in fn s => fn th => Option.map #1 (Seq.pull (tacf s th)) end;
+
+local
+
+fun simp rew mode ctxt thm = rew mode (simp_prover ctxt) ctxt thm;
 
 in
 
@@ -385,6 +412,578 @@ val      asm_rewrite = simp_cterm (false, true, false);
 val     full_rewrite = simp_cterm (true, false, false);
 val   asm_lr_rewrite = simp_cterm (true, true, false);
 val asm_full_rewrite = simp_cterm (true, true, true);
+
+
+
+(** extended congruence rules (extended_cong, F8.1, F8.2) **)
+
+datatype cong_reading =
+    Ordinary
+  | Reflexivity of term
+  | Extended of ext_cong
+  | Refused of string;
+
+local
+
+fun is_eq_relation (Const ("Pure.eq", _)) = true
+  | is_eq_relation _ = false;
+
+fun string_of ctxt = Syntax.string_of_term ctxt;
+fun with_thm ctxt th text = text ^ "\n" ^ Thm.string_of_thm ctxt th;
+
+(*a relation as the user writes it: without the judgment, eta-contracted*)
+fun string_of_relation ctxt (Abs (x, T, Abs (y, U, body))) =
+      string_of ctxt
+        (Envir.eta_contract (Abs (x, T, Abs (y, U, Object_Logic.drop_judgment ctxt body))))
+  | string_of_relation ctxt R = string_of ctxt R;
+
+
+(* texts (drafts, plan 3.7) *)
+
+fun no_transitivity R =
+  "No transitivity rule for the relation " ^ R ^ ": declare one with [trans] before [cong " ^
+    quote R ^ "]";
+fun not_accepted P R =
+  "The condition " ^ P ^ " of this rule of the relation " ^ R ^
+    " is not accepted by any condition solver:";
+fun not_of_relation P R =
+  "The condition " ^ P ^ " of this rule of the relation " ^ R ^
+    " mentions a variable that is not a variable of the relation:";
+fun bad_relation R =
+  "Bad relation " ^ R ^ ": it must be a constant or fixed variable other than = applied to \
+  \arguments, two of which are the related terms";
+fun not_registered R =
+  R ^ " is not a registered relation: declare its reflexivity theorem with [cong " ^ quote R ^
+    "] first:";
+fun not_statement R = "The conclusion is not a statement of the relation " ^ R ^ ":";
+fun undetermined v P =
+  "Bad congruence rule: the conclusion does not determine the variable " ^ v ^
+    " of the premise " ^ P ^ ":";
+fun bad_premise P =
+  "Bad congruence rule: the premise " ^ P ^ " must relate an argument of the left-hand side \
+  \to a new variable, or must not mention the right-hand side:";
+fun relates_by R =
+  "This congruence rule relates by " ^ R ^ ": declare it with [cong \"S\"], where S is the \
+  \relation of its conclusion:";
+fun delete_by R =
+  "This congruence rule relates by " ^ R ^ ": delete it with [cong del \"S\"], where S is the \
+  \relation of its conclusion:";
+val bad_shape =
+  "Bad congruence rule: its conclusion must relate f t\<^sub>1 \<dots> t\<^sub>n to \
+  \f u\<^sub>1 \<dots> u\<^sub>n, f a constant or free variable:";
+fun two_premises t =
+  "Bad congruence rule: the argument " ^ t ^ " has two premises:";
+fun not_frozen u t =
+  "Bad congruence rule: the argument " ^ u ^ " of the right-hand side is neither the \
+  \argument " ^ t ^ " of the left-hand side nor the new variable of a premise:";
+fun own_variables P =
+  "Bad congruence rule: the relation of the premise " ^ P ^
+    " mentions a variable bound in this premise:";
+fun bad_hypothesis P =
+  "Bad congruence rule: a hypothesis of the premise " ^ P ^ " mentions a variable that is \
+  \neither on the left-hand side nor the new variable of an earlier premise:";
+fun not_new v P =
+  "Bad congruence rule: the new variable " ^ v ^ " of the premise " ^ P ^ " occurs elsewhere \
+  \than in this premise, its place on the right-hand side and hypotheses of later premises:";
+fun converse_of_registered R S =
+  "The relation " ^ R ^ " is the converse of the registered relation " ^ S ^
+    ": register only one of them:";
+val is_reflexivity =
+  "This is a reflexivity theorem: register its relation R with [cong \"R\"]:";
+val no_unregistering = "A registered relation cannot be removed:";
+fun frozen_warning ts =
+  "This congruence rule gives no premise to the " ^
+    (case ts of [t] => "argument " ^ t ^ ", so it is" | _ => "arguments " ^ commas ts ^
+      ", so they are") ^
+    " frozen: never simplified where the rule is taken:";
+
+
+(* relations *)
+
+(*the relation of [cong "R"] as a proposition-valued relation; its free variables that are
+  not fixed made schematic: they stand for parameters*)
+fun kernel_relation ctxt R =
+  let
+    val T = Term.domain_type (Term.fastype_of R);
+    val R' =
+      R |> Term.map_aterms (fn t as Free (x, U) =>
+        if Variable.is_fixed ctxt x then t else Var ((x, 0), U) | t => t);
+  in
+    Envir.beta_eta_contract
+      (Abs ("x", T, Abs ("y", T, Object_Logic.ensure_propT ctxt (R' $ Bound 1 $ Bound 0))))
+  end;
+
+(*the statement of R about two new variables*)
+fun statement R =
+  let
+    val T = Term.domain_type (Term.fastype_of R);
+    val i = Term.maxidx_of_term R + 1;
+    val l = Var (("l", i), T) and r = Var (("r", i), T);
+  in (Envir.beta_norm (R $ l $ r), (l, r)) end;
+
+(*a proposition as a statement: its relation (Pure.eq for \<equiv>), the related terms, and
+  whether the object logic's equality was rewritten to \<equiv>*)
+fun read_prop ctxt prop =
+  (case prop of
+    Const ("Pure.eq", T) $ l $ r => SOME (Const ("Pure.eq", T), (l, r), false)
+  | _ =>
+      (case Local_Defs.meta_rewrite_conv ctxt (Thm.cterm_of ctxt prop) |> Thm.rhs_of
+          |> Thm.term_of of
+        Const ("Pure.eq", T) $ l $ r => SOME (Const ("Pure.eq", T), (l, r), true)
+      | _ =>
+          (case Cong_Entailment.read_statement ctxt prop of
+            SOME (U, lr) => SOME (U, lr, false)
+          | NONE => NONE)));
+
+(*\<equiv> or the object logic's equality*)
+fun is_equality ctxt R =
+  let val (st, (l, r)) = statement R in
+    (case read_prop ctxt st of
+      SOME (U, (l', r'), _) => is_eq_relation U andalso l' aconv l andalso r' aconv r
+    | NONE => false)
+  end;
+
+fun converse R =
+  let val T = Term.domain_type (Term.fastype_of R)
+  in Envir.beta_eta_contract (Abs ("x", T, Abs ("y", T, R $ Bound 0 $ Bound 1))) end;
+
+
+(* reading a congruence rule (F8.1) *)
+
+fun prepare_rule ctxt th =
+  Thm.transfer' ctxt th
+  |> (fn th' =>
+      (case Thm.prop_of th' of
+        Const ("Pure.all", _) $ _ => Thm.forall_elim_vars (Thm.maxidx_of th' + 1) th'
+      | _ => th'))
+  |> Drule.zero_var_indexes;
+
+datatype premise_reading =
+    Condition
+  | Argument of
+     {arg: int, params: (string * typ) list, hyps: term list, rel: term, new: indexname * typ,
+      converted: bool, own: bool};
+
+(*a premise \<And>z. H \<Longrightarrow> S (t z) (u z), u the i-th variable of the right-hand side*)
+fun read_premise ctxt ts us prem =
+  let
+    val params = Logic.strip_params prem;
+    val (zs, ctxt') = Variable.variant_fixes (map #1 params) ctxt;
+    val frees = map2 (fn z => fn (_, T) => Free (z, T)) zs params;
+    val concl = Term.subst_bounds (rev frees, Logic.strip_assums_concl prem);
+    fun abstract t = Envir.eta_contract (fold_rev Term.lambda frees t);
+  in
+    (case read_prop ctxt' concl of
+      SOME (S, (a, b), converted) =>
+        (case abstract b of
+          b' as Var v =>
+            (case find_index (fn u => u aconv b') us of
+              ~1 => Condition
+            | i =>
+                if nth ts i aconv abstract a then
+                  Argument {arg = i, params = params, hyps = Logic.strip_assums_hyp prem,
+                    rel = S, new = v, converted = converted,
+                    own = exists (fn z => Term.exists_subterm (fn t => t aconv z) S) frees}
+                else Condition)
+        | _ => Condition)
+    | NONE => Condition)
+  end;
+
+fun var_occurrences v t =
+  Term.fold_aterms (fn Var w => if w = v then Integer.add 1 else I | _ => I) t 0;
+
+(*the record of an extended rule (F2.4), after the checks of plan 3.2 with restriction 6;
+  Ordinary when every relation in it is \<equiv>*)
+fun read_extended ctxt th0 thm0 kappa lr concl_converted =
+  let
+    val fail = Refused o with_thm ctxt th0;
+    (*stored eta-contracted, as its patterns are read: a premise's left term is then the
+      argument the pattern matched*)
+    val thm = Drule.eta_contraction_rule thm0;
+    val (l, r) = apply2 Envir.eta_contract lr;
+    val prems = Thm.prems_of thm;
+    val (f, ts) = Term.strip_comb l;
+    val (g, us) = Term.strip_comb r;
+    val positions = 0 upto length ts - 1;
+  in
+    if not (is_Const f orelse is_Free f) orelse not (f aconv g) orelse length us <> length ts
+    then if is_eq_relation kappa then Ordinary else fail bad_shape
+    else
+      let
+        val readings = map (read_premise (Variable.declare_thm thm ctxt) ts us) prems;
+        (*the argument premises with their places among the premises*)
+        val args =
+          map_filter I (map_index (fn (j, Argument a) => SOME (j, a) | _ => NONE) readings);
+        val conds = map_filter I (map_index (fn (j, Condition) => SOME j | _ => NONE) readings);
+        val cond_props = map (nth prems) conds;
+        val lvars = Term.add_vars l [];
+        val kvars = Term.add_vars kappa [];
+        val news = map (#new o #2) args;
+        fun has_premise k = exists (fn (_, a) => #arg a = k) args;
+        fun occurs v t = var_occurrences v t > 0;
+        fun prem j = string_of ctxt (nth prems j);
+        fun var v = string_of ctxt (Var v);
+
+        (*restriction 1: one premise per argument; restriction 6*)
+        fun check_args () =
+          (case duplicates (op =) (map (#arg o #2) args) of
+            k :: _ => SOME (two_premises (string_of ctxt (nth ts k)))
+          | [] => get_first (fn (j, a) => if #own a then SOME (own_variables (prem j)) else NONE)
+              args);
+        fun check_frozen () =
+          get_first (fn k =>
+              if has_premise k orelse nth us k aconv nth ts k then NONE
+              else SOME (not_frozen (string_of ctxt (nth us k)) (string_of ctxt (nth ts k))))
+            positions;
+        (*restriction 1: a new variable is not on the left-hand side, nowhere else on the
+          right-hand side, not in the conclusion relation*)
+        fun check_new () =
+          get_first (fn (j, a) =>
+              let val v = #new a in
+                if member (op =) lvars v orelse occurs v kappa orelse
+                  exists (fn k => k <> #arg a andalso occurs v (nth us k)) positions
+                then SOME (not_new (var v) (prem j)) else NONE
+              end)
+            args;
+        (*restrictions 2 and 3: conditions and premise relations mention no new variable, and
+          their variables are fixed by the left-hand side or the conclusion relation*)
+        fun check_determined () =
+          let
+            fun determined j t =
+              get_first (fn v =>
+                  if member (op =) lvars v orelse member (op =) kvars v then NONE
+                  else if member (op =) news v then SOME (bad_premise (prem j))
+                  else SOME (undetermined (var v) (prem j)))
+                (rev (Term.add_vars t []));
+          in
+            get_first (fn j => determined j (nth prems j)) conds
+            |> (fn NONE => get_first (fn (j, a) => determined j (#rel a)) args | some => some)
+          end;
+        (*restriction 4: hypotheses mention the left-hand side and new variables of earlier
+          premises*)
+        fun check_hyps () =
+          get_first (fn (j, a) =>
+              let val earlier = map (#new o #2) (filter (fn (i, _) => i < j) args) in
+                if forall (fn v => member (op =) lvars v orelse member (op =) earlier v)
+                  (fold Term.add_vars (#hyps a) [])
+                then NONE else SOME (bad_hypothesis (prem j))
+              end)
+            args;
+      in
+        if is_eq_relation kappa andalso forall (is_eq_relation o #rel o #2) args then Ordinary
+        else
+          (case get_first (fn check => check ())
+              [check_args, check_frozen, check_new, check_determined, check_hyps] of
+            SOME text => fail text
+          | NONE =>
+              let
+                fun meets vs t = exists (member (op =) vs) (Term.add_vars t []);
+                fun arg_vars k = Term.add_vars (nth ts k) [];
+                val reads =
+                  positions |> filter (fn k =>
+                    (case nth ts k of
+                      Var v =>
+                        var_occurrences v l <> 1 orelse
+                        exists (occurs v) (kappa :: cond_props @ map (#rel o #2) args)
+                    | _ => true));
+                val all_hyps = maps (#hyps o #2) args;
+                val hyp_reads = positions |> filter (fn k => exists (meets (arg_vars k)) all_hyps);
+                fun hyp_vars hyps =
+                  positions |> filter (fn k =>
+                    exists (meets (arg_vars k)) hyps orelse
+                    exists (fn (_, a) => #arg a = k andalso exists (occurs (#new a)) hyps) args);
+                val premises =
+                  args |> map (fn (j, a) =>
+                    {arg = #arg a, index = j, params = #params a, hyps = #hyps a, rel = #rel a,
+                      new = #new a, hyp_vars = hyp_vars (#hyps a)});
+                val position_fixed =
+                  exists (not o member (op =) lvars) kvars orelse
+                  exists (not o member (op =) (Term.add_tvars l [])) (Term.add_tvars kappa []);
+                (*argument premises and the conclusion with \<equiv> (F8.1); conditions as written*)
+                fun meta_rewrite ctxt' = Local_Defs.meta_rewrite_conv ctxt';
+                fun prem_conv (Argument {converted = true, ...}) =
+                      Conv.params_conv ~1 (fn ctxt' => Conv.concl_conv ~1 (meta_rewrite ctxt'))
+                        ctxt
+                  | prem_conv _ = Conv.all_conv;
+                val concl_conv = if concl_converted then meta_rewrite ctxt else Conv.all_conv;
+                val thm' =
+                  Conv.fconv_rule (fold_rev (Conv.implies_conv o prem_conv) readings concl_conv)
+                    thm;
+              in
+                Extended
+                 {thm = Thm.trim_context thm', name = Thm.get_name_hint th0, id = serial (),
+                  lhs = l, concl = kappa, conds = conds, premises = premises,
+                  frozen = filter_out has_premise positions, reads = reads,
+                  hyp_reads = hyp_reads, position_fixed = position_fixed}
+              end)
+      end
+  end;
+
+in
+
+fun read_cong ctxt opt_R th0 =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val thm = prepare_rule ctxt th0;
+    val concl = Thm.concl_of thm;
+    val fail = Refused o with_thm ctxt th0;
+    fun reading kappa (l, r) converted =
+      if not (is_eq_relation kappa) andalso l aconv r andalso is_Var l
+      then Reflexivity kappa
+      else read_extended ctxt th0 thm kappa (l, r) converted;
+  in
+    (case opt_R of
+      NONE =>
+        (case read_prop ctxt concl of
+          SOME (kappa, lr, converted) => reading kappa lr converted
+        | NONE => Ordinary)
+    | SOME R0 =>
+        let
+          val R = Logic.incr_indexes ([], Thm.maxidx_of thm + 1) R0;
+          val name = string_of_relation ctxt R0;
+          val (st, (lv, rv)) = statement R;
+        in
+          if is_equality ctxt R then
+            (case read_prop ctxt concl of
+              SOME (kappa, lr, converted) =>
+                if is_eq_relation kappa then reading kappa lr converted
+                else fail (not_statement name)
+            | NONE => Ordinary)
+          else
+            (case try (Pattern.match thy (st, concl)) (Vartab.empty, Vartab.empty) of
+              NONE => fail (not_statement name)
+            | SOME env =>
+                let val (l, r) = apply2 (Envir.subst_term env) (lv, rv) in
+                  if l aconv r andalso is_Var l
+                  then Reflexivity (Envir.beta_eta_contract (Envir.subst_term env R))
+                  else
+                    (case read_prop ctxt concl of
+                      SOME (kappa, lr, converted) =>
+                        if is_eq_relation kappa then fail (bad_relation name)
+                        else reading kappa lr converted
+                    | NONE => fail (not_registered name))
+                end)
+        end)
+  end;
+
+
+(* the relation solvers (F8.2): one pair shared by all relations *)
+
+(*the subgoal states a registered relation other than \<equiv> that does not mention its
+  parameters; closed by the relation's reflexivity, its conditions proved as conditions*)
+fun relation_solver_tac match ctxt =
+  SUBGOAL (fn (goal, i) => fn st =>
+    let
+      val names = Term.declare_free_names goal (Variable.names_of ctxt);
+      val frees = map Free (Name.invent_names names "z" (map #2 (Logic.strip_params goal)));
+      val concl = Term.subst_bounds (rev frees, Logic.strip_assums_concl goal);
+      fun param t = member (op aconv) frees t;
+    in
+      (case Cong_Entailment.read_statement ctxt concl of
+        SOME (U, _) =>
+          if is_eq_relation U orelse Term.exists_subterm param U then no_tac st
+          else
+            (case Cong_Entailment.reflexivity ctxt (Thm.maxidx_of st) U of
+              SOME refl0 =>
+                (case prove_conditions (simp_prover ctxt) ctxt refl0 of
+                  SOME refl => (if match then match_tac else resolve_tac) ctxt [refl] i st
+                | NONE => no_tac st)
+            | NONE => no_tac st)
+      | NONE => no_tac st)
+    end);
+
+val relation_unsafe_solver = mk_solver "relation unsafe" (relation_solver_tac false);
+val relation_safe_solver = mk_solver "relation safe" (relation_solver_tac true);
+
+
+(* registering a relation by its reflexivity theorem (F8.2, plan 3.1) *)
+
+datatype 'a checked = Good of 'a | Bad of string;
+
+(*conds \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z, an instance of a rule declared [trans]*)
+fun transitivity_of ctxt R =
+  let
+    val T = Term.domain_type (Term.fastype_of R);
+    val i = Term.maxidx_of_term R + 1;
+    val x = Var (("x", i), T) and y = Var (("y", i), T) and z = Var (("z", i), T);
+    fun st a b = Envir.beta_norm (R $ a $ b);
+    val target = Thm.cterm_of ctxt (Logic.mk_conjunction_list [st x y, st y z, st x z]);
+    fun instance th0 =
+      let val th = Thm.incr_indexes (i + 1) (Thm.transfer' ctxt th0) in
+        (case rev (Thm.prems_of th) of
+          p2 :: p1 :: _ =>
+            let val pattern = Logic.mk_conjunction_list [p1, p2, Thm.concl_of th] in
+              (case try Thm.match (Thm.cterm_of ctxt pattern, target) of
+                SOME insts => SOME (Thm.instantiate_beta insts th)
+              | NONE => NONE)
+            end
+        | _ => NONE)
+      end;
+  in get_first instance (Calculation.get_trans_rules ctxt) end;
+
+(*the checks of plan 3.1 (and the converse, F8.2): the transitivity rule*)
+fun check_registration ctxt R thm =
+  let
+    val name = string_of_relation ctxt R;
+    val (head, args) =
+      Term.strip_comb (Object_Logic.drop_judgment ctxt (Envir.beta_norm (R $ Bound 1 $ Bound 0)));
+    val shape =
+      (case head of Const _ => true | Free (x, _) => Variable.is_fixed ctxt x | _ => false) andalso
+      length (filter (fn t => t = Bound 1) args) = 1 andalso
+      length (filter (fn t => t = Bound 0) args) = 1 andalso
+      forall (fn t => t = Bound 0 orelse t = Bound 1 orelse not (Term.is_open t)) args;
+    val registered_converse =
+      let val (st, (l, r)) = statement R in
+        (case Cong_Entailment.read_statement ctxt st of
+          SOME (S, (a, b)) => if a aconv r andalso b aconv l then SOME S else NONE
+        | NONE => NONE)
+      end;
+    val rvars = Term.add_vars R [];
+    fun check_conditions conds =
+      get_first (fn c =>
+          if exists (not o member (op =) rvars) (Term.add_vars c [])
+          then SOME (not_of_relation (string_of ctxt c) name)
+          else if not (condition_accepted ctxt (Envir.beta_eta_contract c))
+          then SOME (not_accepted (string_of ctxt c) name)
+          else NONE)
+        conds;
+  in
+    if not shape orelse is_equality ctxt (converse R) then Bad (bad_relation name)
+    else
+      (case registered_converse of
+        SOME S => Bad (converse_of_registered name (string_of_relation ctxt S))
+      | NONE =>
+          (case transitivity_of ctxt R of
+            NONE => Bad (no_transitivity name)
+          | SOME trans =>
+              (case check_conditions (Thm.prems_of thm) of
+                SOME text => Bad text
+              | NONE =>
+                  (case check_conditions (take (Thm.nprems_of trans - 2) (Thm.prems_of trans)) of
+                    SOME text => Bad text
+                  | NONE => Good trans))))
+  end;
+
+(*the relation with the engine, the reflexivity theorem a simp rule, the relation solvers*)
+fun register_relation R th0 context =
+  let
+    val ctxt = Context.proof_of context;
+    val thm = prepare_rule ctxt th0;
+  in
+    (case check_registration ctxt R thm of
+      Bad text =>
+        if Cong_Entailment.written_by_user context then error (with_thm ctxt th0 text)
+        else context
+    | Good trans =>
+        context
+        |> Cong_Entailment.register_relation rewrite
+            {relation = R, reflexivity = thm, transitivity = trans}
+        |> map_simpset (fn ctxt' =>
+            ctxt'
+            |> Context_Position.set_visible false
+            |> add_simp th0
+            |> Context_Position.restore_visible ctxt'
+            |> add_unsafe_solver relation_unsafe_solver
+            |> add_safe_solver relation_safe_solver))
+  end;
+
+
+(* declarations (F8.1) *)
+
+(*[cong], [cong del]; [cong "R"], [cong del "R"]; the modifiers simp cong:, cong add:, cong del:*)
+datatype source = Plain | Named of term | Modifier;
+
+fun cong_declaration add source th context =
+  let
+    val ctxt = Context.proof_of context;
+    val user = Cong_Entailment.written_by_user context;
+    fun bad text = if user then error text else context;
+    fun today () = map_simpset ((if add then add_cong else del_cong) th) context;
+    fun extended (rule: ext_cong) =
+     (if add andalso user andalso not (null (#frozen rule)) then
+        let val ts = snd (Term.strip_comb (#lhs rule)) in
+          warning
+            (with_thm ctxt th (frozen_warning (map (string_of ctxt o nth ts) (#frozen rule))))
+        end
+      else ();
+      map_simpset ((if add then add_ext_cong else del_ext_cong) rule) context);
+    (*a relation in the rule other than \<equiv>*)
+    fun relation_text (rule: ext_cong) =
+      string_of_relation ctxt
+        (if is_eq_relation (#concl rule) then
+          the_default (#concl rule)
+            (find_first (not o is_eq_relation) (map #rel (#premises rule)))
+        else #concl rule);
+  in
+    (case source of
+      Named R =>
+        (case read_cong ctxt (SOME (kernel_relation ctxt R)) th of
+          Ordinary => if user then today () else context
+        | Reflexivity kappa =>
+            if add then register_relation kappa th context
+            else bad (with_thm ctxt th no_unregistering)
+        | Extended rule => extended rule
+        | Refused text => bad text)
+    | _ =>
+        if not (Cong_Entailment.has_relations ctxt) then today ()
+        else
+          (case read_cong ctxt NONE th of
+            Ordinary => today ()
+          | Reflexivity _ =>
+              bad (with_thm ctxt th (if add then is_reflexivity else no_unregistering))
+          | Extended rule =>
+              (case source of
+                Modifier => extended rule
+              | _ =>
+                  bad (with_thm ctxt th
+                    ((if add then relates_by else delete_by) (relation_text rule))))
+          | Refused text => bad text))
+  end;
+
+fun cong_attribute add source = Thm.declaration_attribute (cong_declaration add source);
+
+fun entailment_attribute opt_R =
+  Thm.declaration_attribute (fn th => fn context =>
+    Cong_Entailment.declare_rule rewrite
+      (Option.map (kernel_relation (Context.proof_of context)) opt_R) th context);
+
+(*the relation of [cong "R"]: a binary relation on one type (interface_for_phase2 0.1)*)
+fun read_relation ctxt s =
+  let
+    val ctxt' = Proof_Context.set_mode Proof_Context.mode_pattern ctxt;
+    val aT = TVar (("'a", 0), []) and bT = TVar (("'b", 0), []);
+  in
+    Syntax.parse_term ctxt' s
+    |> Type.constraint (Type_Infer.paramify_vars (aT --> aT --> bT))
+    |> Syntax.check_term ctxt'
+  end;
+
+val relation_arg =
+  Scan.peek (fn context => Args.named_term (read_relation (Context.proof_of context)));
+
+val cong_att =
+  Scan.lift (Args.$$$ "entailment") |--
+    (Scan.lift Args.del >> K (Thm.declaration_attribute Cong_Entailment.delete_rule) ||
+      Scan.option relation_arg >> entailment_attribute) ||
+  Scan.lift Args.del |-- Scan.option relation_arg >>
+    (fn opt_R => cong_attribute false (case opt_R of NONE => Plain | SOME R => Named R)) ||
+  Scan.lift (Scan.option Args.add) |-- Scan.option relation_arg >>
+    (fn opt_R => cong_attribute true (case opt_R of NONE => Plain | SOME R => Named R));
+
+val cong_modifier_add = cong_attribute true Modifier;
+val cong_modifier_del = cong_attribute false Modifier;
+
+fun add_extended_cong th context =
+  (case read_cong (Context.proof_of context) NONE th of
+    Extended rule => SOME (map_simpset (add_ext_cong rule) context)
+  | _ => NONE);
+
+fun del_extended_cong th context =
+  (case read_cong (Context.proof_of context) NONE th of
+    Extended rule => map_simpset (del_ext_cong rule) context
+  | _ => context);
+
+end;
 
 
 
@@ -450,7 +1049,7 @@ val cong_format = Scan.succeed (Thm.rule_attribute [] (Context.proof_of #> mk_co
 val _ = Theory.setup
  (Attrib.setup \<^binding>\<open>simp\<close> (Attrib.add_del simp_add simp_del)
     "declaration of Simplifier rewrite rule" #>
-  Attrib.setup \<^binding>\<open>cong\<close> (Attrib.add_del cong_add cong_del)
+  Attrib.setup \<^binding>\<open>cong\<close> cong_att
     "declaration of Simplifier congruence rule" #>
   Attrib.setup \<^binding>\<open>simproc\<close> simproc_att
     "declaration of simplification procedures" #>
@@ -462,9 +1061,9 @@ val _ = Theory.setup
 (** method syntax **)
 
 val cong_modifiers =
- [Args.$$$ congN -- Args.colon >> K (Method.modifier cong_add \<^here>),
-  Args.$$$ congN -- Args.add -- Args.colon >> K (Method.modifier cong_add \<^here>),
-  Args.$$$ congN -- Args.del -- Args.colon >> K (Method.modifier cong_del \<^here>)];
+ [Args.$$$ congN -- Args.colon >> K (Method.modifier cong_modifier_add \<^here>),
+  Args.$$$ congN -- Args.add -- Args.colon >> K (Method.modifier cong_modifier_add \<^here>),
+  Args.$$$ congN -- Args.del -- Args.colon >> K (Method.modifier cong_modifier_del \<^here>)];
 
 val simp_modifiers =
  [Args.$$$ simpN -- Args.colon >> K (Method.modifier simp_add \<^here>),
