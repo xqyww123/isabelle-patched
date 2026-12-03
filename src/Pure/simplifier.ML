@@ -594,16 +594,15 @@ fun var_occurrences v t =
 
 (*the record of an extended rule (F2.4), after the checks of plan 3.2 with restriction 6;
   Ordinary when every relation in it is \<equiv>*)
-fun read_extended ctxt th0 thm0 kappa lr concl_converted =
+fun read_extended ctxt th0 thm kappa (l, r) concl_converted =
   let
     val fail = Refused o with_thm ctxt th0;
-    (*stored eta-contracted, as its patterns are read: a premise's left term is then the
-      argument the pattern matched*)
-    val thm = Drule.eta_contraction_rule thm0;
-    val (l, r) = apply2 Envir.eta_contract lr;
+    (*the rule is stored as declared (a condition \<forall>n. P n must keep its binder for the
+      prover); only its patterns are read eta-contracted, and the traversal eliminates the
+      premises of an instance up to beta-eta*)
     val prems = Thm.prems_of thm;
-    val (f, ts) = Term.strip_comb l;
-    val (g, us) = Term.strip_comb r;
+    val (f, ts) = Term.strip_comb l ||> map Envir.eta_contract;
+    val (g, us) = Term.strip_comb r ||> map Envir.eta_contract;
     val positions = 0 upto length ts - 1;
   in
     if not (is_Const f orelse is_Free f) orelse not (f aconv g) orelse length us <> length ts
@@ -712,7 +711,7 @@ fun read_extended ctxt th0 thm0 kappa lr concl_converted =
               in
                 Extended
                  {thm = Thm.trim_context thm', name = Thm.get_name_hint th0, id = serial (),
-                  lhs = l, concl = kappa, conds = conds, premises = premises,
+                  lhs = Envir.eta_contract l, concl = kappa, conds = conds, premises = premises,
                   frozen = filter_out has_premise positions, reads = reads,
                   hyp_reads = hyp_reads, position_fixed = position_fixed}
               end)
@@ -918,7 +917,10 @@ fun cong_declaration add source th context =
     (case source of
       Named R =>
         (case read_cong ctxt (SOME (kernel_relation ctxt R)) th of
-          Ordinary => if user then today () else context
+          (*an equality as written (read_cong_relation records it as \<equiv>) on an ordinary
+            rule is [cong], in every application of the declaration; a rule that became
+            ordinary where a morphism instantiated its relation by an equality is skipped*)
+          Ordinary => if is_eq_relation R orelse user then today () else context
         | Reflexivity kappa =>
             if add then register_relation kappa th context
             else bad (with_thm ctxt th no_unregistering)
@@ -961,13 +963,27 @@ fun read_relation ctxt s =
 val relation_arg =
   Scan.peek (fn context => Args.named_term (read_relation (Context.proof_of context)));
 
+(*the relation of [cong "R"], [cong del "R"]: an equality as written (\<equiv> or the object
+  logic's) is kept as \<equiv>, which no morphism changes; so a later application can tell it
+  from a relation that a morphism has turned into an equality*)
+fun read_cong_relation ctxt s =
+  let val R = read_relation ctxt s in
+    if is_equality ctxt (kernel_relation ctxt R) then
+      let val T = Term.domain_type (Term.fastype_of R)
+      in Const ("Pure.eq", T --> T --> propT) end
+    else R
+  end;
+
+val cong_relation_arg =
+  Scan.peek (fn context => Args.named_term (read_cong_relation (Context.proof_of context)));
+
 val cong_att =
   Scan.lift (Args.$$$ "entailment") |--
     (Scan.lift Args.del >> K (Thm.declaration_attribute Cong_Entailment.delete_rule) ||
       Scan.option relation_arg >> entailment_attribute) ||
-  Scan.lift Args.del |-- Scan.option relation_arg >>
+  Scan.lift Args.del |-- Scan.option cong_relation_arg >>
     (fn opt_R => cong_attribute false (case opt_R of NONE => Plain | SOME R => Named R)) ||
-  Scan.lift (Scan.option Args.add) |-- Scan.option relation_arg >>
+  Scan.lift (Scan.option Args.add) |-- Scan.option cong_relation_arg >>
     (fn opt_R => cong_attribute true (case opt_R of NONE => Plain | SOME R => Named R));
 
 val cong_modifier_add = cong_attribute true Modifier;

@@ -423,7 +423,7 @@ type premise =
                                     its hypotheses (way S)*)
 
 type ext_cong =
- {thm: thm,                       (*as declared, zero_var_indexes, trimmed*)
+ {thm: thm,                       (*as declared, its statements of \<equiv> converted, trimmed*)
   name: Thm_Name.T,
   id: serial,                     (*key of the run's cache of incremented rules*)
   lhs: term,                      (*f t1 ... tn*)
@@ -1751,7 +1751,7 @@ type cache =
   normal_forms: thm option record list Termtab.table,  (*key: the relation*)
   members: member option record list Termtab.table,    (*key: the relation term*)
   joins: (term list * entailment list) Termtab.table,  (*key: the input list as a term*)
-  rthms: (thm * (cterm * cterm)) Inttab.table,
+  rthms: (thm * (cterm * cterm) * bool) Inttab.table,
     (*incremented extended rules with the two sides of their conclusion, by id*)
   assumed: (thm list * term list) option,
     (*memo: the last prems_of list and its assumed propositions, sorted by fast_term_ord*)
@@ -1867,10 +1867,14 @@ fun eq_node (run: run) ctxt u =
         member (op =) heads a andalso
         (case Congtab.lookup tab a of
           SOME ({to_eq, ...}: ext_entry) =>
-            let val thy = Proof_Context.theory_of ctxt in
-              exists (fn rule: ext_cong => Pattern.matches thy (#lhs rule, u))
-                (Item_Net.retrieve_matching to_eq (Envir.eta_contract u))
-            end
+            (*under a binder of a rule's left side u has loose bound variables, which a
+              match cannot take: then any retrieved rule counts*)
+            (case Item_Net.retrieve_matching to_eq (Envir.eta_contract u) of
+              [] => false
+            | rules =>
+                Term.is_open u orelse
+                exists (fn rule: ext_cong =>
+                  Pattern.matches (Proof_Context.theory_of ctxt) (#lhs rule, u)) rules)
         | NONE => false)
     | NONE => false)
   end;
@@ -2271,14 +2275,16 @@ fun inst_relation (instT, insts) =
 
 fun incr_var inc ((x, i), T) = ((x, i + inc), Logic.incr_tvar inc T);
 
-(*an instantiation extended by a match of its remaining variables (a position-fixed relation)*)
 (*an environment from matching a rule's relation against a position's: it may bind the rule's
   own variables, which lie above maxidx; the term's variables are constants to every match
-  (F5.1 step 2, F7.1 step 2)*)
+  (F5.1 step 2, F7.1 step 2).  The match binds a variable of the term that stands under a
+  binder to its own eta-expansion: that is the variable itself*)
 fun own_env maxidx (tyenv, tenv) =
   Vartab.forall (fn (ai as (_, i), (S, T)) => i > maxidx orelse T = TVar (ai, S)) tyenv andalso
-  Vartab.forall (fn (xi as (_, i), (T, u)) => i > maxidx orelse u aconv Var (xi, T)) tenv;
+  Vartab.forall (fn (xi as (_, i), (T, u)) =>
+    i > maxidx orelse Envir.eta_contract u aconv Var (xi, T)) tenv;
 
+(*an instantiation extended by a match of its remaining variables (a position-fixed relation)*)
 fun extend_inst ctxt (tyenv, tenv) (instT, insts) =
   let
     val normT = Envir.norm_type tyenv;
@@ -2435,7 +2441,10 @@ fun route_target run ctxt (rel: rel) U route : (target * term list) option =
 
 (* selection (F5.1-5.3; way S: MQ 2.3-2.5) *)
 
-(*the rule above maxidx, and the two sides of its conclusion, cached by id*)
+(*the rule above maxidx, the two sides of its conclusion, and whether its left side can be
+  matched first-order (no applied variable and no abstraction: Thm.first_order_match expands
+  the pattern against an abstraction of the term, but not the term against one of the
+  pattern); cached by id*)
 fun rthm_of (run: run) ctxt (rule: ext_cong) =
   (case Inttab.lookup (#rthms (! (#cache run))) (#id rule) of
     SOME x => x
@@ -2459,7 +2468,11 @@ fun rthm_of (run: run) ctxt (rule: ext_cong) =
                 the (Vars.get_first (fn ((xi, _), ct) => if xi = (x, i) then SOME ct else NONE)
                   insts);
             in (side "l", side "r") end;
-        val x = (rthm, sides);
+        val l = Thm.term_of (#1 sides);
+        val fo =
+          Pattern.first_order l andalso
+          not (Term.exists_subterm (fn Abs _ => true | _ => false) l);
+        val x = (rthm, sides, fo);
         val _ = update_cache run (map_cache_rthms (Inttab.update (#id rule, x)));
       in x end);
 
@@ -2478,10 +2491,8 @@ fun candidate_key (c: candidate) = (#id (#rule c), #pos c);
   the position's relation when the rule is position-fixed: one match per success (F5.1 step 2)*)
 fun match_rule (run: run) ctxt (rel: rel) t0 (rule: ext_cong) =
   let
-    val (rthm, sides) = rthm_of run ctxt rule;
-    val inst =
-      if Pattern.first_order (#lhs rule) then Thm.first_order_match (#1 sides, t0)
-      else Thm.match (#1 sides, t0);
+    val (rthm, sides, fo) = rthm_of run ctxt rule;
+    val inst = if fo then Thm.first_order_match (#1 sides, t0) else Thm.match (#1 sides, t0);
     val kappa = inst_relation inst (Logic.incr_indexes ([], #maxidx run + 1) (#concl rule));
   in
     if not (#position_fixed rule) then [(rthm, sides, inst, kappa, 0)]
