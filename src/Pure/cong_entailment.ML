@@ -31,9 +31,9 @@ sig
       as premises*)
   val transitivity: Proof.context -> int -> term -> thm option
     (*maxidx; C_1 ==> ... ==> C_k ==> V ?x ?y ==> V ?y ?z ==> V ?x ?z;
-      both: V is matched by a registered pattern, as it was registered or with its
-      parameters in normal form, and the theorem is about V as given; NONE: V is neither ==
-      nor an instance of such a pattern*)
+      both: V, in beta-eta normal form, is matched by a registered pattern, as it was
+      registered or with its parameters in normal form, and the theorem is about V as given;
+      NONE: V is neither == nor an instance of such a pattern*)
   val entailment_of_reflexivity: cterm -> thm -> cterm * cterm -> thm
     (*R and  conds ==> R ?a ?a  (?a in neither R nor conds, as reflexivity returns it; conds
       may be discharged already) build the theorem once; the function returned gives
@@ -58,8 +58,8 @@ sig
     the class algebra of the context's theory; it is kept in the cache of the context's
     table value and handed back for the same question*)
   type entailment =
-   {member: int,             (*the member the path ends at, from 0: for entailed, in the list
-                               of members passed; for join, in the list it returns*)
+   {member: int,             (*the member the path ends at, from 0, in the list of members
+                               passed*)
     conditions: term list,   (*exactly the premises of the theorem before the last, in order
                                from the member; no variable of a rule, variables of the
                                question may occur*)
@@ -68,7 +68,7 @@ sig
                              (*the two related terms t, u, exactly of the type that T
                                relates, give  C_1 ==> ... ==> C_k ==> T t u ==> S_member t u,
                                about T and S_member as passed, t and u left as they are; made
-                               in the context passed to entailed or join, from a kept general
+                               in the context passed to entailed, from a kept general
                                theorem when there is one; calling it cannot fail*)
   datatype answer =
     No_Rule                  (*no path from T to a member*)
@@ -81,10 +81,6 @@ sig
   val entailed: Proof.context -> term list -> term list -> answer list
     (*the members, then T_1 ... T_n; the answers are aligned with the T_i: one answer per
       position, equal T_i get the same answer*)
-  val join: Proof.context -> term list -> term list * entailment list
-    (*the inputs: relations in normal form, none ==.  The standard list of members, dropping
-      a member only when it entails another without conditions; for each input, in the order
-      of the inputs, its entailment of one of the members returned, with no conditions*)
   val trace: bool Config.T
     (*"cong_entailment_trace": stores, silent refusals; for a question the lookup at the
       members, what each walk takes, arrivals, the stop, the answer, and "kept in the cache";
@@ -1682,40 +1678,5 @@ fun hand_back ctxt members T (Identity j) =
 
 fun entailed ctxt members Ts =
   map2 (hand_back ctxt members) Ts (decide ctxt members Ts);
-
-
-(* join: the standard list of members *)
-
-fun join ctxt inputs =
-  let
-    val sorted = sort_distinct Term_Ord.term_ord inputs;
-    val idx = fold Term.maxidx_term inputs ~1 + 1;
-
-    (*from the greatest: an input that entails another member without conditions is dropped*)
-    fun scan R (kept, absorbed) =
-      (case remove (op aconv) R kept of
-        [] => (kept, absorbed)
-      | others =>
-          (case decide ctxt others [R] of
-            [Decided (Paths {first, ...})] =>
-              if null (#conditions first) then
-                (others, (R, (nth others (#member first), first)) :: absorbed)
-              else (kept, absorbed)
-          | _ => (kept, absorbed)));
-    val (kept, absorbed) = fold_rev scan sorted (sorted, []);
-
-    (*the edges from a kept member to an input, and the hypotheses of their rules*)
-    fun chain R =
-      (case AList.lookup (op aconv) absorbed R of
-        NONE => (R, [], [])
-      | SOME (R', path: path) =>
-          let val (member, edges, hyps) = chain R'
-          in (member, edges @ #edges path, union (op aconv) (#hyps path) hyps) end);
-    fun entailment R : entailment =
-      let val (member, edges, hyps) = chain R in
-        {member = find_index (fn R' => R' aconv member) kept, conditions = [], hyps = hyps,
-         thm = fn terms => at_terms idx R (general_theorem ctxt idx R edges) terms}
-      end;
-  in (kept, map entailment inputs) end;
 
 end;
