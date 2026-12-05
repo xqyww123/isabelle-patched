@@ -431,18 +431,46 @@ fun is_eq_relation (Const ("Pure.eq", _)) = true
 fun string_of ctxt = Syntax.string_of_term ctxt;
 fun with_thm ctxt th text = text ^ "\n" ^ Thm.string_of_thm ctxt th;
 
+(*a term in a warning or error: a compound one quoted (the owner, 12-05)*)
+fun term_text ctxt t =
+  (case t of
+    _ $ _ => quote (string_of ctxt t)
+  | Abs _ => quote (string_of ctxt t)
+  | _ => string_of ctxt t);
+
+(*assumption three and its case six (plan 2, 12-05): warnings, approved by the owner 12-05*)
+fun conflict_text ctxt th
+    {rule = E: Raw_Simplifier.ext_cong, lhs, arg, premises = (P, Q), same} =
+  let
+    fun name n th' =
+      if Thm_Name.is_empty n then Thm.string_of_thm ctxt th' else Thm_Name.print n;
+    val N = name (Thm.get_name_hint th) th and M = name (#name E) (#thm E);
+    val T = term_text ctxt (nth (snd (Term.strip_comb lhs)) arg);
+  in
+    "The congruence rules " ^ N ^ " and " ^ M ^ " give the argument " ^ T ^ " of " ^
+    term_text ctxt lhs ^ " the premises " ^ term_text ctxt P ^ " and " ^ term_text ctxt Q ^
+    (if same then " of the same relation, neither of which has all the hypotheses of the other"
+     else " of different relations under different hypotheses about other arguments") ^
+    ": simplifying terms of this form nested in one another at " ^ T ^
+    " takes time exponential in the depth of nesting" ^
+    (if same then "; state one rule whose premise for " ^ T ^ " has the hypotheses of both"
+     else "")
+  end;
+
 (*a relation as the user writes it: without the judgment, eta-contracted*)
-fun string_of_relation ctxt (Abs (x, T, Abs (y, U, body))) =
-      string_of ctxt
-        (Envir.eta_contract (Abs (x, T, Abs (y, U, Object_Logic.drop_judgment ctxt body))))
-  | string_of_relation ctxt R = string_of ctxt R;
+fun relation_term ctxt (Abs (x, T, Abs (y, U, body))) =
+      Envir.eta_contract (Abs (x, T, Abs (y, U, Object_Logic.drop_judgment ctxt body)))
+  | relation_term _ R = R;
+fun string_of_relation ctxt R = string_of ctxt (relation_term ctxt R);
+fun relation_text ctxt R = term_text ctxt (relation_term ctxt R);
 
 
 (* texts (drafts, plan 3.7) *)
 
-fun no_transitivity R =
+(*R as a term in the text, src as written in the attribute*)
+fun no_transitivity R src =
   "No transitivity rule for the relation " ^ R ^ ": declare one with [trans] before [cong " ^
-    quote R ^ "]";
+    quote src ^ "]";
 fun not_accepted P R =
   "The condition " ^ P ^ " of this rule of the relation " ^ R ^
     " is not accepted by any condition solver:";
@@ -452,8 +480,8 @@ fun not_of_relation P R =
 fun bad_relation R =
   "Bad relation " ^ R ^ ": it must be a constant or fixed variable other than = applied to \
   \arguments, two of which are the related terms";
-fun not_registered R =
-  R ^ " is not a registered relation: declare its reflexivity theorem with [cong " ^ quote R ^
+fun not_registered R src =
+  R ^ " is not a registered relation: declare its reflexivity theorem with [cong " ^ quote src ^
     "] first:";
 fun not_statement R = "The conclusion is not a statement of the relation " ^ R ^ ":";
 fun undetermined v P =
@@ -620,19 +648,19 @@ fun read_extended ctxt th0 thm kappa (l, r) concl_converted =
         val news = map (#new o #2) args;
         fun has_premise k = exists (fn (_, a) => #arg a = k) args;
         fun occurs v t = var_occurrences v t > 0;
-        fun prem j = string_of ctxt (nth prems j);
-        fun var v = string_of ctxt (Var v);
+        fun prem j = term_text ctxt (nth prems j);
+        fun var v = term_text ctxt (Var v);
 
         (*restriction 1: one premise per argument; restriction 6*)
         fun check_args () =
           (case duplicates (op =) (map (#arg o #2) args) of
-            k :: _ => SOME (two_premises (string_of ctxt (nth ts k)))
+            k :: _ => SOME (two_premises (term_text ctxt (nth ts k)))
           | [] => get_first (fn (j, a) => if #own a then SOME (own_variables (prem j)) else NONE)
               args);
         fun check_frozen () =
           get_first (fn k =>
               if has_premise k orelse nth us k aconv nth ts k then NONE
-              else SOME (not_frozen (string_of ctxt (nth us k)) (string_of ctxt (nth ts k))))
+              else SOME (not_frozen (term_text ctxt (nth us k)) (term_text ctxt (nth ts k))))
             positions;
         (*restriction 1: a new variable is not on the left-hand side, nowhere else on the
           right-hand side, not in the conclusion relation*)
@@ -743,7 +771,7 @@ fun read_cong ctxt opt_R th0 =
     | SOME R0 =>
         let
           val R = Logic.incr_indexes ([], Thm.maxidx_of thm + 1) R0;
-          val name = string_of_relation ctxt R0;
+          val name = relation_text ctxt R0;
           val (st, (lv, rv)) = statement R;
         in
           if is_equality ctxt R then
@@ -764,7 +792,7 @@ fun read_cong ctxt opt_R th0 =
                       SOME (kappa, lr, converted) =>
                         if is_eq_relation kappa then fail (bad_relation name)
                         else reading kappa lr converted
-                    | NONE => fail (not_registered name))
+                    | NONE => fail (not_registered name (string_of_relation ctxt R0)))
                 end)
         end)
   end;
@@ -827,7 +855,7 @@ fun transitivity_of ctxt R =
 (*the checks of plan 3.1 (and the converse, F8.2): the transitivity rule*)
 fun check_registration ctxt R thm =
   let
-    val name = string_of_relation ctxt R;
+    val name = relation_text ctxt R;
     val (head, args) =
       Term.strip_comb (Object_Logic.drop_judgment ctxt (Envir.beta_norm (R $ Bound 1 $ Bound 0)));
     val shape =
@@ -845,19 +873,19 @@ fun check_registration ctxt R thm =
     fun check_conditions conds =
       get_first (fn c =>
           if exists (not o member (op =) rvars) (Term.add_vars c [])
-          then SOME (not_of_relation (string_of ctxt c) name)
+          then SOME (not_of_relation (term_text ctxt c) name)
           else if not (condition_accepted ctxt (Envir.beta_eta_contract c))
-          then SOME (not_accepted (string_of ctxt c) name)
+          then SOME (not_accepted (term_text ctxt c) name)
           else NONE)
         conds;
   in
     if not shape orelse is_equality ctxt (converse R) then Bad (bad_relation name)
     else
       (case registered_converse of
-        SOME S => Bad (converse_of_registered name (string_of_relation ctxt S))
+        SOME S => Bad (converse_of_registered name (relation_text ctxt S))
       | NONE =>
           (case transitivity_of ctxt R of
-            NONE => Bad (no_transitivity name)
+            NONE => Bad (no_transitivity name (string_of_relation ctxt R))
           | SOME trans =>
               (case check_conditions (Thm.prems_of thm) of
                 SOME text => Bad text
@@ -903,16 +931,19 @@ fun cong_declaration add source th context =
     fun bad text = if user then error text else context;
     fun today () = map_simpset ((if add then add_cong else del_cong) th) context;
     fun extended (rule: ext_cong) =
-     (if add andalso user andalso not (null (#frozen rule)) then
+     (if add andalso user then
         let val ts = snd (Term.strip_comb (#lhs rule)) in
-          warning
-            (with_thm ctxt th (frozen_warning (map (string_of ctxt o nth ts) (#frozen rule))))
+          if null (#frozen rule) then ()
+          else
+            warning
+              (with_thm ctxt th (frozen_warning (map (term_text ctxt o nth ts) (#frozen rule))));
+          List.app (warning o conflict_text ctxt th) (Raw_Simplifier.ext_conflicts ctxt rule)
         end
       else ();
       map_simpset ((if add then add_ext_cong else del_ext_cong) rule) context);
     (*a relation in the rule other than \<equiv>*)
-    fun relation_text (rule: ext_cong) =
-      string_of_relation ctxt
+    fun rule_relation (rule: ext_cong) =
+      relation_text ctxt
         (if is_eq_relation (#concl rule) then
           the_default (#concl rule)
             (find_first (not o is_eq_relation) (map #rel (#premises rule)))
@@ -942,7 +973,7 @@ fun cong_declaration add source th context =
                 Modifier => extended rule
               | _ =>
                   bad (with_thm ctxt th
-                    ((if add then relates_by else delete_by) (relation_text rule))))
+                    ((if add then relates_by else delete_by) (rule_relation rule))))
           | Refused text => bad text))
   end;
 
