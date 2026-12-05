@@ -198,6 +198,7 @@ sig
   exception SIMPLIFIER of string * thm list
   val simp_depth_limit: int Config.T
   val simp_extended_cong_merge: bool Config.T
+  val simp_extended_cong_join: bool Config.T
   val simp_trace_depth_limit: int Config.T
   (*reset_simp_depth ctxt: ctxt with its simpset at simp depth 0, as outside any simplification,
     and a new exceeded flag.  A simplification started with it inside another one counts its
@@ -771,6 +772,12 @@ val simp_depth_limit = Config.declare_int ("simp_depth_limit", \<^here>) (K 40);
 (*extended_cong: several taken rules at a node are merged (M), or applied one at a time (S)*)
 val simp_extended_cong_merge =
   Config.declare_bool ("simp_extended_cong_merge", \<^here>) (K false);
+
+(*extended_cong, for measurements only: premises of one argument that differ only in their
+  hypotheses are walked by one joined pass, and dominance reads hypotheses at the node (round
+  5); off: round 4's merge*)
+val simp_extended_cong_join =
+  Config.declare_bool ("simp_extended_cong_join", \<^here>) (K true);
 
 val simp_trace_depth_limit = Config.declare_int ("simp_trace_depth_limit", \<^here>) (K 1);
 
@@ -1808,12 +1815,31 @@ type entailment =
   premise for the argument, whose relation the member is*)
 type lifting = {taken: int, premise: premise};
 
-type pass =
- {arg: int,
-  first: int * premise,    (*the group's first premise in the visiting order: its hypotheses*)
-  rel: rel,                (*the group's relation*)
+(*a group: the premises of one argument with the same \<And>-types and hypotheses*)
+type group =
+ {first: int * premise,    (*its first premise in the visiting order: its hypotheses*)
+  rel: rel,                (*its relation*)
   lifting: lifting list,   (*per member; for \<equiv> one*)
   hyp_args: int list};     (*the other arguments whose placeholder its hypotheses mention*)
+
+(*a pass walks its argument once, at the relation of its first group, under the hypotheses of
+  all its groups.  Several groups (round 5, a joined pass): they differ only in their
+  hypotheses, their members are the same relations in the same order, the preferred rule's
+  group first; each run of the walk is lifted through a group whose hypotheses justify it*)
+type pass = {arg: int, groups: group list};
+
+fun pass_rel ({groups, ...}: pass) = #rel (hd groups);
+fun pass_lifting ({groups, ...}: pass) = maps #lifting groups;
+fun pass_hyp_args ({groups, ...}: pass) = fold (union (op =) o #hyp_args) groups [];
+fun pass_hyp_vars ({groups, ...}: pass) =
+  fold (fn g: group => union (op =) (#hyp_vars (#2 (#first g)))) groups [];
+fun pass_first_rule ({groups, ...}: pass) =
+  fold (fn g: group => fn k => Int.min (k, #1 (#first g))) (tl groups) (#1 (#first (hd groups)));
+
+(*how a sweep of a merge ended: every pass was run; early, because an argument that a lifting
+  rule reads has changed (round 4, step 8.1); or the joined pass of this argument could lift
+  none of its runs (round 5)*)
+datatype sweep_end = Swept | Early | Unlifted of int;
 
 datatype 'a record =
     Theorem of 'a * term list        (*valid where these assumed propositions are assumed*)
@@ -1891,7 +1917,8 @@ type run =
   cache: cache Unsynchronized.ref,              (*one per call, never in a context*)
   eq_conv: Proof.context -> conv,               (*this call's own traversal at \<equiv>*)
   stats: Simp_Stats.T option,                   (*the counters; NONE: not counting*)
-  merge: bool};                                 (*simp_extended_cong_merge*)
+  merge: bool,                                  (*simp_extended_cong_merge*)
+  join: bool};                                  (*simp_extended_cong_join*)
 
 fun update_cache (run: run) f = #cache run := f (! (#cache run));
 
@@ -2376,7 +2403,17 @@ and prove_condition (run: run) ctxt ct =
                 SOME (_, {solve = SOME solve, ...}) =>
                   Option.mapPartial (fn th => discharge run ctxt (Thm.nprems_of th) th)
                     (solve ctxt ct)
-              | _ => #prover run ctxt (Thm.trivial ct));
+              | _ =>
+                  (*a condition with premises is protected, as Goal.init does it: in
+                    Thm.trivial its premises would be subgoals beside it*)
+                  if Logic.no_prems key then #prover run ctxt (Thm.trivial ct)
+                  else
+                    let
+                      val goal = Thm.instantiate (TVars.empty, Vars.make1 ((("A", 0), propT), ct));
+                    in
+                      Option.map (Thm.implies_elim (goal Drule.protectD))
+                        (#prover run ctxt (goal Drule.protectI))
+                    end);
             fun prove () =
               (case
                 (case entailment_condition ctxt ct of
@@ -2658,8 +2695,11 @@ fun candidate_ord (c1: candidate, c2: candidate) =
   the same arguments, whether they read them or not); \<And>-variables are Frees by position
   and type.  Its relation has the values of the variables it mentions, which the rule reads or
   the position fixes.  The related terms are the argument and its new value at the
-  \<And>-variables, so the argument and the \<And>-types say them*)
-type frame = {arg: int, types: typ list, rel: term, hyps: term list};
+  \<And>-variables, so the argument and the \<And>-types say them.  With the node's arguments,
+  those its rule reads and those it gives a premise (round 5: dominates)*)
+type frame =
+ {arg: int, types: typ list, rel: term, hyps: term list,
+  args: term list, reads: int list, enters: int list};
 
 fun placeholder_name j = "extended_cong arg " ^ string_of_int j;
 
@@ -2672,6 +2712,7 @@ fun frame_premises (run: run) (rule: ext_cong, rthm, inst) t : frame list =
     fun key (xi, T) = (xi, Term_Subst.instantiateT instT T);
     val lhs_args = snd (strip_comb (Logic.incr_indexes ([], inc) (#lhs rule)));
     val values = Vars.map (K Thm.term_of) (#2 inst);
+    val enters = map #arg (#premises rule);
     val table =
       values
       |> fold (fn p => Vars.update (key (incr_var inc (#new p)), placeholder (#arg p)))
@@ -2691,15 +2732,30 @@ fun frame_premises (run: run) (rule: ext_cong, rthm, inst) t : frame list =
          rel =
           Envir.beta_eta_contract
             (Term_Subst.instantiate (instT, values) (Logic.incr_indexes ([], inc) (#rel p))),
-         hyps = map fix (Logic.strip_assums_hyp prem)}
+         hyps = map fix (Logic.strip_assums_hyp prem),
+         args = args, reads = #reads rule, enters = enters}
       end;
   in map frame (#premises rule) end;
 
 (*q dominates p (MQ 2.4): the same argument and \<And>-types, at least p's hypotheses, and the
-  same relation; note gets the hypotheses the last rests on*)
-fun dominates run ctxt note (q: frame) (p: frame) =
+  same relation; note gets the hypotheses the last rests on.  The hypotheses are compared
+  with every argument that one of the two rules reads and neither enters at its value at the
+  node (round 5): it keeps that value while the selection stands, as a relation's values do*)
+fun dominates (run: run) ctxt note (q: frame) (p: frame) =
   #arg q = #arg p andalso #types q = #types p andalso
-  forall (member (op aconv) (#hyps q)) (#hyps p) andalso
+  let
+    val fixed =
+      if #join run then
+        subtract (op =) (union (op =) (#enters q) (#enters p))
+          (union (op =) (#reads q) (#reads p))
+      else [];
+    val at_node =
+      if null fixed then I
+      else
+        map (Term.subst_free (map (fn j =>
+          let val u = nth (#args q) j
+          in (Free (placeholder_name j, Term.fastype_of u), u) end) fixed));
+  in forall (member (op aconv) (at_node (#hyps q))) (at_node (#hyps p)) end andalso
   (case same_relation run ctxt (#rel q) (#rel p) of
     SOME dep => (note dep; true)
   | NONE => false);
@@ -2768,7 +2824,8 @@ fun applications dom (cs: (candidate * {target: target, prels: rel list, conds: 
     fun premise_for (c: candidate, _, fs) i =
       get_first (fn (p: premise, f) => if #arg p = i then SOME (p, f) else NONE)
         (if k = 1 then
-          map (rpair {arg = ~1, types = [], rel = Term.dummy, hyps = []})
+          map (rpair {arg = ~1, types = [], rel = Term.dummy, hyps = [], args = [], reads = [],
+              enters = []})
             (#premises (#rule c))
          else #premises (#rule c) ~~ fs);
     fun mentions (c: candidate, _, _) i =
@@ -3908,25 +3965,49 @@ fun merge_plan (run: run) ctxt (taken: taken list) t0 =
             end
         | [] => raise Fail "merge_plan")
       end;
+    (*step 5 (round 5): groups whose hypotheses do not mention the argument itself and that
+      differ only in their hypotheses (the same \<And>-types, the same relations by normal
+      form) are one joined pass, the preferred rule's group first*)
+    fun same_relations (g: (int * premise * frame) list) g' =
+      let
+        fun among h (_, _, f: frame) =
+          exists (fn (_, _, f': frame) =>
+            (case same_relation run ctxt (#rel f) (#rel f') of
+              SOME d => (note d; true)
+            | NONE => false)) h;
+      in length g = length g' andalso forall (among g') g andalso forall (among g) g' end;
+    fun joins i (g as (_, _, f: frame) :: _) (g' as (_, _, f': frame) :: _) =
+          #join run andalso not (mentions i (#hyps f)) andalso not (mentions i (#hyps f')) andalso
+          #types f = #types f' andalso same_relations g g'
+      | joins _ _ _ = false;
+    fun classes _ [] = []
+      | classes i (g :: gs) =
+          let val (c, rest) = List.partition (joins i g) gs in (g :: c) :: classes i rest end;
     fun passes_of i =
       let
         val gs =
           maps (split i) (group (kept (filter (fn (_, p: premise, _) => #arg p = i) prems)));
-        fun pass (g: (int * premise * frame) list) : pass =
+        fun the_group (g: (int * premise * frame) list) : group =
           let val (rel, lifting) = relation g; val (k0, p0, f0) = hd g in
-            {arg = i, first = (k0, p0), rel = rel, lifting = lifting,
+            {first = (k0, p0), rel = rel, lifting = lifting,
               hyp_args = filter (fn j => j <> i andalso mentions j (#hyps f0)) (0 upto n - 1)}
           end;
-      in map pass gs end;
+        fun group_ord (g: group, g': group) =
+          let val k = #1 (#first g) and k' = #1 (#first g') in
+            if k = k' then EQUAL else if preferred i k k' then LESS else GREATER
+          end;
+        fun pass [g] : pass = {arg = i, groups = [the_group g]}
+          | pass c = {arg = i, groups = sort group_ord (map the_group c)};
+      in map pass (classes i gs) end;
     val per_arg = map (fn i => (i, passes_of i)) (0 upto n - 1) |> filter_out (null o #2);
     fun passes i = the (AList.lookup (op =) per_arg i);
     (*edges, i before j: hard when a lifting rule of i reads j; soft when a group of j has
       hypotheses about i.  On a cycle of soft edges the smallest argument goes first: its pass
       is the cheap one to run again when a later change makes it stale*)
     fun hard i j =
-      exists (fn {lifting, ...}: pass =>
-        exists (fn {taken = k, ...}: lifting => reads k j) lifting) (passes i);
-    fun soft i j = exists (fn {hyp_args, ...}: pass => member (op =) hyp_args i) (passes j);
+      exists (fn p: pass =>
+        exists (fn {taken = k, ...}: lifting => reads k j) (pass_lifting p)) (passes i);
+    fun soft i j = exists (fn p: pass => member (op =) (pass_hyp_args p) i) (passes j);
     fun kahn [] acc = rev acc
       | kahn rest acc =
           let
@@ -3943,7 +4024,7 @@ fun merge_plan (run: run) ctxt (taken: taken list) t0 =
     val order = kahn (map #1 per_arg) [];
     (*the passes of one argument together, by the visiting order of their first rule*)
     val plan =
-      maps (fn i => sort (int_ord o apply2 (fn p: pass => #1 (#first p))) (passes i)) order;
+      maps (fn i => sort (int_ord o apply2 pass_first_rule) (passes i)) order;
   in ((plan, ! dep), {by_size = ! by_size, ordered = ! ordered}) end;
 
 (*The plan depends on the node only through the frames of the taken rules (frame_premises):
@@ -3977,7 +4058,8 @@ fun merge_plan_memo (run: run) ctxt (taken: taken list) t0 =
         let
           val (plan as (passes, plan_dep), {by_size, ordered}) = merge_plan run ctxt taken t0;
           val dep =
-            fold (fn p: pass => fold (fn n: member => union (op aconv) (#dep n)) (#rel p))
+            fold (fn p: pass => fold (fn g: group =>
+                fold (fn n: member => union (op aconv) (#dep n)) (#rel g)) (#groups p))
               passes plan_dep;
           val record = if ordered then answer_record run ctxt plan else Theorem (plan, dep);
           val _ =
@@ -4124,14 +4206,15 @@ fun same_selection run ctxt (ts1: taken list) (ts2: taken list) =
       length (#args a) = length (#args b) andalso ListPair.all same_use (#args a, #args b);
   in length ts1 = length ts2 andalso ListPair.all same (ts1, ts2) end;
 
-fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
+fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge, join) =
   let
     (*one traversal per call; eq_conv is a traversal of this call, sharing its cache*)
     fun traversal cache =
       let
         val run: run =
           {prover = prover, maxidx = maxidx, cache = cache,
-            eq_conv = fn ctxt => traversal cache ctxt, stats = stats, merge = merge};
+            eq_conv = fn ctxt => traversal cache ctxt, stats = stats, merge = merge,
+            join = join};
 
         (*a Var of a right side is resolved before any decision; consult of Today inlined*)
         fun botc rel skel ext ctxt t =
@@ -4324,12 +4407,24 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
             val Simpset (_, {congs, ext_congs = (ext_tab, _), ...}) = simpset_of ctxt;
             fun form_of_spine spine =
               App (fold (fn m => fn f => app f m) (take (n - 1) spine) plain, List.last spine);
+            (*round 5: the arguments whose joined pass could lift none of its runs in this
+              node application; from then on each of their groups is a pass of its own*)
+            val divided = Unsynchronized.ref ([]: int list);
+            fun divide (plan as (ps: pass list, dep)) =
+              (case ! divided of
+                [] => plan
+              | is =>
+                  (maps (fn p as {arg, groups}: pass =>
+                    if member (op =) is arg then
+                      map (fn g => {arg = arg, groups = [g]})
+                        (sort (int_ord o apply2 (fn g: group => #1 (#first g))) groups)
+                    else [p]) ps, dep));
             fun selection (taken: taken list) report at =
               {taken = taken, report = report, at = at,
                 plan =
                   (case taken of
                     [_] => NONE
-                  | _ => SOME (merge_plan_memo run ctxt taken at))};
+                  | _ => SOME (divide (merge_plan_memo run ctxt taken at)))};
             (*the passes: those of the plan from 0, or 0 for the one rule's application; ~1 for
               the descent after*)
             fun passes_of ({report, plan, ...}: selection) =
@@ -4346,7 +4441,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                     let val p: pass = nth ps id in
                       (#arg p,
                         map (fn {taken = k, premise}: lifting =>
-                          (#id (#rule (nth taken k)), #index premise)) (#lifting p))
+                          (#id (#rule (nth taken k)), #index premise)) (pass_lifting p))
                     end);
             fun pass_sigs sel = map (pass_sig sel);
             (*of this node application: the sweeps started (their term, selection and passes);
@@ -4389,11 +4484,11 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                             by >= 0 andalso
                             forall (fn {taken = k, premise = pr}: lifting =>
                               exists (fn {taken = k', ...}: lifting => k' = k)
-                                (#lifting (nth ps by))
-                              andalso not (member (op =) (#hyp_news pr) j)) (#lifting p);
+                                (pass_lifting (nth ps by))
+                              andalso not (member (op =) (#hyp_news pr) j)) (pass_lifting p);
                         in
-                          (i :: union (op =) (#hyp_args p)
-                            (remove (op =) i (#hyp_vars (#2 (#first p)))), exempt)
+                          (i :: union (op =) (pass_hyp_args p)
+                            (remove (op =) i (pass_hyp_vars p)), exempt)
                         end);
                 in
                   map (fn c => (c, exempt c))
@@ -4406,7 +4501,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
               exists (fn id => id >= 0 andalso not (null (touched sel id))) (passes_of sel);
 
             (*the passes ids of the taken rules run at the term cur: the result, the arguments'
-              marks, the arguments changed, whether the sweep ended early*)
+              marks, the arguments changed, how the sweep ended*)
             fun rules ({taken, plan, at, ...}: selection) ids spine cur =
               (case plan of
                 NONE =>
@@ -4419,22 +4514,22 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                     val _ =
                       if exists (member (op =) (#hyp_reads (#rule a))) changed
                       then own := [0] else ();
-                  in (r1, spine1, changed, false) end
+                  in (r1, spine1, changed, Swept) end
               | SOME (ps, _) =>
                   let
-                    val (r1, spine1, log, early) =
+                    val (r1, spine1, log, ending) =
                       merge_round taken (map (nth ps) ids) (#2 (strip_args n at)) spine ctxt cur;
                     val changed =
                       ListPair.zip (ids, log) |> map_filter (fn (id, (p: pass, ch)) =>
                         let val time = runs id in
                           if ch then
                            (changed_by id time [#arg p];
-                            if member (op =) (#hyp_vars (#2 (#first p))) (#arg p)
+                            if member (op =) (pass_hyp_vars p) (#arg p)
                             then own := id :: ! own else ();
                             SOME (#arg p))
                           else NONE
                         end);
-                  in (r1, spine1, distinct (op =) changed, early) end);
+                  in (r1, spine1, distinct (op =) changed, ending) end);
 
             (*step 7.7, the descent after, at the term cur: the result, the arguments' marks,
               the arguments changed; or, when it left this head, what follows it, and true*)
@@ -4468,7 +4563,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
 
             (*one sweep of the passes ids, all when NONE (step 8.5: unless the node was in this
               state)*)
-            and sweep (sel as {taken, report, ...}: selection) set r spine =
+            and sweep (sel as {taken, report, at, ...}: selection) set r spine =
               let
                 val cur = rhs_of t0 r;
                 val u = Thm.term_of cur;
@@ -4483,24 +4578,30 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                   let
                     val _ = seen := (u, taken, sigs) :: ! seen;
                     val rule_ids = filter (fn id => id >= 0) ids;
-                    val (r1, spine1, changed1, early) =
-                      if null rule_ids then (same_plain, spine, [], false)
+                    val (r1, spine1, changed1, ending) =
+                      if null rule_ids then (same_plain, spine, [], Swept)
                       else rules sel rule_ids spine cur;
                     val r' = compose r r1;
                   in
-                    if early then again r' spine1 NONE                              (*step 8.1*)
-                    else
-                      let
-                        val (rD, spine2, changed2, left) =
-                          if member (op =) ids ~1 then descent_after report spine1 (rhs_of t0 r')
-                          else (same_plain, spine1, [], false);
-                        val r'' = compose r' rD;
-                      in
-                        if left then r''
-                        else if exists (member (op =) reads) (changed1 @ changed2)
-                        then again r'' spine2 (SOME sel)                             (*step 8.2*)
-                        else after_sweep sel r'' spine2
-                      end
+                    (case ending of
+                      Early => again r' spine1 NONE                                 (*step 8.1*)
+                    | Unlifted i =>
+                        (*round 5: the same selection, that argument walked once per group*)
+                       (divided := insert (op =) i (! divided);
+                        fresh_sweep (selection taken report at) r' spine1)
+                    | Swept =>
+                        let
+                          val (rD, spine2, changed2, left) =
+                            if member (op =) ids ~1
+                            then descent_after report spine1 (rhs_of t0 r')
+                            else (same_plain, spine1, [], false);
+                          val r'' = compose r' rD;
+                        in
+                          if left then r''
+                          else if exists (member (op =) reads) (changed1 @ changed2)
+                          then again r'' spine2 (SOME sel)                           (*step 8.2*)
+                          else after_sweep sel r'' spine2
+                        end)
                   end
               end
 
@@ -4519,15 +4620,14 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                           if same_selection run ctxt taken taken' andalso
                             pass_sigs sel0 (passes_of sel0) = pass_sigs sel' (passes_of sel')
                           then after_sweep sel' r spine
-                          else fresh_sweep sel' r spine
-                      | NONE => fresh_sweep sel' r spine)
+                          else (tick run Simp_Stats.Reselections; fresh_sweep sel' r spine)
+                      | NONE => (tick run Simp_Stats.Reselections; fresh_sweep sel' r spine))
                     end)
               end
 
             (*the passes of another selection or plan: what the earlier passes did is forgotten*)
             and fresh_sweep sel r spine =
-              (tick run Simp_Stats.Reselections;
-               ran := []; changes := []; own := [];
+              (ran := []; changes := []; own := [];
                sweep sel NONE r spine)
 
             and after_sweep sel r spine =                                             (*step 8.3*)
@@ -4572,16 +4672,17 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
               (spine_knowledge run ctxt (Thm.term_of t0) skel ext n)
           end
 
-        (*one sweep of a merge (F5.6 with check_1): each pass enters its argument at its group's
-          relation under the hypotheses of the group's first premise read at the current
-          arguments; each run of its result waits for its lift through its member's lifting
-          rule.  Changes of different arguments that wait for one rule are lifted by one
-          instance of it, where that instance gives each the hypotheses it was entered under;
-          else the waiting ones are lifted first.  A pass is entered, and a run taken up, only
-          while the arguments its lifting rules read keep their values at selection, else the
-          sweep ends early.  cargs0: the arguments at selection.  The result, the arguments'
-          marks, the passes run (whether each changed its argument), whether the sweep ended
-          early*)
+        (*one sweep of a merge (F5.6 with check_1; round 5): each pass enters its argument at
+          its relation under the hypotheses of its groups' first premises read at the current
+          arguments; each run of its result waits for its lift through the lifting rule of its
+          member in the group that lifts it.  Changes of different arguments that wait for one
+          rule are lifted by one instance of it, where that instance gives each the hypotheses
+          of its premise; else the waiting ones are lifted first.  A pass is entered, and a
+          run taken up, only while the arguments its lifting rules read keep their values at
+          selection, else the sweep ends early.  A joined pass with a run that no group lifts
+          lifts nothing and ends the sweep.  cargs0: the arguments at selection.  The result,
+          the arguments' marks, the passes run (whether each changed its argument), how the
+          sweep ended*)
         and merge_round (taken: taken list) passes cargs0 spine0 ctxt t0 =
           let
             val _ = tick run Simp_Stats.Rounds;
@@ -4620,34 +4721,47 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                 (r, cur, start, SOME (k, the_default [c] joined),
                   nth_map (#arg c) (K (#new c)) cargs)
               end;
-            fun go [] st spine log = (#1 (lifted st), spine, rev log, false)
-              | go ((pass as {arg = i, first = (k0, p0), rel = grel, lifting, ...}: pass) :: rest)
+            fun go [] st spine log = (#1 (lifted st), spine, rev log, Swept)
+              | go ((pass as {arg = i, groups}: pass) :: rest)
                   (st as (_, cur, _, _, cargs)) spine log =
                   if not (forall (fn {taken = k, ...}: lifting => keeps cargs (nth taken k) i)
-                    lifting)
-                  then (#1 (lifted st), spine, rev log, true)  (*not entered: a read argument
-                                                                 changed*)
+                    (pass_lifting pass))
+                  then (#1 (lifted st), spine, rev log, Early)  (*not entered: a read argument
+                                                                  changed*)
                   else
                     let
                       val _ = tick run Simp_Stats.Passes;
-                      (*the group's first premise at the current arguments*)
-                      val a0 = nth taken k0;
-                      val (instT, insts1, key, inc) = unread_inst run a0 cargs;
-                      val insts =
-                        fold (fn p: premise =>
-                            if #arg p = i then I
-                            else Vars.update (key (incr_var inc (#new p)), nth cargs (#arg p)))
-                          (#premises (#rule a0)) insts1;
-                      fun prem () =
-                        Thm.instantiate_beta_cterm (instT, insts)
-                          (Thm.cprem_of (#rthm a0) (#index p0 + 1));
-                      val (res, lt, hyps, zs) =
-                        enter_premise p0 grel prem (nth cargs i) (nth spine i) ctxt;
+                      val _ =
+                        (case groups of [_] => () | _ => tick run Simp_Stats.Joined_Passes);
+                      val grel = pass_rel pass;
+                      (*a group's first premise at the current arguments*)
+                      fun first_premise ({first = (k0, p0), ...}: group) =
+                        let
+                          val a0 = nth taken k0;
+                          val (instT, insts1, key, inc) = unread_inst run a0 cargs;
+                          val insts =
+                            fold (fn p: premise =>
+                                if #arg p = i then I
+                                else Vars.update (key (incr_var inc (#new p)), nth cargs (#arg p)))
+                              (#premises (#rule a0)) insts1;
+                        in
+                          (p0, fn () =>
+                            Thm.instantiate_beta_cterm (instT, insts)
+                              (Thm.cprem_of (#rthm a0) (#index p0 + 1)))
+                        end;
+                      val (res, lt, hypss, zs) =
+                        enter_premise (map first_premise groups) grel (nth cargs i) (nth spine i)
+                          ctxt;
+                      (*the groups with their hypotheses; the hypotheses of the pass*)
+                      val entered_groups = groups ~~ hypss;
+                      val pass_hyps =
+                        (case hypss of
+                          [hyps] => hyps
+                        | _ => distinct (op aconv o apply2 Thm.term_of) (flat hypss));
                       fun next st' m changed =
                         go rest st' (nth_map i (K m) spine) ((pass, changed) :: log);
-                      fun no_hyp th =
-                        not (exists (fn h =>
-                          member (op aconv) (Thm.hyps_of th) (Thm.term_of h)) hyps);
+                      fun rests_on th h = member (op aconv) (Thm.hyps_of th) (Thm.term_of h);
+                      fun no_hyp th = not (exists (rests_on th) pass_hyps);
                       (*a run lifted by itself through the lifter of its rule, which is built
                         at the rule's first such run*)
                       val lifters = Unsynchronized.ref ([]: (int * (thm * (indexname * typ)
@@ -4680,49 +4794,107 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                             (target_result (#target (nth taken k)) (L', R')
                               (implies_elim_fit lifter' closed))
                         end;
-                      (*the runs (its member's index, its theorem, its right side) taken up in
-                        turn; whether the sweep ends early*)
+                      (*the lift check (round 5): the run of member j (its theorem, its two
+                        sides) with the entry that lifts it, its theorem as that entry's
+                        premise states it, and that premise's hypotheses.  Of several groups
+                        it is the first whose hypotheses hold every hypothesis of the pass
+                        that the theorem rests on and the node does not assume; else the
+                        first whose hypotheses prove the others, in the node's context*)
+                      fun lifted_by (j, th, lhs, rhs) =
+                        (case entered_groups of
+                          [(g, hyps)] => SOME (nth (#lifting g) j, th, rhs, hyps)
+                        | _ =>
+                            let
+                              val assumed = assumed_props run ctxt;
+                              val used =
+                                filter (fn h => rests_on th h andalso
+                                  not (member (op aconv) assumed (Thm.term_of h))) pass_hyps;
+                              fun has hyps h = member (op aconv o apply2 Thm.term_of) hyps h;
+                              fun as_written (g: group, hyps) =
+                                if forall (has hyps) used then SOME (g, hyps, th) else NONE;
+                              fun from hyps h =
+                                prove_condition run ctxt
+                                  (fold_rev (fn (_, z) => Thm.all ctxt z) zs
+                                    (Drule.list_implies (hyps, h)))
+                                |> Option.map (fn p =>
+                                    fold (fn hk => fn q => Thm.implies_elim q (Thm.assume hk))
+                                      hyps (fold (fn (_, z) => Thm.forall_elim z) zs p));
+                              fun replace hyps h (SOME th') =
+                                    Option.map (Thm.implies_elim (Thm.implies_intr h th'))
+                                      (from hyps h)
+                                | replace _ _ NONE = NONE;
+                              fun proved (g: group, hyps) =
+                                fold (replace hyps) (filter_out (has hyps) used) (SOME th)
+                                |> Option.map (fn th' => (g, hyps, th'));
+                              (*the group's member j is the pass's by normal form*)
+                              fun in_member (g: group) th' =
+                                (case grel of
+                                  [] => th'
+                                | _ =>
+                                    let val mb = nth grel j and mb' = nth (#rel g) j in
+                                      if same_member (mb, mb') then th'
+                                      else
+                                        (case reach run ctxt (Thm.term_of (#rel mb)) mb' of
+                                          SOME (Into (_, SOME f), _, _) =>
+                                            implies_elim_fit (f (lhs, rhs)) th'
+                                        | SOME _ => th'
+                                        | NONE => raise Fail "merge_round: joined groups")
+                                    end);
+                            in
+                              (case get_first as_written entered_groups of
+                                NONE => get_first proved entered_groups
+                              | some => some)
+                              |> Option.map (fn (g, hyps, th') =>
+                                  (nth (#lifting g) j, in_member g th', rhs, hyps))
+                            end);
+                      (*the runs (its lifting entry, its theorem, its right side, the
+                        hypotheses of the entry's premise) taken up in turn; whether the sweep
+                        ends early*)
                       fun take_up _ [] st' = (st', false)
-                        | take_up several ((j, th, a_rhs) :: runs)
-                            (st' as (_, _, _, _, cargs')) =
-                            let val {taken = k, premise = pk} = nth lifting j in
-                              if not (keeps cargs' (nth taken k) ~1) then (st', true)
-                              else
-                                let val d = fold_rev Thm.lambda_name zs a_rhs in
-                                  take_up several runs
-                                    (waits st' k
-                                      {arg = i, premise = pk, thm = th, new = d, zs = zs,
-                                        hyps = hyps,
-                                        alone =
-                                          if several k then SOME (alone k pk th d) else NONE})
-                                end
-                            end;
+                        | take_up several (({taken = k, premise = pk}: lifting, th, a_rhs, hyps)
+                              :: runs) (st' as (_, _, _, _, cargs')) =
+                            if not (keeps cargs' (nth taken k) ~1) then (st', true)
+                            else
+                              let val d = fold_rev Thm.lambda_name zs a_rhs in
+                                take_up several runs
+                                  (waits st' k
+                                    {arg = i, premise = pk, thm = th, new = d, zs = zs,
+                                      hyps = hyps,
+                                      alone =
+                                        if several k then SOME (alone k pk th d) else NONE})
+                              end;
                       fun index_of (s: step) =
                         (case find_index (fn mb => same_member (mb, #member s)) grel of
                           ~1 => raise Fail "merge_round"
                         | j => j);
                       fun take_runs runs m =
-                        let
-                          (*the rules that lift several runs of this pass*)
-                          val counts =
-                            (case runs of
-                              [_] => []
-                            | _ =>
-                                fold (fn (j, _, _) =>
-                                    AList.map_default (op =) (#taken (nth lifting j), 0)
-                                      (fn c => c + 1))
-                                  runs []);
-                          fun several k = the_default 0 (AList.lookup (op =) counts k) > 1;
-                        in
-                          (case take_up several runs st of
-                            (st', false) => next st' (wrap zs m) true
-                          | (st', true) =>
-                              (*the sweep ends; an argument lifted only in part: fresh*)
-                              let val part = not (pointer_eq (st', st)) in
-                                (#1 (lifted st'), if part then nth_map i (K fresh) spine else spine,
-                                  rev ((pass, part) :: log), true)
-                              end)
-                        end;
+                        (case map_until lifted_by runs of
+                          NONE =>
+                            (*a run that no group lifts: nothing of this pass is lifted*)
+                           (tick run Simp_Stats.Joined_Stops;
+                            (#1 (lifted st), spine, rev ((pass, false) :: log), Unlifted i))
+                        | SOME chosen =>
+                            let
+                              (*the rules that lift several runs of this pass*)
+                              val counts =
+                                (case chosen of
+                                  [_] => []
+                                | _ =>
+                                    fold (fn ({taken = k, ...}: lifting, _, _, _) =>
+                                        AList.map_default (op =) (k, 0) (fn c => c + 1))
+                                      chosen []);
+                              fun several k = the_default 0 (AList.lookup (op =) counts k) > 1;
+                            in
+                              (case take_up several chosen st of
+                                (st', false) => next st' (wrap zs m) true
+                              | (st', true) =>
+                                  (*the sweep ends; an argument lifted only in part: fresh*)
+                                  let val part = not (pointer_eq (st', st)) in
+                                    (#1 (lifted st'),
+                                      if part then nth_map i (K fresh) spine else spine,
+                                      rev ((pass, part) :: log), Early)
+                                  end)
+                            end);
                     in
                       (case res of
                         Same m => next st (wrap zs m) false
@@ -4746,31 +4918,43 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                             end
                           else
                             (*an \<equiv> result under hypotheses: by the premise of \<equiv>
-                              when the group has one, else as a step of its first member*)
+                              when the pass has one, else as a step of its first member*)
                             (case (find_index is_eq_member grel, grel) of
                               (~1, mb :: _) =>
                                 let val s = eq_step mb th
-                                in take_runs [(0, #thm s, #rhs s)] m end
-                            | (j, _) => take_runs [(Int.max (j, 0), th, Thm.rhs_of th)] m)
+                                in take_runs [(0, #thm s, #lhs s, #rhs s)] m end
+                            | (j, _) =>
+                                take_runs [(Int.max (j, 0), th, Thm.lhs_of th, Thm.rhs_of th)] m)
                       | Steps (ss, m) =>
-                          take_runs (map (fn s => (index_of s, #thm s, #rhs s)) (steps_list ss)) m)
+                          take_runs
+                            (map (fn s => (index_of s, #thm s, #lhs s, #rhs s)) (steps_list ss)) m)
                     end;
           in go passes (same_plain, t0, start0, NONE, start0) spine0 [] end
 
-        (*the argument v entered at the premise of p (prem makes its instance, needed only for
-          \<And>-variables and hypotheses) at the relation r, under its hypotheses: the result,
-          the left related term, the hypotheses, the \<And>-variables*)
-        and enter_premise (p: premise) r prem v (m as Mark (s0, e0)) ctxt =
-          if null (#params p) andalso null (#hyps p) then (botc r s0 e0 ctxt v, v, [], [])
+        (*the argument v entered at the relation r under the hypotheses of the premises ps,
+          which have the same \<And>-types (each with its instance, made only where
+          \<And>-variables or hypotheses need it; several: a joined pass, round 5): the
+          result, the left related term, the hypotheses of each premise, the \<And>-variables*)
+        and enter_premise (ps: (premise * (unit -> cterm)) list) r v (m as Mark (s0, e0)) ctxt =
+          if forall (fn (p: premise, _) => null (#params p) andalso null (#hyps p)) ps
+          then (botc r s0 e0 ctxt v, v, map (K []) ps, [])
           else
           let
-            val (body, lt, zs, ctxt1, m1) =
-              fix_params run (length (#params p)) (prem ()) v m [] ctxt;
-            val (hyps, _) = strip_hyps (length (#hyps p)) body;
+            val (p0, prem0) = hd ps;
+            val (body0, lt, zs, ctxt1, m1) =
+              fix_params run (length (#params p0)) (prem0 ()) v m [] ctxt;
+            fun hyps_of (p: premise) body = #1 (strip_hyps (length (#hyps p)) body);
+            val hypss =
+              hyps_of p0 body0 ::
+                map (fn (p, prem) => hyps_of p (premise_body zs (prem ()))) (tl ps);
+            val hyps =
+              (case hypss of
+                [hyps] => hyps
+              | _ => distinct (op aconv o apply2 Thm.term_of) (flat hypss));
             val ((rrss, asms), ctxt2) = fold_map rules_of_prem hyps ctxt1 |>> split_list;
             val ctxt3 = if null hyps then ctxt1 else add_rrules (rrss, asms) ctxt2;
             val Mark (s, e) = if null hyps then m1 else under_hyps m1;
-          in (botc r s e ctxt3 lt, lt, hyps, zs) end
+          in (botc r s e ctxt3 lt, lt, hypss, zs) end
 
         (*one application of a taken rule to the node's current term ct (F5.4, MQ 2.6): the
           result, the new knowledge of the arguments, the arguments it changed*)
@@ -4798,7 +4982,9 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
                           fun prem () =
                             Thm.instantiate_beta_cterm (instT, insts)
                               (Thm.cprem_of (#rthm a) (#index p + 1));
-                          val (res, lt, hyps, zs) = enter_premise p r prem v (nth spine i) ctxt;
+                          val (res, lt, hypss, zs) =
+                            enter_premise [(p, prem)] r v (nth spine i) ctxt;
+                          val hyps = hd hypss;
                           fun changed value proof eq m =
                             process ps (Vars.update (newkey, value) insts)
                               ((i, (wrap zs m, SOME (proof, eq))) :: outs);
@@ -5187,7 +5373,7 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
   in
     ct
     |> bottomc (mode, Option.map (Drule.flexflex_unique (SOME ctxt)) oo prover, maxidx, stats,
-        Config.get ctxt simp_extended_cong_merge) ctxt
+        Config.get ctxt simp_extended_cong_merge, Config.get ctxt simp_extended_cong_join) ctxt
     |> Thm.solve_constraints
   end;
 
@@ -5198,7 +5384,8 @@ fun prove_conditions prover ctxt th =
      {prover = fn ctxt' => Option.map (Drule.flexflex_unique (SOME ctxt')) o prover ctxt',
       maxidx = Thm.maxidx_of th, cache = Unsynchronized.ref empty_cache,
       eq_conv = rewrite_cterm (false, false, false) prover, stats = Simp_Stats.get ctxt,
-      merge = Config.get ctxt simp_extended_cong_merge};
+      merge = Config.get ctxt simp_extended_cong_merge,
+      join = Config.get ctxt simp_extended_cong_join};
   in discharge run ctxt (Thm.nprems_of th) th end;
 
 val simple_prover =

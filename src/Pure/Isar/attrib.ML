@@ -642,6 +642,7 @@ val _ = Theory.setup
   register_config_bool Raw_Simplifier.simp_debug #>
   register_config_bool Raw_Simplifier.simp_trace #>
   register_config_bool Raw_Simplifier.simp_extended_cong_merge #>
+  register_config_bool Raw_Simplifier.simp_extended_cong_join #>
   register_config_bool Local_Defs.unfold_abs_def);
 
 
