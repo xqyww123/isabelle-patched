@@ -1877,6 +1877,10 @@ datatype 'a record =
 type kept_selection =
  {args: term list, candidates: int, dropped: int, result: (taken list * report) option};
 
+(*keys with a hash in front: a lookup compares two terms only where their hashes are equal*)
+structure Hashed_Termtab =
+  Table(type key = int * term val ord = prod_ord int_ord Term_Ord.fast_term_ord);
+
 type cache =
  {conditions: thm option record list Termtab.table,    (*key: the condition, beta-eta contracted*)
   normal_forms: thm option record list Termtab.table,  (*key: the relation*)
@@ -1897,7 +1901,7 @@ type cache =
       (*merge_plan; key: the taken rules with what their frames read of the node*)
     int Termtab.table *
       (*the sets of assumed propositions met in this call, numbered; key: the set as a term*)
-    kept_selection record list Termtab.table};
+    kept_selection record list Hashed_Termtab.table};
       (*select; key: the position's relation, and the node without what no rule reads*)
 
 fun make_cache (conditions, normal_forms, members, reaches, rthms, assumed, covers, memos) : cache =
@@ -1910,7 +1914,7 @@ fun map_cache f
 
 val empty_cache =
   make_cache (Termtab.empty, Termtab.empty, Termtab.empty, Termtab.empty, Inttab.empty, NONE,
-    NONE, (Termtab.empty, Termtab.empty, Termtab.empty, Termtab.empty));
+    NONE, (Termtab.empty, Termtab.empty, Termtab.empty, Hashed_Termtab.empty));
 
 fun put_cache_assumed assumed =
   map_cache (fn (conditions, normal_forms, members, reaches, rthms, _, covers, memos) =>
@@ -2184,10 +2188,12 @@ fun answer_record run ctxt x = Answer (x, #2 (assumed_here run ctxt), simp_depth
   propositions the list of a key would grow without bound and every lookup would walk it; a
   record that is dropped is computed again when it is needed.  The run counts the dropped
   records: a kept selection holds only while none has been dropped (opt1 1.3)*)
-fun add_record (run: run) key record =
-  Termtab.map_default (key, []) (fn records =>
+fun add_to map_default (run: run) key record =
+  map_default (key, []) (fn records =>
     (if length records < 64 then () else #dropped run := ! (#dropped run) + 1;
      record :: take 63 records));
+
+fun add_record run = add_to Termtab.map_default run;
 
 fun check_proposition ctxt ct th =
   (case conform ct th of
@@ -4445,16 +4451,46 @@ fun compare_kept (run: run) rel entry ctxt t0 (kept: kept_selection) =
       | _ => differs "the kept selection takes otherwise")
   end;
 
+(*a hash of t that the terms equal to t up to the names of bound variables share.  It reads
+  t from the left and, unless that read all of it, from the right, no more than 64 nodes each
+  way: its cost does not grow with large arguments, and keys that differ near either end get
+  different hashes*)
+fun key_hash t =
+  let
+    fun name s =
+      let val n = size s in
+        if n = 0 then 0w0
+        else
+          Word.fromInt
+            (n + 64 * (Char.ord (String.sub (s, n - 1)) + 256 * Char.ord (String.sub (s, n div 2))))
+      end;
+    fun step h x = h * 0w1000003 + x;
+    fun walk left t (h, k) =
+      if k = 0 then (h, k)
+      else
+        (case t of
+          f $ u =>
+            if left then walk left u (walk left f (step h 0w6, k - 1))
+            else walk left f (walk left u (step h 0w6, k - 1))
+        | Abs (_, _, b) => walk left b (step h 0w5, k - 1)
+        | Const (c, _) => (step h (0w1 + name c), k - 1)
+        | Free (x, _) => (step h (0w2 + name x), k - 1)
+        | Var ((x, i), _) => (step h (0w3 + name x + Word.fromInt i), k - 1)
+        | Bound i => (step h (0w4 + Word.fromInt i), k - 1));
+    val (h1, k) = walk true t (0w0, 64);
+    val h2 = if k > 0 then h1 else #1 (walk false t (h1, 64));  (*k > 0: all of t was read*)
+  in Word.toInt (Word.andb (h2, 0wx3FFFFFFF)) end;
+
 (*the selection at t0, kept in the call's cache.  It does not read an argument that no rule of
   the position reads: there every left side has a variable that occurs once and in no
   relation and no condition (simplifier.ML).  The key: the members' relations in their order
   (a rule taken at two members gets the first as its target), and t0 with Term.dummy at the
-  arguments no rule reads.  A kept selection answers under the same set of assumed
-  propositions at the same depth, where the read arguments are equal with their bound names,
-  while no record of the cache has been dropped since: there a selection made anew would find
-  every condition, member, reach and normal form it needs in the cache.  Else the selection
-  is made at t0 with a placeholder at each argument no rule reads, and kept without the
-  left-side variables of the arguments its rules do not read*)
+  arguments no rule reads; found by its hash first.  A kept selection answers under the same
+  set of assumed propositions at the same depth, where the read arguments are equal with their
+  bound names, while no record of the cache has been dropped since: there a selection made
+  anew would find every condition, member, reach and normal form it needs in the cache.  Else
+  the selection is made at t0 with a placeholder at each argument no rule reads, and kept
+  without the left-side variables of the arguments its rules do not read*)
 fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : (taken list * report) option =
   let
     val _ = tick run Simp_Stats.Selections;
@@ -4464,8 +4500,9 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : (taken list * repo
       map_index (fn (j, u) => if member (op =) reads j then u else Term.dummy) args;
     val position =
       Term.list_comb (Const ("extended_cong position", dummyT), map (Thm.term_of o #rel) rel);
-    val key =
+    val key_term =
       Const ("extended_cong selection", dummyT) $ position $ Term.list_comb (h, read_args);
+    val key = (key_hash key_term, key_term);
     val dropped = ! (#dropped run);
     fun valid (Answer (kept as {args = args', dropped = dropped', ...}: kept_selection, id, d)) =
           if dropped' = dropped andalso
@@ -4475,7 +4512,8 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : (taken list * repo
       | valid (Theorem _) = NONE;
     val {candidates, result, ...}: kept_selection =
       (case
-        Option.mapPartial (get_first valid) (Termtab.lookup (#4 (#memos (! (#cache run)))) key)
+        Option.mapPartial (get_first valid)
+          (Hashed_Termtab.lookup (#4 (#memos (! (#cache run)))) key)
        of
         SOME kept =>
          (tick run Simp_Stats.Selection_Hits;
@@ -4496,10 +4534,12 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : (taken list * repo
             val kept =
               {args = read_args, candidates = candidates, dropped = dropped,
                 result = Option.map (apfst (map (without_unread run))) result};
+            (*before update_cache: answer_record can write the cache itself*)
+            val record = answer_record run ctxt kept;
             val _ =
               update_cache run
                 (map_cache_memos (fn (a, b, sets, selections) =>
-                  (a, b, sets, add_record run key (answer_record run ctxt kept) selections)));
+                  (a, b, sets, add_to Hashed_Termtab.map_default run key record selections)));
           in kept end);
   in
     Simp_Stats.add (#stats run) Simp_Stats.Candidates candidates;
