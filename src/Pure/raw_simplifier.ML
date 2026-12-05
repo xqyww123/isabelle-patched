@@ -146,6 +146,9 @@ sig
     the left-hand side and the two premises, as the unifier instantiates them*)
   val ext_conflicts: Proof.context -> ext_cong ->
     {rule: ext_cong, lhs: term, arg: int, premises: term * term, same: bool} list
+  (*ext_covers ctxt G C: the general rule G does at C's left side what C does (rule3/final.md
+    1.5), so that a copy C need not be imported*)
+  val ext_covers: Proof.context -> ext_cong -> ext_cong -> bool
   val del_ext_cong: ext_cong -> Proof.context -> Proof.context
   (*extended_cong: the slot for the conditions of extended congruence rules, reflexivity and
     transitivity rules and entailment paths; an item under an existing name replaces it*)
@@ -1897,6 +1900,8 @@ type run =
   maxidx: int,                                  (*of the term being simplified*)
   cache: cache Unsynchronized.ref,              (*one per call, never in a context*)
   eq_conv: Proof.context -> conv,               (*this call's own traversal at \<equiv>*)
+  root_step: Proof.context -> term -> cterm -> thm option,
+    (*closure_step of this run: a condition (its key, itself) by one rewrite at its root*)
   stats: Simp_Stats.T option,                   (*the counters; NONE: not counting*)
   merge: bool};                                 (*simp_extended_cong_merge*)
 
@@ -2377,23 +2382,29 @@ and prove_condition (run: run) ctxt ct =
       | NONE =>
           let
             val _ = tick run Simp_Stats.Condition_Proofs;
+            fun by_prover () =
+              (*a condition with premises is protected, as Goal.init does it: in Thm.trivial
+                its premises would be subgoals beside it*)
+              if Logic.no_prems key then #prover run ctxt (Thm.trivial ct)
+              else
+                let
+                  val goal = Thm.instantiate (TVars.empty, Vars.make1 ((("A", 0), propT), ct));
+                in
+                  Option.map (Thm.implies_elim (goal Drule.protectD))
+                    (#prover run ctxt (goal Drule.protectI))
+                end;
+            (*no item accepts it: first the closure step (opt1 2.1, signed 12-05)*)
             fun slot_or_prover () =
               (case find_first (fn (_, {accepts, ...}: condition_solver) => accepts ctxt key)
                   (condition_solvers_of ctxt) of
                 SOME (_, {solve = SOME solve, ...}) =>
                   Option.mapPartial (fn th => discharge run ctxt (Thm.nprems_of th) th)
                     (solve ctxt ct)
-              | _ =>
-                  (*a condition with premises is protected, as Goal.init does it: in
-                    Thm.trivial its premises would be subgoals beside it*)
-                  if Logic.no_prems key then #prover run ctxt (Thm.trivial ct)
-                  else
-                    let
-                      val goal = Thm.instantiate (TVars.empty, Vars.make1 ((("A", 0), propT), ct));
-                    in
-                      Option.map (Thm.implies_elim (goal Drule.protectD))
-                        (#prover run ctxt (goal Drule.protectI))
-                    end);
+              | SOME (_, {solve = NONE, ...}) => by_prover ()
+              | NONE =>
+                  (case #root_step run ctxt key ct of
+                    SOME th => SOME th
+                  | NONE => by_prover ()));
             fun prove () =
               (case
                 (case entailment_condition ctxt ct of
@@ -2746,6 +2757,38 @@ fun dominates (run: run) ctxt note (q: frame) (p: frame) =
     SOME dep => (note dep; true)
   | NONE => false);
 
+fun premise_at (rule: ext_cong) i = find_first (fn p: premise => #arg p = i) (#premises rule);
+fun premise_prop (rule: ext_cong) (p: premise) = nth (Thm.prems_of (#thm rule)) (#index p);
+
+(*rules compared outside a node (registration, import): the hypotheses of rule's premise p,
+  its indexes raised by offset, under env at the term node, with placeholders for the node's
+  arguments and their new values as frame_premises gives them; and its \<And>-types*)
+fun env_frame_hyps env node (rule: ext_cong, offset) (p: premise) =
+  let
+    val incr = Logic.incr_indexes ([], offset);
+    val args = snd (strip_comb (Envir.norm_term env node));
+    fun placeholder name j = Free (name j, Term.fastype_of (nth args j));
+    val lhs_args = snd (strip_comb (incr (#lhs rule)));
+    val table =
+      Vars.empty
+      |> fold (fn q: premise =>
+          Vars.update (incr_var offset (#new q), placeholder new_placeholder_name (#arg q)))
+        (#premises rule)
+      |> fold (fn j =>
+          (case nth lhs_args j of
+            Var v => Vars.update (v, placeholder placeholder_name j)
+          | _ => I)) (0 upto length args - 1);
+    val prem = incr (premise_prop rule p);
+    val params = Logic.strip_params prem;
+    val normT = Envir.norm_type (Envir.type_env env);
+    val frees =
+      map_index (fn (k, (_, T)) => Free ("extended_cong param " ^ string_of_int k, normT T))
+        params;
+    fun fix h =
+      Envir.norm_term env
+        (Term_Subst.instantiate (TVars.empty, table) (Term.subst_bounds (rev frees, h)));
+  in (map fix (Logic.strip_assums_hyp prem), map (normT o #2) params) end;
+
 (*assumption three (plan 2, 12-05), at registration: two rules whose left sides unify, renamed
   apart, compared premise by premise in the frame of the unified term, as dominates compares
   them at a node; premises whose relations do not unify or whose \<And>-types differ are not
@@ -2759,52 +2802,21 @@ fun ext_conflicts ctxt (N: ext_cong) =
         NONE => []
       | SOME {to_eq, to_rel, ...} =>
           Item_Net.retrieve to_eq (#lhs N) @ Item_Net.retrieve to_rel (#lhs N));
-    fun prem_of (rule: ext_cong) (p: premise) = nth (Thm.prems_of (#thm rule)) (#index p);
     val maxN = Thm.maxidx_of (#thm N);
+    val lhsN = #lhs N;
+    val positions = 0 upto length (snd (strip_comb lhsN)) - 1;
+    fun names_other i hs =
+      exists (Term.exists_subterm (fn Free (x, _) =>
+          exists (fn j => j <> i andalso
+            (x = placeholder_name j orelse x = new_placeholder_name j)) positions
+        | _ => false)) hs;
     fun against (E: ext_cong) =
       let
         val inc = maxN + 1;
         val incE = Logic.incr_indexes ([], inc);
-        val lhsE = incE (#lhs E) and lhsN = #lhs N;
         val env0 = Envir.empty (Int.max (maxN, Thm.maxidx_of (#thm E) + inc));
         val unify = Pattern.unify context;
-        fun names_other i hs =
-          exists (Term.exists_subterm (fn Free (x, _) =>
-              exists (fn j => j <> i andalso
-                (x = placeholder_name j orelse x = new_placeholder_name j))
-                (0 upto length (snd (strip_comb lhsN)) - 1)
-            | _ => false)) hs;
-        fun frame_hyps env (rule: ext_cong, offset, lhs) (p: premise) =
-          let
-            val incr = Logic.incr_indexes ([], offset);
-            val args = snd (strip_comb (Envir.norm_term env lhsN));
-            fun placeholder name j = Free (name j, Term.fastype_of (nth args j));
-            val lhs_args = snd (strip_comb lhs);
-            val table =
-              Vars.empty
-              |> fold (fn q: premise =>
-                  Vars.update (incr_var offset (#new q), placeholder new_placeholder_name (#arg q)))
-                (#premises rule)
-              |> fold (fn j =>
-                  (case nth lhs_args j of
-                    Var v => Vars.update (v, placeholder placeholder_name j)
-                  | _ => I)) (0 upto length args - 1);
-            val prem = incr (prem_of rule p);
-            val params = Logic.strip_params prem;
-            val normT = Envir.norm_type (Envir.type_env env);
-            val frees =
-              map_index (fn (k, (_, T)) => Free ("extended_cong param " ^ string_of_int k, normT T))
-                params;
-            fun fix h =
-              Envir.norm_term env
-                (Term_Subst.instantiate (TVars.empty, table) (Term.subst_bounds (rev frees, h)));
-            val hs = map fix (Logic.strip_assums_hyp prem);
-          in
-            (hyps_at_node (union (op =) (#reads N) (#reads E)) args hs, map (normT o #2) params,
-             names_other (#arg p) hs)
-          end;
-        fun premise_at (rule: ext_cong) i =
-          find_first (fn p: premise => #arg p = i) (#premises rule);
+        val reads = union (op =) (#reads N) (#reads E);
         (*for printing: E's new values named as N's*)
         val news =
           Vars.make (map_filter (fn pE =>
@@ -2816,28 +2828,63 @@ fun ext_conflicts ctxt (N: ext_cong) =
               let
                 val same = try (unify (incE (#rel pE), #rel pN)) env;
                 val env' = the_default env same;
-                val (hN, tN, oN) = frame_hyps env' (N, 0, lhsN) pN;
-                val (hE, tE, oE) = frame_hyps env' (E, inc, lhsE) pE;
+                val at_node = hyps_at_node reads (snd (strip_comb (Envir.norm_term env' lhsN)));
+                val (hsN, tN) = env_frame_hyps env' lhsN (N, 0) pN;
+                val (hsE, tE) = env_frame_hyps env' lhsN (E, inc) pE;
+                val (hN, hE) = (at_node hsN, at_node hsE);
               in
                 if tN <> tE orelse covers_hyps hN hE orelse covers_hyps hE hN orelse
-                  (is_none same andalso not oN andalso not oE)
+                  (is_none same andalso not (names_other i hsN) andalso not (names_other i hsE))
                 then NONE
                 else
                   SOME {rule = E, lhs = Envir.norm_term env' lhsN, arg = i,
-                    premises = (Envir.norm_term env' (prem_of N pN),
+                    premises = (Envir.norm_term env' (premise_prop N pN),
                       Envir.norm_term env'
-                        (Term_Subst.instantiate (TVars.empty, news) (incE (prem_of E pE)))),
+                        (Term_Subst.instantiate (TVars.empty, news) (incE (premise_prop E pE)))),
                     same = is_some same}
               end
           | _ => NONE);
       in
         if Thm.eq_thm_prop (#thm E, #thm N) then []
         else
-          (case try (unify (lhsE, lhsN)) env0 of
+          (case try (unify (incE (#lhs E), lhsN)) env0 of
             NONE => []
-          | SOME env => map_filter (at_arg env) (0 upto length (snd (strip_comb lhsN)) - 1))
+          | SOME env => map_filter (at_arg env) positions)
       end;
   in maps against candidates end;
+
+(*the import test (rule3/final.md 1.5): C's left side and conclusion relation are an instance
+  of G's, and under that match G enters every argument C enters, with a premise that dominates
+  C's at C's left side; conditions are not compared*)
+fun ext_covers ctxt (G: ext_cong) (C: ext_cong) =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val maxC = Thm.maxidx_of (#thm C);
+    val inc = maxC + 1;
+    val incG = Logic.incr_indexes ([], inc);
+    val maxidx = Int.max (maxC, Thm.maxidx_of (#thm G) + inc);
+    val lhsC = #lhs C;
+    val at_node = hyps_at_node (union (op =) (#reads G) (#reads C)) (snd (strip_comb lhsC));
+    fun dominated insts (pC: premise) =
+      (case premise_at G (#arg pC) of
+        NONE => false
+      | SOME pG =>
+          (case try (Pattern.match thy (incG (#rel pG), #rel pC)) insts of
+            NONE => false
+          | SOME (tyenv, tenv) =>
+              let
+                val env = Envir.Envir {maxidx = maxidx, tenv = tenv, tyenv = tyenv};
+                val (hsG, tG) = env_frame_hyps env lhsC (G, inc) pG;
+                val (hsC, tC) = env_frame_hyps env lhsC (C, 0) pC;
+              in tG = tC andalso covers_hyps (at_node hsG) (at_node hsC) end));
+  in
+    ext_head G = ext_head C andalso concludes_eq G = concludes_eq C andalso
+    (case
+      try (Pattern.match thy (incG (#concl G), #concl C) #>
+        Pattern.match thy (incG (#lhs G), lhsC)) (Vartab.empty, Vartab.empty) of
+      NONE => false
+    | SOME insts => forall (dominated insts) (#premises C))
+  end;
 
 (*Of two rules whose premises for argument i dominate each other, the first one's stays (round
   4, 1.3): the rule that does not read i; then the one that has a hypothesis about i in
@@ -3687,6 +3734,41 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
       | some => some))
   end;
 
+(*a condition ct (key: its beta-eta contraction) that no slot item accepts, by one rewrite at
+  the root of its statement with the simpset's rules at \<equiv>, then the safe solvers (opt1 2.1).
+  The rewrite's conditions go to prove_condition when each is smaller than key: so the
+  recursion ends whatever the rules*)
+fun closure_step (run: run) ctxt key ct =
+  let
+    (*the statement: the argument of a judgment (Trueprop in HOL), else the proposition*)
+    val (cstmt, lift) =
+      (case Thm.term_of ct of
+        Const (c, Type ("fun", [_, Type ("prop", [])])) $ _ =>
+          if c = "Pure.all" then (ct, I)
+          else (Thm.dest_arg ct, Thm.combination (Thm.reflexive (Thm.dest_fun ct)))
+      | _ => (ct, I));
+    val size = size_of_term key;
+    fun prover ctxt' th =
+      if forall (fn c => size_of_term (Envir.beta_eta_contract c) < size) (Thm.prems_of th)
+      then discharge run ctxt' (Thm.nprems_of th) th
+      else NONE;
+    val run': run =
+      {prover = prover, maxidx = #maxidx run, cache = #cache run, eq_conv = #eq_conv run,
+        root_step = #root_step run, stats = #stats run, merge = #merge run};
+    val (_, safe) = solvers ctxt;
+    fun close cprop =
+      (case SINGLE (FIRST' (map (solver ctxt) (rev safe)) 1) (Thm.trivial cprop) of
+        SOME th => if Thm.no_prems th then SOME th else NONE
+      | NONE => NONE);
+  in
+    (case rewritec run' [] NONE ctxt cstmt plain of
+      SOME (Eq (eq, _), _) =>
+        let val eq' = lift eq in
+          Option.map (Thm.equal_elim (Thm.symmetric eq')) (close (Thm.rhs_of eq'))
+        end
+    | _ => NONE)
+  end;
+
 
 (* apply congprocs *)
 
@@ -4265,9 +4347,11 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stats, merge) =
     (*one traversal per call; eq_conv is a traversal of this call, sharing its cache*)
     fun traversal cache =
       let
-        val run: run =
+        fun run_of () : run =
           {prover = prover, maxidx = maxidx, cache = cache,
-            eq_conv = fn ctxt => traversal cache ctxt, stats = stats, merge = merge};
+            eq_conv = fn ctxt => traversal cache ctxt,
+            root_step = fn ctxt => closure_step (run_of ()) ctxt, stats = stats, merge = merge};
+        val run = run_of ();
 
         (*a Var of a right side is resolved before any decision; consult of Today inlined*)
         fun botc rel skel ext ctxt t =
@@ -5330,12 +5414,14 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
 (*extended_cong: a run of its own for the conditions (the relation solvers, F8.2)*)
 fun prove_conditions prover ctxt th =
   let
-    val run: run =
+    val cache = Unsynchronized.ref empty_cache;
+    fun run_of () : run =
      {prover = fn ctxt' => Option.map (Drule.flexflex_unique (SOME ctxt')) o prover ctxt',
-      maxidx = Thm.maxidx_of th, cache = Unsynchronized.ref empty_cache,
-      eq_conv = rewrite_cterm (false, false, false) prover, stats = Simp_Stats.get ctxt,
+      maxidx = Thm.maxidx_of th, cache = cache,
+      eq_conv = rewrite_cterm (false, false, false) prover,
+      root_step = fn ctxt' => closure_step (run_of ()) ctxt', stats = Simp_Stats.get ctxt,
       merge = Config.get ctxt simp_extended_cong_merge};
-  in discharge run ctxt (Thm.nprems_of th) th end;
+  in discharge (run_of ()) ctxt (Thm.nprems_of th) th end;
 
 val simple_prover =
   SINGLE o (fn ctxt => ALLGOALS (resolve_tac ctxt (prems_of ctxt)));

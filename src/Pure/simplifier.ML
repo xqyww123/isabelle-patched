@@ -75,6 +75,10 @@ sig
   (*the relations read from the theorem; NONE: nothing added, never an error*)
   val add_extended_cong: thm -> Context.generic -> Context.generic option
   val del_extended_cong: thm -> Context.generic -> Context.generic
+  (*covers_extended_cong ctxt general copy: general does at copy's left side what copy does,
+    so concept need not import copy (rule3/final.md 1.5); false unless both are extended
+    congruence rules*)
+  val covers_extended_cong: Proof.context -> thm -> thm -> bool
 end;
 
 structure Simplifier: SIMPLIFIER =
@@ -1033,6 +1037,11 @@ fun del_extended_cong th context =
   (case read_cong (Context.proof_of context) NONE th of
     Extended rule => map_simpset (del_ext_cong rule) context
   | _ => context);
+
+fun covers_extended_cong ctxt general copy =
+  (case (read_cong ctxt NONE general, read_cong ctxt NONE copy) of
+    (Extended G, Extended C) => ext_covers ctxt G C
+  | _ => false);
 
 end;
 
