@@ -139,14 +139,22 @@ sig
     premises: premise list, frozen: int list, reads: int list, hyp_reads: int list,
     position_fixed: bool}
   val add_ext_cong: ext_cong -> Proof.context -> Proof.context
-  (*ext_conflicts ctxt N: the registered rules of N's head that make nested simplification
-    exponential beside N (plan 2, 3.7): both apply to one term, and at an argument neither
-    premise dominates the other, a hypothesis that only one of them has names an argument, and
-    each conclusion relation reaches both premise relations while neither conclusion entails
-    the other strictly.  With the left-hand side and the two premises, as the unifier
-    instantiates them, and whether the premises have the same relation*)
-  val ext_conflicts: Proof.context -> ext_cong ->
-    {rule: ext_cong, lhs: term, arg: int, premises: term * term, same: bool} list
+  val has_ext_cong: Proof.context -> ext_cong -> bool
+  (*why two rules that apply to one term L make simplification slow (plan 3.7): at argument
+    arg, two premises neither of which dominates the other, a hypothesis that only one of them
+    has naming an argument (texts 10, 11); or premises not dominated that rewrite the arguments
+    i and j in opposite orders, each under a hypothesis about the other's result (text 23).
+    The premises as the unifier instantiates them, the second rule's new values named as the
+    first one's*)
+  datatype ext_conflict =
+      Hypotheses_Differ of {lhs: term, arg: int, premises: term * term, same: bool}
+    | Opposite_Orders of {lhs: term, args: int * int}
+  (*ext_conflict ctxt N E: N against E; ext_conflicts ctxt N: against the rules of N's head in
+    the simpset; merge_conflicts thy: the pairs of rules that thy's parents bring together, no
+    parent holding both*)
+  val ext_conflict: Proof.context -> ext_cong -> ext_cong -> ext_conflict list
+  val ext_conflicts: Proof.context -> ext_cong -> (ext_cong * ext_conflict list) list
+  val merge_conflicts: theory -> (ext_cong * ext_cong * ext_conflict list) list
   (*ext_covers ctxt G C: the general rule G does at C's left side what C does (rule3/final.md
     1.5), so that a copy C need not be imported*)
   val ext_covers: Proof.context -> ext_cong -> ext_cong -> bool
@@ -490,19 +498,26 @@ val empty_ext_entry = make_ext_entry ext_net ext_net;
 
 fun ext_head (rule: ext_cong) = the (cong_name (head_of (#lhs rule)));
 
+(*the table has rule (the same proposition)*)
+fun member_ext_cong tab rule =
+  (case Congtab.lookup tab (ext_head rule) of
+    NONE => false
+  | SOME ({to_eq, to_rel, ...}: ext_entry) =>
+      Item_Net.member (if concludes_eq rule then to_eq else to_rel) rule);
+
 fun insert_ext_cong rule (ext as (tab, heads)) =
-  let
-    val a = ext_head rule;
-    val {to_eq, to_rel, ...} = the_default empty_ext_entry (Congtab.lookup tab a);
-    val to_eq_rule = concludes_eq rule;
-  in
-    if Item_Net.member (if to_eq_rule then to_eq else to_rel) rule then ext
-    else
+  if member_ext_cong tab rule then ext
+  else
+    let
+      val a = ext_head rule;
+      val {to_eq, to_rel, ...} = the_default empty_ext_entry (Congtab.lookup tab a);
+      val to_eq_rule = concludes_eq rule;
+    in
       (Congtab.update (a,
           if to_eq_rule then make_ext_entry (Item_Net.update rule to_eq) to_rel
           else make_ext_entry to_eq (Item_Net.update rule to_rel)) tab,
         if to_eq_rule then insert (op =) a heads else heads)
-  end;
+    end;
 
 (*the rule with the same proposition; an entry left empty is dropped*)
 fun remove_ext_cong rule (ext as (tab, heads)) =
@@ -1227,6 +1242,10 @@ fun map_ext f =
 
 fun add_ext_cong rule = map_ext (apfst (insert_ext_cong rule));
 fun del_ext_cong rule = map_ext (apfst (remove_ext_cong rule));
+
+fun ext_table (Simpset (_, {ext_congs = (tab, _), ...})) = tab;
+
+fun has_ext_cong ctxt rule = member_ext_cong (ext_table (simpset_of ctxt)) rule;
 
 fun add_condition_solver (name, solver) =
   map_ext (apsnd (sort condition_solver_ord o AList.update (op =) (name, solver)));
@@ -2829,88 +2848,126 @@ fun env_frame_hyps env node (rule: ext_cong, offset) (p: premise) =
         (Term_Subst.instantiate (TVars.empty, table) (Term.subst_bounds (rev frees, h)));
   in (map fix (Logic.strip_assums_hyp prem), map (normT o #2) params) end;
 
-(*assumption three and its case six (plan 2, 3.7), at registration: two rules whose left sides
-  unify, renamed apart, compared premise by premise in the frame of the unified term, as
-  dominates compares them at a node; premises whose \<And>-types differ are not compared.  A pair
-  of premises is reported when (a) neither dominates the other, (b) a hypothesis that only one
-  of them has names an argument (a new proposition at each level of nesting), and (c) each
-  conclusion relation reaches both premise relations, neither conclusion entailing the other
-  strictly (else the two rules are never taken together at the nested node); phase3/case6*)
-fun ext_conflicts ctxt (N: ext_cong) =
+(*assumption three, its case six and cost 12 (plan 2, 3.7, 11.1), at registration: two rules
+  whose left sides unify, renamed apart, compared premise by premise in the frame of the
+  unified term, as dominates compares them at a node; premises whose \<And>-types differ do not
+  dominate each other.  Texts 10, 11 at an argument: neither premise dominates the other, and a
+  hypothesis that only one of them has names an argument (a new proposition at each level of
+  nesting); phase3/case6, phase3/case6_verify.  Text 23, once per pair: N's premise for j has a
+  hypothesis about the new value of i, E's premise for i one about the new value of j, neither
+  of the two dominated; phase3/redo2*)
+datatype ext_conflict =
+    Hypotheses_Differ of {lhs: term, arg: int, premises: term * term, same: bool}
+  | Opposite_Orders of {lhs: term, args: int * int};
+
+(*the premises of two rules for one argument, their environment, whether their relations
+  unified and their \<And>-types agree, their hypotheses at the node, whether each is dominated*)
+type compared =
+ {premises: premise * premise, env: Envir.env, same: bool, types: bool,
+  hyps: term list * term list, dominated: bool * bool};
+
+fun ext_conflict ctxt (N: ext_cong) (E: ext_cong) =
   let
-    val context = Context.Proof ctxt;
-    val Simpset (_, {ext_congs = (tab, _), ...}) = simpset_of ctxt;
-    val candidates =
-      (case Congtab.lookup tab (ext_head N) of
-        NONE => []
-      | SOME {to_eq, to_rel, ...} =>
-          Item_Net.retrieve to_eq (#lhs N) @ Item_Net.retrieve to_rel (#lhs N));
     val maxN = Thm.maxidx_of (#thm N);
+    val inc = maxN + 1;
+    val incE = Logic.incr_indexes ([], inc);
+    val unify = Pattern.unify (Context.Proof ctxt);
     val lhsN = #lhs N;
     val positions = 0 upto length (snd (strip_comb lhsN)) - 1;
+    val reads = union (op =) (#reads N) (#reads E);
     (*a placeholder, or a variable of the unified left side that hyps_at_node put there*)
     val names_argument =
       Term.exists_subterm (fn Free (x, _) =>
           exists (fn j => x = placeholder_name j orelse x = new_placeholder_name j) positions
         | Var _ => true
         | _ => false);
-    (*A entails B by the registered rules alone, no condition proved*)
-    fun reaches A B =
-      A aconv B orelse is_eq_relation A orelse
-      (not (is_eq_relation B) andalso
-        (case Cong_Entailment.entailed ctxt [B] [A] of
-          [Cong_Entailment.Entails _] => true
-        | _ => false));
-    fun strictly A B = reaches A B andalso not (reaches B A);
-    fun against (E: ext_cong) =
+    (*for printing: E's new values named as N's*)
+    val news =
+      Vars.make (map_filter (fn pE =>
+          Option.map (fn pN => (incr_var inc (#new pE), Var (#new pN))) (premise_at N (#arg pE)))
+        (#premises E));
+    fun compare env i : compared option =
+      (case (premise_at N i, premise_at E i) of
+        (SOME pN, SOME pE) =>
+          let
+            val same = try (unify (incE (#rel pE), #rel pN)) env;
+            val env' = the_default env same;
+            val at_node = hyps_at_node reads (snd (strip_comb (Envir.norm_term env' lhsN)));
+            val (hsN, tN) = env_frame_hyps env' lhsN (N, 0) pN;
+            val (hsE, tE) = env_frame_hyps env' lhsN (E, inc) pE;
+            val (hN, hE) = (at_node hsN, at_node hsE);
+            val comparable = tN = tE andalso is_some same;
+          in
+            SOME {premises = (pN, pE), env = env', same = is_some same, types = tN = tE,
+              hyps = (hN, hE), dominated = (comparable andalso covers_hyps hE hN,
+                comparable andalso covers_hyps hN hE)}
+          end
+      | _ => NONE);
+    fun hypotheses_differ (i, c: compared) =
       let
-        val inc = maxN + 1;
-        val incE = Logic.incr_indexes ([], inc);
-        val env0 = Envir.empty (Int.max (maxN, Thm.maxidx_of (#thm E) + inc));
-        val unify = Pattern.unify context;
-        val reads = union (op =) (#reads N) (#reads E);
-        (*for printing: E's new values named as N's*)
-        val news =
-          Vars.make (map_filter (fn pE =>
-              Option.map (fn pN => (incr_var inc (#new pE), Var (#new pN))) (premise_at N (#arg pE)))
-            (#premises E));
-        fun at_arg env i =
-          (case (premise_at N i, premise_at E i) of
-            (SOME pN, SOME pE) =>
-              let
-                val same = try (unify (incE (#rel pE), #rel pN)) env;
-                val env' = the_default env same;
-                val at_node = hyps_at_node reads (snd (strip_comb (Envir.norm_term env' lhsN)));
-                val (hsN, tN) = env_frame_hyps env' lhsN (N, 0) pN;
-                val (hsE, tE) = env_frame_hyps env' lhsN (E, inc) pE;
-                val (hN, hE) = (at_node hsN, at_node hsE);
-                val only_one = subtract (op aconv) hE hN @ subtract (op aconv) hN hE;
-                fun relation t = Envir.beta_eta_contract (Envir.norm_term env' t);
-                val (kN, kE) = (relation (#concl N), relation (incE (#concl E)));
-                val rels = [relation (#rel pN), relation (incE (#rel pE))];
-              in
-                if tN <> tE orelse
-                  is_some same andalso (covers_hyps hN hE orelse covers_hyps hE hN) orelse
-                  not (exists names_argument only_one) orelse
-                  not (forall (fn k => forall (reaches k) rels) [kN, kE]) orelse
-                  strictly kN kE orelse strictly kE kN
-                then NONE
-                else
-                  SOME {rule = E, lhs = Envir.norm_term env' lhsN, arg = i,
-                    premises = (Envir.norm_term env' (premise_prop N pN),
-                      Envir.norm_term env'
-                        (Term_Subst.instantiate (TVars.empty, news) (incE (premise_prop E pE)))),
-                    same = is_some same}
-              end
-          | _ => NONE);
+        val (hN, hE) = #hyps c;
+        val only_one = subtract (op aconv) hE hN @ subtract (op aconv) hN hE;
+        val ((pN, pE), env) = (#premises c, #env c);
       in
-        if Thm.eq_thm_prop (#thm E, #thm N) then []
+        if not (#types c) orelse #1 (#dominated c) orelse #2 (#dominated c) orelse
+          not (exists names_argument only_one)
+        then NONE
         else
-          (case try (unify (incE (#lhs E), lhsN)) env0 of
-            NONE => []
-          | SOME env => map_filter (at_arg env) positions)
+          SOME (Hypotheses_Differ {lhs = Envir.norm_term env lhsN, arg = i,
+            premises = (Envir.norm_term env (premise_prop N pN),
+              Envir.norm_term env
+                (Term_Subst.instantiate (TVars.empty, news) (incE (premise_prop E pE)))),
+            same = #same c})
       end;
-  in maps against candidates end;
+    fun opposite_orders env (cs: (int * compared) list) =
+      get_first (fn (j, cj: compared) =>
+          get_first (fn (i, ci: compared) =>
+              if i <> j andalso member (op =) (#hyp_news (#1 (#premises cj))) i andalso
+                member (op =) (#hyp_news (#2 (#premises ci))) j andalso
+                not (#1 (#dominated cj)) andalso not (#2 (#dominated ci))
+              then SOME (Opposite_Orders {lhs = Envir.norm_term env lhsN, args = (i, j)})
+              else NONE)
+            cs)
+        cs;
+  in
+    if Thm.eq_thm_prop (#thm E, #thm N) then []
+    else
+      (case
+        try (unify (incE (#lhs E), lhsN))
+          (Envir.empty (Int.max (maxN, Thm.maxidx_of (#thm E) + inc))) of
+        NONE => []
+      | SOME env =>
+          let val cs = map_filter (fn i => Option.map (pair i) (compare env i)) positions
+          in map_filter hypotheses_differ cs @ the_list (opposite_orders env cs) end)
+  end;
+
+fun ext_conflicts ctxt (N: ext_cong) =
+  (case Congtab.lookup (ext_table (simpset_of ctxt)) (ext_head N) of
+    NONE => []
+  | SOME {to_eq, to_rel, ...} =>
+      (Item_Net.retrieve to_eq (#lhs N) @ Item_Net.retrieve to_rel (#lhs N))
+      |> map_filter (fn E => (case ext_conflict ctxt N E of [] => NONE | cs => SOME (E, cs))));
+
+fun merge_conflicts thy =
+  let
+    fun table thy' = ext_table (Simpset.get (Context.Theory thy'));
+    val parents = map table (Theory.parents_of thy);
+    val ctxt = Lazy.lazy (fn () => Proof_Context.init_global thy);
+    fun together (N, E) =
+      exists (fn tab => member_ext_cong tab N andalso member_ext_cong tab E) parents;
+    fun pairs (r :: rs) = map (pair r) rs @ pairs rs
+      | pairs [] = [];
+    fun conflicts (E, N) =
+      if together (N, E) then I
+      else (case ext_conflict (Lazy.force ctxt) N E of [] => I | cs => cons (N, E, cs));
+  in
+    if length parents < 2 then []
+    else
+      Congtab.fold (fn (_, {to_eq, to_rel, ...}: ext_entry) =>
+          fold conflicts (pairs (Item_Net.content to_eq @ Item_Net.content to_rel)))
+        (table thy) []
+      |> rev
+  end;
 
 (*the import test (rule3/final.md 1.5): C's left side and conclusion relation are an instance
   of G's, and under that match G enters every argument C enters, with a premise that dominates

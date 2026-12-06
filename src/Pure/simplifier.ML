@@ -72,7 +72,8 @@ sig
     | Extended of ext_cong      (*checked*)
     | Refused of string         (*a failed check, with its message*)
   val read_cong: Proof.context -> term option -> thm -> cong_reading
-  (*the relations read from the theorem; NONE: nothing added, never an error*)
+  (*the relations read from the theorem; NONE: nothing added, never an error; conflicts warned
+    as for a declaration, the frozen arguments not*)
   val add_extended_cong: thm -> Context.generic -> Context.generic option
   val del_extended_cong: thm -> Context.generic -> Context.generic
   (*covers_extended_cong ctxt general copy: general does at copy's left side what copy does,
@@ -553,30 +554,47 @@ fun frozen_warning pr ts =
 (*the name of a theorem, empty without a name hint (Thm.get_name_hint gives "??.unknown")*)
 fun name_hint th = if Thm.has_name_hint th then Thm.get_name_hint th else Thm_Name.empty;
 
-(*assumption three and its case six (plan 2, 3.7): warnings, without the theorems*)
-fun conflict_text ctxt th
-    {rule = E: Raw_Simplifier.ext_cong, lhs, arg, premises = (P, Q), same} =
+(*assumption three, its case six and cost 12 (plan 2, 3.7): warnings, without the theorems.
+  N, the rule entering, with the theorem that prints it when it has no name; E, the rule there*)
+fun conflict_text ctxt (N: ext_cong, thN) (E: ext_cong) conflict =
   let
-    val pr = printer ctxt [lhs, P, Q];
     (*a rule without a name: its statement*)
     fun name n th' =
       if Thm_Name.is_empty n then
         let val pr' = rule_printer ctxt th'
         in quote (Thm.string_of_thm (#ctxt pr') (#thm pr' th')) end
       else Thm_Name.print n;
-    val N = name (name_hint th) th and M = name (#name E) (Thm.transfer' ctxt (#thm E));
-    val T = term_text pr (nth (snd (Term.strip_comb lhs)) arg);
+    val rules =
+      "The congruence rules " ^ name (#name N) thN ^ " and " ^
+        name (#name E) (Thm.transfer' ctxt (#thm E));
   in
-    "The congruence rules " ^ N ^ " and " ^ M ^ " give the argument " ^ T ^ " of " ^
-    term_text pr lhs ^ " the rewritings " ^ term_text pr P ^ " and " ^ term_text pr Q ^
-    (if same then " of the same relation, neither of which has all the hypotheses of the other"
-     else " of different relations under different hypotheses") ^
-    ": simplifying terms of this form nested in one another at " ^ T ^
-    " can take time exponential in the depth of nesting" ^
-    (if same then
-      "; please state one rule whose rewriting of " ^ T ^ " has the hypotheses of both, to \
-      \prevent the performance issue"
-     else "")
+    (case conflict of
+      Hypotheses_Differ {lhs, arg, premises = (P, Q), same} =>
+        let
+          val pr = printer ctxt [lhs, P, Q];
+          val T = term_text pr (nth (snd (Term.strip_comb lhs)) arg);
+        in
+          rules ^ " give the argument " ^ T ^ " of " ^ term_text pr lhs ^ " the rewritings " ^
+          term_text pr P ^ " and " ^ term_text pr Q ^
+          (if same
+           then " of the same relation, neither of which has all the hypotheses of the other"
+           else " of different relations under different hypotheses") ^
+          ": simplifying terms of this form nested in one another at " ^ T ^
+          " can take time exponential in the depth of nesting" ^
+          (if same then
+            "; please state one rule whose rewriting of " ^ T ^ " has the hypotheses of both, \
+            \to prevent the performance issue"
+           else "")
+        end
+    | Opposite_Orders {lhs, args = (i, j)} =>
+        let
+          val pr = printer ctxt [lhs];
+          fun arg k = term_text pr (nth (snd (Term.strip_comb lhs)) k);
+        in
+          rules ^ " rewrite the arguments " ^ arg i ^ " and " ^ arg j ^ " of " ^
+          term_text pr lhs ^ " in opposite orders, each under a hypothesis about the result of \
+          \the other: simplifying terms of this form can become exponentially slow"
+        end)
   end;
 
 
@@ -1049,6 +1067,86 @@ fun register_relation R th0 context =
   end;
 
 
+(* warnings of a rule entering a simpset (plan 3.7) *)
+
+(*R, a rule of the proof context ctxt, reaches the theory: the theory's simpset has R; in a
+  theory target, R as Proof_Context.export gives it; in a locale or class, an instance of R with
+  its fixed variables generalized (among the rules of every head if its head is one of them)*)
+fun reaches_theory ctxt (R: ext_cong) =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val thy_ctxt = Proof_Context.init_global thy;
+    val rules = #extended_congs (dest_extended (simpset_of thy_ctxt));
+    val props =
+      map Thm.prop_of
+        (case Term.head_of (#lhs R) of
+          Const (c, _) => these (AList.lookup (op =) rules (true, c))
+        | _ => maps #2 rules);
+    val th = Thm.transfer thy (#thm R);
+    fun has prop = member (op aconv) props prop;
+  in
+    has (Thm.prop_of th) orelse
+    (case Named_Target.bottom_locale_of ctxt of
+      NONE =>
+        singleton (Proof_Context.export ctxt thy_ctxt) th
+        |> Drule.zero_var_indexes |> Thm.prop_of |> has
+    | SOME _ =>
+        let val pattern = singleton (Variable.export_terms ctxt thy_ctxt) (Thm.prop_of th) in
+          exists (fn prop =>
+            can (Pattern.first_order_match thy (pattern, prop)) (Vartab.empty, Vartab.empty)) props
+        end)
+  end;
+
+(*the conflicts of N with the rules of the simpset of context, when N is new to it: in a theory
+  always; in a proof context really visible (the user's declarations) or invisible in a proof
+  body (interpret, include, including, unbundle), unless both rules reach the theory, whose
+  simpset reports them; elsewhere not.  thN prints N if it has no name*)
+fun report_conflicts context (N: ext_cong, thN) =
+  let
+    val ctxt = Context.proof_of context;
+    (*which rules in conflict with N are reported; NONE: none*)
+    val reported =
+      (case context of
+        Context.Theory _ => SOME (K true)
+      | Context.Proof ctxt' =>
+          if Context_Position.is_really_visible ctxt' orelse
+            not (Context_Position.is_visible ctxt') andalso Variable.is_body ctxt'
+          then
+            let val N_reaches = Lazy.lazy (fn () => reaches_theory ctxt' N)
+            in SOME (fn E => not (Lazy.force N_reaches andalso reaches_theory ctxt' E)) end
+          else NONE);
+  in
+    (case reported of
+      NONE => ()
+    | SOME pred =>
+        if has_ext_cong ctxt N then ()
+        else
+          ext_conflicts ctxt N |> List.app (fn (E, conflicts) =>
+            if pred E then List.app (warning o conflict_text ctxt (N, thN) E) conflicts else ()))
+  end;
+
+(*the conflicts the parents of a theory bring together, reported once as it begins*)
+structure Merge_Reported = Theory_Data
+(
+  type T = bool;
+  val empty = false;
+  fun merge _ = false;
+);
+
+val _ =
+  Theory.setup (Theory.at_begin (fn thy =>
+    if Merge_Reported.get thy orelse length (Theory.parents_of thy) < 2 then NONE
+    else
+      ((case merge_conflicts thy of
+          [] => ()
+        | conflicts =>
+            let val ctxt = Proof_Context.init_global thy in
+              conflicts |> List.app (fn (N, E, cs) =>
+                List.app (warning o conflict_text ctxt (N, Thm.transfer thy (#thm N)) E) cs)
+            end);
+       SOME (Merge_Reported.put true thy))));
+
+
 (* declarations (F8.1) *)
 
 (*[cong], [cong del]; [cong "R"], [cong del "R"]; the modifiers simp cong:, cong add:, cong del:*)
@@ -1060,15 +1158,21 @@ fun cong_declaration add source th context =
     val user = Cong_Entailment.written_by_user context;
     fun bad text = if user then error text else context;
     fun today () = map_simpset ((if add then add_cong else del_cong) th) context;
+    (*the frozen warning: where the user writes the declaration, in the real run*)
+    val really_visible =
+      (case context of
+        Context.Proof ctxt' => Context_Position.is_really_visible ctxt'
+      | Context.Theory _ => false);
     fun extended (rule: ext_cong) =
-     (if add andalso user then
-        let val ts = snd (Term.strip_comb (#lhs rule)) in
-          if null (#frozen rule) then ()
-          else
-            let val thm = prepare_rule ctxt th; val pr = rule_printer ctxt thm
-            in warning (with_thm pr thm (frozen_warning pr (map (nth ts) (#frozen rule)))) end;
-          List.app (warning o conflict_text ctxt th) (Raw_Simplifier.ext_conflicts ctxt rule)
-        end
+     (if add then
+        (if really_visible andalso not (null (#frozen rule)) then
+          let
+            val ts = snd (Term.strip_comb (#lhs rule));
+            val thm = prepare_rule ctxt th;
+            val pr = rule_printer ctxt thm;
+          in warning (with_thm pr thm (frozen_warning pr (map (nth ts) (#frozen rule)))) end
+         else ();
+         report_conflicts context (rule, th))
       else ();
       map_simpset ((if add then add_ext_cong else del_ext_cong) rule) context);
     (*an equality as written (read_cong_relation records it as \<equiv>) on an ordinary rule is
@@ -1098,15 +1202,22 @@ fun entailment_attribute opt_R =
     Cong_Entailment.declare_rule rewrite
       (Option.map (kernel_relation (Context.proof_of context)) opt_R) th context);
 
-(*the relation of [cong "R"]: a binary relation on one type (interface_for_phase2 0.1)*)
+(*the relation of [cong "R"]: a binary relation on one type (interface_for_phase2 0.1); its
+  result type, if undetermined, the object logic's truth values (Object_Logic.ensure_propT)*)
 fun read_relation ctxt s =
   let
     val ctxt' = Proof_Context.set_mode Proof_Context.mode_pattern ctxt;
     val aT = TVar (("'a", 0), []) and bT = TVar (("'b", 0), []);
+    val R =
+      Syntax.parse_term ctxt' s
+      |> Type.constraint (Type_Infer.paramify_vars (aT --> aT --> bT))
+      |> Syntax.check_term ctxt';
+    fun truth () = Term.domain_type (#2 (Object_Logic.judgment_const ctxt)) handle TERM _ => propT;
   in
-    Syntax.parse_term ctxt' s
-    |> Type.constraint (Type_Infer.paramify_vars (aT --> aT --> bT))
-    |> Syntax.check_term ctxt'
+    (case Term.range_type (Term.range_type (Term.fastype_of R)) of
+      TVar v =>
+        Term.map_types (Term.map_type_tvar (fn w => if w = v then truth () else TVar w)) R
+    | _ => R)
   end;
 
 val relation_arg =
@@ -1140,7 +1251,8 @@ val cong_modifier_del = cong_attribute false Modifier;
 
 fun add_extended_cong th context =
   (case read_cong (Context.proof_of context) NONE th of
-    Extended rule => SOME (map_simpset (add_ext_cong rule) context)
+    Extended rule =>
+      (report_conflicts context (rule, th); SOME (map_simpset (add_ext_cong rule) context))
   | _ => NONE);
 
 fun del_extended_cong th context =
