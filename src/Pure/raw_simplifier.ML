@@ -140,10 +140,11 @@ sig
     position_fixed: bool}
   val add_ext_cong: ext_cong -> Proof.context -> Proof.context
   (*ext_conflicts ctxt N: the registered rules of N's head that make nested simplification
-    exponential beside N (plan 2, 12-05): both apply to one term and give an argument premises
-    of one relation of which neither has all the hypotheses of the other (true), or premises of
-    different relations under different hypotheses that name another argument (false).  With
-    the left-hand side and the two premises, as the unifier instantiates them*)
+    exponential beside N (plan 2, 3.7): both apply to one term, and at an argument neither
+    premise dominates the other, a hypothesis that only one of them has names an argument, and
+    each conclusion relation reaches both premise relations while neither conclusion entails
+    the other strictly.  With the left-hand side and the two premises, as the unifier
+    instantiates them, and whether the premises have the same relation*)
   val ext_conflicts: Proof.context -> ext_cong ->
     {rule: ext_cong, lhs: term, arg: int, premises: term * term, same: bool} list
   (*ext_covers ctxt G C: the general rule G does at C's left side what C does (rule3/final.md
@@ -162,6 +163,10 @@ sig
     fails*)
   val prove_conditions: (Proof.context -> thm -> thm option) -> Proof.context -> thm ->
     thm option
+  (*the same for the conditions of a reflexivity theorem or transitivity rule: one that no
+    item of the slot accepts is not proved*)
+  val prove_refl_trans_conditions: (Proof.context -> thm -> thm option) -> Proof.context ->
+    thm -> thm option
   val lhs_of_rrule: rrule -> term
   datatype proc_kind = Simproc | Congproc of bool
   val cert_simproc: theory ->
@@ -780,7 +785,7 @@ val simp_depth_limit = Config.declare_int ("simp_depth_limit", \<^here>) (K 40);
 
 (*extended_cong: several taken rules at a node are merged (M), or applied one at a time (S)*)
 val simp_extended_cong_merge =
-  Config.declare_bool ("simp_extended_cong_merge", \<^here>) (K false);
+  Config.declare_bool ("simp_extended_cong_merge", \<^here>) (K true);
 
 val simp_trace_depth_limit = Config.declare_int ("simp_trace_depth_limit", \<^here>) (K 1);
 
@@ -2282,13 +2287,19 @@ fun engine_paths (run: run) ctxt A' B' =
       [Cong_Entailment.Entails e] => SOME e
     | _ => (note_no_path run A' B'; NONE)));
 
-(*the first n premises of th, each proved as a condition*)
-fun discharge run ctxt n th =
+(*the first n premises of th, each proved by prove*)
+fun discharge_by prove n th =
   if n = 0 then SOME th
   else
-    (case prove_condition run ctxt (Thm.cprem_of th 1) of
-      SOME c => discharge run ctxt (n - 1) (Thm.implies_elim th c)
-    | NONE => NONE)
+    (case prove (Thm.cprem_of th 1) of
+      SOME c => discharge_by prove (n - 1) (Thm.implies_elim th c)
+    | NONE => NONE);
+
+(*the first n premises of th, each proved as a condition*)
+fun discharge run ctxt n th = discharge_by (prove_condition run ctxt) n th
+
+(*the same for the conditions of a reflexivity theorem or transitivity rule*)
+and discharge_refl_trans run ctxt n th = discharge_by (refl_trans_condition run ctxt) n th
 
 (*the only constructor of a member (F2.1); NONE when a condition fails or the relation is
   no instance of a registered pattern*)
@@ -2303,10 +2314,10 @@ and member_of (run: run) ctxt cR =
             (case (Cong_Entailment.reflexivity ctxt maxidx R,
                 Cong_Entailment.transitivity ctxt maxidx R) of
               (SOME refl0, SOME trans0) =>
-                (case discharge run ctxt (Thm.nprems_of refl0) refl0 of
+                (case discharge_refl_trans run ctxt (Thm.nprems_of refl0) refl0 of
                   NONE => NONE
                 | SOME refl =>
-                    (case discharge run ctxt (Thm.nprems_of trans0 - 2) trans0 of
+                    (case discharge_refl_trans run ctxt (Thm.nprems_of trans0 - 2) trans0 of
                       NONE => NONE
                     | SOME trans =>
                         let
@@ -2442,7 +2453,13 @@ and prove_condition (run: run) ctxt ct =
               | NONE => (tick run Simp_Stats.Condition_Failures; answer_record run ctxt NONE));
             val _ = update_cache run (map_cache_conditions (add_record run key record));
           in result end)
-    end;
+    end
+
+(*a condition of a reflexivity theorem or transitivity rule: one that no item of the slot
+  accepts is not proved, neither by the closure step nor by the prover (plan 5.1, 12-06)*)
+and refl_trans_condition run ctxt ct =
+  if condition_accepted ctxt (Envir.beta_eta_contract (Thm.term_of ct))
+  then prove_condition run ctxt ct else NONE;
 
 
 (* relations compared at a place (F5.1 step 3, F5.2, F7.5) *)
@@ -2812,10 +2829,13 @@ fun env_frame_hyps env node (rule: ext_cong, offset) (p: premise) =
         (Term_Subst.instantiate (TVars.empty, table) (Term.subst_bounds (rev frees, h)));
   in (map fix (Logic.strip_assums_hyp prem), map (normT o #2) params) end;
 
-(*assumption three (plan 2, 12-05), at registration: two rules whose left sides unify, renamed
-  apart, compared premise by premise in the frame of the unified term, as dominates compares
-  them at a node; premises whose relations do not unify or whose \<And>-types differ are not
-  compared*)
+(*assumption three and its case six (plan 2, 3.7), at registration: two rules whose left sides
+  unify, renamed apart, compared premise by premise in the frame of the unified term, as
+  dominates compares them at a node; premises whose \<And>-types differ are not compared.  A pair
+  of premises is reported when (a) neither dominates the other, (b) a hypothesis that only one
+  of them has names an argument (a new proposition at each level of nesting), and (c) each
+  conclusion relation reaches both premise relations, neither conclusion entailing the other
+  strictly (else the two rules are never taken together at the nested node); phase3/case6*)
 fun ext_conflicts ctxt (N: ext_cong) =
   let
     val context = Context.Proof ctxt;
@@ -2828,11 +2848,20 @@ fun ext_conflicts ctxt (N: ext_cong) =
     val maxN = Thm.maxidx_of (#thm N);
     val lhsN = #lhs N;
     val positions = 0 upto length (snd (strip_comb lhsN)) - 1;
-    fun names_other i hs =
-      exists (Term.exists_subterm (fn Free (x, _) =>
-          exists (fn j => j <> i andalso
-            (x = placeholder_name j orelse x = new_placeholder_name j)) positions
-        | _ => false)) hs;
+    (*a placeholder, or a variable of the unified left side that hyps_at_node put there*)
+    val names_argument =
+      Term.exists_subterm (fn Free (x, _) =>
+          exists (fn j => x = placeholder_name j orelse x = new_placeholder_name j) positions
+        | Var _ => true
+        | _ => false);
+    (*A entails B by the registered rules alone, no condition proved*)
+    fun reaches A B =
+      A aconv B orelse is_eq_relation A orelse
+      (not (is_eq_relation B) andalso
+        (case Cong_Entailment.entailed ctxt [B] [A] of
+          [Cong_Entailment.Entails _] => true
+        | _ => false));
+    fun strictly A B = reaches A B andalso not (reaches B A);
     fun against (E: ext_cong) =
       let
         val inc = maxN + 1;
@@ -2855,9 +2884,16 @@ fun ext_conflicts ctxt (N: ext_cong) =
                 val (hsN, tN) = env_frame_hyps env' lhsN (N, 0) pN;
                 val (hsE, tE) = env_frame_hyps env' lhsN (E, inc) pE;
                 val (hN, hE) = (at_node hsN, at_node hsE);
+                val only_one = subtract (op aconv) hE hN @ subtract (op aconv) hN hE;
+                fun relation t = Envir.beta_eta_contract (Envir.norm_term env' t);
+                val (kN, kE) = (relation (#concl N), relation (incE (#concl E)));
+                val rels = [relation (#rel pN), relation (incE (#rel pE))];
               in
-                if tN <> tE orelse covers_hyps hN hE orelse covers_hyps hE hN orelse
-                  (is_none same andalso not (names_other i hsN) andalso not (names_other i hsE))
+                if tN <> tE orelse
+                  is_some same andalso (covers_hyps hN hE orelse covers_hyps hE hN) orelse
+                  not (exists names_argument only_one) orelse
+                  not (forall (fn k => forall (reaches k) rels) [kN, kE]) orelse
+                  strictly kN kE orelse strictly kE kN
                 then NONE
                 else
                   SOME {rule = E, lhs = Envir.norm_term env' lhsN, arg = i,
@@ -5648,7 +5684,7 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
   end;
 
 (*extended_cong: a run of its own for the conditions (the relation solvers, F8.2)*)
-fun prove_conditions prover ctxt th =
+fun gen_prove_conditions discharge prover ctxt th =
   let
     val cache = Unsynchronized.ref empty_cache;
     val dropped = Unsynchronized.ref 0;
@@ -5659,6 +5695,9 @@ fun prove_conditions prover ctxt th =
       root_step = fn ctxt' => closure_step (run_of ()) ctxt', stats = Simp_Stats.get ctxt,
       merge = Config.get ctxt simp_extended_cong_merge};
   in discharge (run_of ()) ctxt (Thm.nprems_of th) th end;
+
+fun prove_conditions prover = gen_prove_conditions discharge prover;
+fun prove_refl_trans_conditions prover = gen_prove_conditions discharge_refl_trans prover;
 
 val simple_prover =
   SINGLE o (fn ctxt => ALLGOALS (resolve_tac ctxt (prems_of ctxt)));
