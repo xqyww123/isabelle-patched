@@ -135,9 +135,9 @@ sig
    {arg: int, index: int, params: (string * typ) list, hyps: term list, rel: term,
     new: indexname * typ, hyp_vars: int list, hyp_news: int list}
   type ext_cong =
-   {thm: thm, name: Thm_Name.T, id: serial, lhs: term, concl: term, conds: int list,
-    premises: premise list, frozen: int list, reads: int list, hyp_reads: int list,
-    position_fixed: bool}
+   {thm: thm, written: thm, name: Thm_Name.T, id: serial, lhs: term, concl: term,
+    conds: int list, premises: premise list, frozen: int list, reads: int list,
+    hyp_reads: int list, position_fixed: bool}
   val add_ext_cong: ext_cong -> Proof.context -> Proof.context
   val has_ext_cong: Proof.context -> ext_cong -> bool
   (*why two rules that apply to one term L make simplification slow (plan 3.7): at argument
@@ -448,6 +448,7 @@ type premise =
 
 type ext_cong =
  {thm: thm,                       (*as declared, its statements of \<equiv> converted, trimmed*)
+  written: thm,                   (*as declared, trimmed: for printing only*)
   name: Thm_Name.T,
   id: serial,                     (*key of the run's cache of incremented rules*)
   lhs: term,                      (*f t1 ... tn*)

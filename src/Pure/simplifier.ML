@@ -554,47 +554,53 @@ fun frozen_warning pr ts =
 (*the name of a theorem, empty without a name hint (Thm.get_name_hint gives "??.unknown")*)
 fun name_hint th = if Thm.has_name_hint th then Thm.get_name_hint th else Thm_Name.empty;
 
-(*assumption three, its case six and cost 12 (plan 2, 3.7): warnings, without the theorems.
-  N, the rule entering, with the theorem that prints it when it has no name; E, the rule there*)
+(*assumption three, its case six and cost 12 (plan 2, 3.7): warnings.  N, the rule entering,
+  with the theorem that prints it; E, the rule there.  As simp's "Ignoring duplicate rewrite
+  rule:", a rule without a name is not named in the sentence: the sentence ends with a colon,
+  and the statement of each such rule follows on a line of its own, N's first*)
 fun conflict_text ctxt (N: ext_cong, thN) (E: ext_cong) conflict =
   let
-    (*a rule without a name: its statement*)
-    fun name n th' =
-      if Thm_Name.is_empty n then
-        let val pr' = rule_printer ctxt th'
-        in quote (Thm.string_of_thm (#ctxt pr') (#thm pr' th')) end
-      else Thm_Name.print n;
-    val rules =
-      "The congruence rules " ^ name (#name N) thN ^ " and " ^
-        name (#name E) (Thm.transfer' ctxt (#thm E));
+    val rules = [(#name N, thN), (#name E, Thm.transfer' ctxt (#written E))];
+    fun name (n, _) = if Thm_Name.is_empty n then NONE else SOME (Thm_Name.print n);
+    fun unnamed rule = is_none (name rule);
+    val subject =
+      (case map name rules of
+        [SOME n, SOME m] => "The congruence rules " ^ n ^ " and " ^ m
+      | [NONE, SOME m] => "The congruence rule below and " ^ m
+      | [SOME n, NONE] => "The congruence rule " ^ n ^ " and the one below"
+      | _ => "The two congruence rules below");
+    val text =
+      (case conflict of
+        Hypotheses_Differ {lhs, arg, premises = (P, Q), same} =>
+          let
+            val pr = printer ctxt [lhs, P, Q];
+            val T = term_text pr (nth (snd (Term.strip_comb lhs)) arg);
+          in
+            subject ^ " give the argument " ^ T ^ " of " ^ term_text pr lhs ^
+            " the rewritings " ^ term_text pr P ^ " and " ^ term_text pr Q ^
+            (if same
+             then " of the same relation, neither of which has all the hypotheses of the other"
+             else " of different relations under different hypotheses") ^
+            ": simplifying terms of this form nested in one another at " ^ T ^
+            " can take time exponential in the depth of nesting" ^
+            (if same then
+              "; please state one rule whose rewriting of " ^ T ^ " has the hypotheses of \
+              \both, to prevent the performance issue"
+             else "")
+          end
+      | Opposite_Orders {lhs, args = (i, j)} =>
+          let
+            val pr = printer ctxt [lhs];
+            fun arg k = term_text pr (nth (snd (Term.strip_comb lhs)) k);
+          in
+            subject ^ " rewrite the arguments " ^ arg i ^ " and " ^ arg j ^ " of " ^
+            term_text pr lhs ^ " in opposite orders, each under a hypothesis about the result \
+            \of the other: simplifying terms of this form can become exponentially slow"
+          end);
   in
-    (case conflict of
-      Hypotheses_Differ {lhs, arg, premises = (P, Q), same} =>
-        let
-          val pr = printer ctxt [lhs, P, Q];
-          val T = term_text pr (nth (snd (Term.strip_comb lhs)) arg);
-        in
-          rules ^ " give the argument " ^ T ^ " of " ^ term_text pr lhs ^ " the rewritings " ^
-          term_text pr P ^ " and " ^ term_text pr Q ^
-          (if same
-           then " of the same relation, neither of which has all the hypotheses of the other"
-           else " of different relations under different hypotheses") ^
-          ": simplifying terms of this form nested in one another at " ^ T ^
-          " can take time exponential in the depth of nesting" ^
-          (if same then
-            "; please state one rule whose rewriting of " ^ T ^ " has the hypotheses of both, \
-            \to prevent the performance issue"
-           else "")
-        end
-    | Opposite_Orders {lhs, args = (i, j)} =>
-        let
-          val pr = printer ctxt [lhs];
-          fun arg k = term_text pr (nth (snd (Term.strip_comb lhs)) k);
-        in
-          rules ^ " rewrite the arguments " ^ arg i ^ " and " ^ arg j ^ " of " ^
-          term_text pr lhs ^ " in opposite orders, each under a hypothesis about the result of \
-          \the other: simplifying terms of this form can become exponentially slow"
-        end)
+    (case filter unnamed rules of
+      [] => text
+    | below => fold (fn (_, th) => with_thm (rule_printer ctxt th) th) below (text ^ ":"))
   end;
 
 
@@ -838,9 +844,9 @@ fun read_extended ctxt pr name thm kappa (l, r) concl_converted =
                     thm;
               in
                 Extended
-                 {thm = Thm.trim_context thm', name = name, id = serial (),
-                  lhs = Envir.eta_contract l, concl = kappa, conds = conds, premises = premises,
-                  frozen = filter_out has_premise positions, reads = reads,
+                 {thm = Thm.trim_context thm', written = Thm.trim_context thm, name = name,
+                  id = serial (), lhs = Envir.eta_contract l, concl = kappa, conds = conds,
+                  premises = premises, frozen = filter_out has_premise positions, reads = reads,
                   hyp_reads = hyp_reads, position_fixed = position_fixed}
               end)
       end
@@ -1142,7 +1148,7 @@ val _ =
         | conflicts =>
             let val ctxt = Proof_Context.init_global thy in
               conflicts |> List.app (fn (N, E, cs) =>
-                List.app (warning o conflict_text ctxt (N, Thm.transfer thy (#thm N)) E) cs)
+                List.app (warning o conflict_text ctxt (N, Thm.transfer thy (#written N)) E) cs)
             end);
        SOME (Merge_Reported.put true thy))));
 
