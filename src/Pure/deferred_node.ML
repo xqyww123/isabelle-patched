@@ -43,6 +43,9 @@ sig
   type memo_entry =
    {kind: string, size: int, used: int list, asked: typ list list, key: typ list * term list,
     batch: term list option, answers: decision list}
+  type env =
+   {ctxt: Proof.context, kinds: (string * node_kind) list,
+    memo: memo_entry list Unsynchronized.ref, counts: counts}
   type node_entry =
    {kind: string, head: term, spine: term, args: term list, argTs: typ list, headT: typ,
     doms: typ list, result: typ, binders: typ list, parent: int list option, coerce: bool}
@@ -51,7 +54,6 @@ sig
   type nodes = (node_entry * node_status) Nodetab.table
   val open_parent: (int -> unit) -> int list -> nodes -> int list option * nodes
   val mark_parent: (int -> unit) -> int list -> nodes -> int list option * nodes
-  val drop_open: nodes -> nodes
   val open_nodes: nodes -> int list list
   val decisions: nodes -> (int list * term) list
   type tables = {params: typ Vartab.table, vars: typ Vartab.table}
@@ -77,7 +79,6 @@ sig
     typ * ((indexname * typ) list * typ list * (tables * int))
   val read_decided: Proof.context -> (term -> bool) -> int -> term -> tables * int ->
     (term * (typ * typ) list * typ list * typ list) * (tables * int)
-  val slots: term -> typ list -> typ list
   val add_var_head: int list -> term -> var_heads -> var_heads
   val head_decision: var_heads -> node_entry -> term option
   val head_decided: int list -> term -> var_heads -> nodes -> int list list * var_heads
@@ -88,24 +89,21 @@ sig
   val write_batch: nodes -> markers -> (int list -> bool) ->
     (int list -> term -> term list -> term) -> term list -> term list
   val norm_term: typ Vartab.table -> term -> term
-  val examine_node: Proof.context -> (string * node_kind) list -> markers -> counts ->
-    typ Vartab.table -> nodes -> (tables * int) Unsynchronized.ref -> int list ->
-    decision * (typ * typ) list
+  val examine_node: env -> markers -> typ Vartab.table -> nodes -> int list -> tables * int ->
+    (decision * (typ * typ) list) * (tables * int)
   val kind_batch: Proof.context -> typ Vartab.table -> nodes -> markers -> term list ->
     int list list -> term list
-  val examine_final: Proof.context -> memo_entry list Unsynchronized.ref -> markers -> counts ->
-    typ Vartab.table -> nodes -> (tables * int) Unsynchronized.ref -> (unit -> term list) ->
-    string * node_kind -> int list list -> decision list
+  val examine_final: env -> markers -> typ Vartab.table -> nodes -> (unit -> term list) ->
+    string * node_kind -> int list list -> tables * int -> decision list * (tables * int)
   val by_kind: (string * node_kind) list -> nodes -> int list list ->
     ((string * node_kind) * int list list) list
-  val final_round_by: Proof.context -> (string * node_kind) list ->
-    memo_entry list Unsynchronized.ref -> markers -> counts -> bool -> typ Vartab.table ->
-    nodes -> (tables * int) Unsynchronized.ref -> (int list list -> unit -> term list) ->
-    ((int list * term) list -> 'a -> 'a) -> int list list -> 'a -> 'a
+  val final_round_by: env -> markers -> bool -> typ Vartab.table -> nodes ->
+    (int list list -> unit -> term list) ->
+    ((int list * term) list -> tables * int -> 'a -> 'a) -> int list list -> tables * int ->
+    'a -> 'a
   val update_coerce_arg: Proof.context -> bool -> term -> bool
   val check_permission: int list -> bool -> bool -> string -> unit
-  val infer_nodes: Proof.context -> (string * node_kind) list ->
-    memo_entry list Unsynchronized.ref -> counts -> bool -> tables -> term list * int ->
+  val infer_nodes: env -> bool -> tables -> term list * int ->
     typ Vartab.table * term list * (int list * term) list
   val write_out: Proof.context -> (int list -> term option) ->
     (int list -> int -> term -> int -> 'a -> term * 'a) -> term list -> 'a ->
@@ -201,6 +199,12 @@ type memo_entry =
  {kind: string, size: int, used: int list, asked: typ list list, key: typ list * term list,
   batch: term list option, answers: decision list};
 
+(*the fixed surroundings of the node code in one check: the active kinds, the memo of
+  examine_final, the counts*)
+type env =
+ {ctxt: Proof.context, kinds: (string * node_kind) list,
+  memo: memo_entry list Unsynchronized.ref, counts: counts};
+
 
 (** the nodes of an inference **)
 
@@ -262,10 +266,6 @@ fun mark_parent looked i nodes =
           (SOME j, Nodetab.update (j, (entry, Open (stamp, true))) nodes')
       | _ => (NONE, nodes'))
   | (NONE, nodes') => (NONE, nodes'));
-
-(*the undecided nodes removed: the copy of a final round (11.5)*)
-fun drop_open (nodes: nodes) =
-  Nodetab.fold (fn (i, (_, Open _)) => Nodetab.delete i | _ => I) nodes nodes;
 
 (*the undecided nodes, by number*)
 fun open_nodes (nodes: nodes) = Nodetab.fold_rev (fn (i, (_, Open _)) => cons i | _ => I) nodes [];
@@ -511,11 +511,6 @@ fun read_decided ctxt head d t (tables, idx) =
     val t' = term 0 t;
   in ((t', rev (! eqs), ! olds, rev (! news)), ! state) end;
 
-(*the type slots of the abstractions of a term*)
-fun slots (Abs (_, T, b)) = cons T #> slots b
-  | slots (t $ u) = slots t #> slots u
-  | slots _ = I;
-
 
 (* the nodes of a decision *)
 
@@ -645,14 +640,17 @@ fun recording reads ({head, typ, args, inst}: node) : node =
   {head = head, typ = typ, args = args,
    inst = fn T => let val A = inst T in Unsynchronized.change reads (cons (T, A)); A end};
 
-(*a call of examine of the kind of node i (11.2), with the types inst read and their answers*)
-fun examine_node ctxt kinds markers (counts: counts) tye (nodes: nodes) reader i =
-  let val reads = Unsynchronized.ref [] in
-    count (#examinations counts) 1;
-    (#examine (the (AList.lookup (op =) kinds (#kind (#1 (the (Nodetab.lookup nodes i))))))
-      ctxt {rigid = rigid} (recording reads (node_view markers counts tye nodes reader i)),
-     rev (! reads))
-  end;
+(*a call of examine of the kind of node i (11.2), with the types inst read and their answers.
+  tables_idx: what inst reads through; the result has what it entered*)
+fun examine_node ({ctxt, kinds, counts, ...}: env) markers tye (nodes: nodes) i tables_idx =
+  let
+    val reader = Unsynchronized.ref tables_idx;
+    val reads = Unsynchronized.ref [];
+    val _ = count (#examinations counts) 1;
+    val decision =
+      #examine (the (AList.lookup (op =) kinds (#kind (#1 (the (Nodetab.lookup nodes i))))))
+        ctxt {rigid = rigid} (recording reads (node_view markers counts tye nodes reader i));
+  in ((decision, rev (! reads)), ! reader) end;
 
 (*batch () for a call of examine_final on the nodes ids (all undecided nodes of its kind in a final
   round, all its decided ones at the last check): they stay nodes; the head of any other undecided
@@ -670,10 +668,12 @@ fun kind_batch ctxt tye (nodes: nodes) markers ts ids =
   in #2 (Type_Infer.finish ctxt tye ([], write_batch nodes markers asked node ts)) end;
 
 (*examine_final of a kind on its nodes ids, through the memo (11.5): a remembered answer is taken
-  when the key of the remembered call is the key of this one, formed from what that call read*)
-fun examine_final ctxt (memo: memo_entry list Unsynchronized.ref) markers counts tye nodes reader
-    batch (name, kind: node_kind) ids =
+  when the key of the remembered call is the key of this one, formed from what that call read.
+  tables_idx: as for examine_node; forming a key reads through it as well*)
+fun examine_final ({ctxt, memo, counts, ...}: env) markers tye nodes batch (name, kind: node_kind)
+    ids tables_idx =
   let
+    val reader = Unsynchronized.ref tables_idx;
     val views = map (node_view markers counts tye nodes reader) ids;
     val args = map (fn {args, ...}: node => Lazy.lazy args) views;
     val the_batch = Lazy.lazy batch;
@@ -684,35 +684,36 @@ fun examine_final ctxt (memo: memo_entry list Unsynchronized.ref) markers counts
       kind = name andalso size = length ids andalso
         key used (map2 (fn {inst, ...}: node => map inst) views asked) = k andalso
         (case batch of NONE => true | SOME b => b = Lazy.force the_batch);
-  in
-    (case find_first remembered (! memo) of
-      SOME {answers, ...} => answers
-    | NONE =>
-        let
-          val used = Unsynchronized.ref ([]: int list);
-          val read_batch = Unsynchronized.ref false;
-          val reads = map (K (Unsynchronized.ref [])) ids;
-          val views' =
-            views |> map_index (fn (k, view) =>
-              let val {head, typ, inst, ...} = recording (nth reads k) view in
-                {head = head, typ = typ, inst = inst,
-                 args = fn () =>
-                  (Unsynchronized.change used (insert (op =) k); Lazy.force (nth args k))}
-              end);
-          val answers =
-            #examine_final kind ctxt
-              {rigid = rigid, batch = fn () => (read_batch := true; Lazy.force the_batch)} views';
-          val used' = sort int_ord (! used);
-          val reads' = map (rev o !) reads;
-        in
-          Unsynchronized.change memo (cons
-            {kind = name, size = length ids, used = used', asked = map (map #1) reads',
-             key = key used' (map (map #2) reads'),
-             batch = if ! read_batch then SOME (Lazy.force the_batch) else NONE,
-             answers = answers});
-          answers
-        end)
-  end;
+    val answers =
+      (case find_first remembered (! memo) of
+        SOME {answers, ...} => answers
+      | NONE =>
+          let
+            val used = Unsynchronized.ref ([]: int list);
+            val read_batch = Unsynchronized.ref false;
+            val reads = map (K (Unsynchronized.ref [])) ids;
+            val views' =
+              views |> map_index (fn (k, view) =>
+                let val {head, typ, inst, ...} = recording (nth reads k) view in
+                  {head = head, typ = typ, inst = inst,
+                   args = fn () =>
+                    (Unsynchronized.change used (insert (op =) k); Lazy.force (nth args k))}
+                end);
+            val answers =
+              #examine_final kind ctxt
+                {rigid = rigid, batch = fn () => (read_batch := true; Lazy.force the_batch)}
+                views';
+            val used' = sort int_ord (! used);
+            val reads' = map (rev o !) reads;
+          in
+            Unsynchronized.change memo (cons
+              {kind = name, size = length ids, used = used', asked = map (map #1) reads',
+               key = key used' (map (map #2) reads'),
+               batch = if ! read_batch then SOME (Lazy.force the_batch) else NONE,
+               answers = answers});
+            answers
+          end);
+  in (answers, ! reader) end;
 
 (*the kinds of the nodes ids, each with its nodes, in the order of its first node*)
 fun by_kind kinds (nodes: nodes) ids =
@@ -722,27 +723,32 @@ fun by_kind kinds (nodes: nodes) ids =
       ((name, the (AList.lookup (op =) kinds name)), filter (fn i => kind_of i = name) ids);
   in map group (distinct (op =) (map kind_of ids)) end;
 
-(*a final round on the undecided nodes ids (11.5) on the state the kinds see (tye, nodes, reader,
-  batch for the nodes asked about): its Decide answers are applied to st by apply, which raises
-  CLASH at a conflict; without one, the nodes are not decided (reporting: the kinds' report gives
-  the text of the error)*)
-fun final_round_by ctxt kinds memo markers counts reporting tye nodes reader batch apply ids st =
+(*a final round on the undecided nodes ids (11.5) on the state the kinds see (tye, nodes,
+  tables_idx, batch for the nodes asked about): its Decide answers are applied to st by apply,
+  which is given what inst entered and raises CLASH at a conflict; without one, the nodes are not
+  decided (reporting: the kinds' report gives the text of the error)*)
+fun final_round_by (env as {ctxt, kinds, counts, ...}: env) markers reporting tye nodes batch apply
+    ids tables_idx st =
   let
     val calls = by_kind kinds nodes ids;
-    val answers =
-      calls |> maps (fn (kind, ids') =>
-        ids' ~~ examine_final ctxt memo markers counts tye nodes reader (batch ids') kind ids');
+    val (answers, tables_idx') =
+      fold_map (fn (kind, ids') =>
+          examine_final env markers tye nodes (batch ids') kind ids' #>> curry (op ~~) ids')
+        calls tables_idx
+      |>> flat;
     val decides =
       map_filter (fn (i, Decide t) => SOME (i, t) | _ => NONE) answers;
   in
     if not (null decides) then
-      (apply decides st
+      (apply decides tables_idx' st
         handle CLASH (6, msg) => clash 6 msg
           | CLASH _ => clash 7 (K "the decisions of a final round on deferred nodes conflict"))
     else
       (if reporting then
-        calls |> List.app (fn ((_, kind), ids') =>
-          #report kind ctxt Undecided (map (node_view markers counts tye nodes reader) ids'))
+        let val reader = Unsynchronized.ref tables_idx' in
+          calls |> List.app (fn ((_, kind), ids') =>
+            #report kind ctxt Undecided (map (node_view markers counts tye nodes reader) ids'))
+        end
        else ();
        clash 7 (K "deferred nodes are not decided"))
   end;
@@ -784,7 +790,8 @@ fun check_permission i coerce c x =
 (*reporting: the kinds' report gives the text of an error (else the inference fails with CLASH
   only: the attempt of 7.1); tables0: the tables of the preparation.  Result: the substitution, the
   batch written out, the decided terms by number*)
-fun infer_nodes ctxt kinds memo (counts as {node_looks, final_rounds = rounds, ...}: counts)
+fun infer_nodes
+    (env as {ctxt, kinds, counts = {node_looks, final_rounds = rounds, ...}, ...}: env)
     reporting tables0 (ts, idx) =
   let
     val coerce_arg = update_coerce_arg ctxt;
@@ -876,10 +883,7 @@ fun infer_nodes ctxt kinds memo (counts as {node_looks, final_rounds = rounds, .
       that a Refine that changes the type has it looked at again*)
     and examine i =
       let
-        val reader = Unsynchronized.ref (! tables, #2 (! tye_idx));
-        val (decision, reads) =
-          examine_node ctxt kinds no_markers counts (tye ()) (! nodes) reader i;
-        val _ = on_tables (K ((), ! reader));
+        val (decision, reads) = on_tables (examine_node env no_markers (tye ()) (! nodes) i);
         val T = norm_typ (tye ()) (#headT (#1 (node_at i)));
         fun wait () =
           Unsynchronized.change waiting
@@ -961,15 +965,14 @@ fun infer_nodes ctxt kinds memo (counts as {node_looks, final_rounds = rounds, .
        (case open_nodes (! nodes) of
          [] => ()
        | ids =>
-          let val reader = Unsynchronized.ref (! tables, #2 (! tye_idx)) in
-            count rounds 1;
-            final_round_by ctxt kinds memo no_markers counts reporting (tye ()) (! nodes) reader
-              (fn ids' => fn () => kind_batch ctxt (tye ()) (! nodes) no_markers ts' ids')
-              (fn decides => fn () =>
-                (on_tables (K ((), ! reader)); List.app (uncurry decide) decides)) ids ();
-            settle ();
-            final_rounds ()
-          end));
+          (count rounds 1;
+           final_round_by env no_markers reporting (tye ()) (! nodes)
+             (fn ids' => fn () => kind_batch ctxt (tye ()) (! nodes) no_markers ts' ids')
+             (fn decides => fn tables_idx => fn () =>
+               (on_tables (K ((), tables_idx)); List.app (uncurry decide) decides))
+             ids (! tables, #2 (! tye_idx)) ();
+           settle ();
+           final_rounds ())));
     val _ = final_rounds ();
   in
     (tye (), write_batch (! nodes) no_markers (K false) (fn _ => raise Fail "infer_nodes") ts',
@@ -1066,8 +1069,10 @@ fun infer_types ctxt ts =
     else
       let
         val ((idx, ts1), tables) = Type_Infer_Context.prepare_tables ctxt ts;
+        val env =
+          {ctxt = ctxt, kinds = kinds, memo = Unsynchronized.ref [], counts = new_counts ()};
         val (tye, ts2, _) =
-          infer_nodes ctxt kinds (Unsynchronized.ref []) (new_counts ()) true tables (ts1, idx)
+          infer_nodes env true tables (ts1, idx)
             handle CLASH (_, msg) => error ("Type unification failed: " ^ msg ());
       in #2 (Type_Infer.finish ctxt tye ([], ts2)) end
   end;

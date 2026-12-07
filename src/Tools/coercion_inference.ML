@@ -181,19 +181,13 @@ fun new_counts () : counts =
   copies = Unsynchronized.ref 0,
   in_trial = Unsynchronized.ref 0, smaller_head_set = Unsynchronized.ref NONE};
 
-(*the counts of the node code (Deferred_Node), which these include*)
-fun node_counts ({examinations, node_looks, final_rounds, type_nodes, ...}: counts)
-    : Deferred_Node.counts =
- {examinations = examinations, node_looks = node_looks, final_rounds = final_rounds,
-  type_nodes = type_nodes};
-
 type env =
  {ctxt: Proof.context,
-  coes: (term * ((typ list * typ list) * term list)) Symreltab.table,  (*of the data: the declared
-    coercions are its entries without component coercions*)
   tmaps: (term * variance list) Symtab.table,
-  closed: int Graph.T,  (*the transitive closure of the graph of the data*)
-  above: string list Symtab.table,  (*of the derived data, as are below and first_step*)
+  declared: (term * (typ list * typ list)) Symreltab.table,  (*of the derived data, as are closed,
+    above, below and first_step: the declared coercions that are on no cycle*)
+  closed: int Graph.T,  (*the transitive closure of their graph*)
+  above: string list Symtab.table,
   below: string list Symtab.table,
   first_step: string * string -> string,
   fun_edges: bool,  (*some coercion leads into "fun"*)
@@ -202,18 +196,28 @@ type env =
   check: string,
   kinds: (string * Deferred_Node.node_kind) list,  (*the active node kinds when the batch has a
     node (none: no head is looked up)*)
-  memo: Deferred_Node.memo_entry list Unsynchronized.ref,  (*of one check, with its attempt
-    (11.5)*)
+  node_env: Deferred_Node.env,  (*ctxt and kinds, the memo of one check with its attempt (11.5),
+    the counts of the node code among counts*)
   counts: counts};
+
+(*the surroundings of the node code (Deferred_Node), whose counts are among these counts*)
+fun node_env ctxt kinds memo ({examinations, node_looks, final_rounds, type_nodes, ...}: counts)
+    : Deferred_Node.env =
+  {ctxt = ctxt, kinds = kinds, memo = memo,
+   counts =
+    {examinations = examinations, node_looks = node_looks, final_rounds = final_rounds,
+     type_nodes = type_nodes}};
 
 (*the same surroundings with counts of their own: what a check computes is not counted*)
 fun uncounted
-    ({ctxt, coes, tmaps, closed, above, below, first_step, fun_edges, limit, solver, check,
-      kinds, memo, ...}: env) : env =
-  {ctxt = ctxt, coes = coes, tmaps = tmaps, closed = closed, above = above, below = below,
-   first_step = first_step, fun_edges = fun_edges,
-   limit = limit, solver = solver, check = check, kinds = kinds,
-   memo = memo, counts = new_counts ()};
+    ({ctxt, tmaps, declared, closed, above, below, first_step, fun_edges, limit, solver, check,
+      kinds, node_env = {memo, ...}, ...}: env) : env =
+  let val counts = new_counts () in
+    {ctxt = ctxt, tmaps = tmaps, declared = declared, closed = closed, above = above,
+     below = below, first_step = first_step, fun_edges = fun_edges,
+     limit = limit, solver = solver, check = check, kinds = kinds,
+     node_env = node_env ctxt kinds memo counts, counts = counts}
+  end;
 
 (*the parameters of types, with the substitution applied*)
 fun params_of (env: env) tye Ts =
@@ -238,10 +242,7 @@ fun heads_above ({above, ...}: env) a = the_default [a] (Symtab.lookup above a);
 fun heads_below ({below, ...}: env) a = the_default [a] (Symtab.lookup below a);
 
 (*the coercion declared for a pair of heads, with its two lists of type arguments*)
-fun declared_coercion ({coes, ...}: env) pair =
-  (case Symreltab.lookup coes pair of
-    SOME (co, (TUs, [])) => SOME (co, TUs)
-  | _ => NONE);
+fun declared_coercion ({declared, ...}: env) pair = Symreltab.lookup declared pair;
 
 (*the step F3 takes from head a towards head b, with the head it leads to: the coercion declared
   for the pair, else the first one on the first irreducible path, which is a declared one*)
@@ -2426,6 +2427,15 @@ fun generate env number = generate_by env true number (K (K ())) true [] NONE;
 
 (** deferred nodes in the two solvers (11.4 to 11.6) **)
 
+(*the type slots of the abstractions of a term*)
+fun slots (Abs (_, T, b)) = cons T #> slots b
+  | slots (t $ u) = slots t #> slots u
+  | slots _ = I;
+
+(*the undecided nodes removed: the copy of a final round (11.5)*)
+fun drop_open (nodes: nodes) =
+  Nodetab.fold (fn (i, (_, Open _)) => Nodetab.delete i | _ => I) nodes nodes;
+
 (*what the application of a decision did: the nodes it decided, those it found, the types whose
   parameters it may have assigned, and those it made variables' types*)
 type applied = {decided: int list list, found: int list list, types: typ list, variables: typ list};
@@ -2454,7 +2464,7 @@ fun decide_node (env: env) i t (st: state) : state * applied =
       generate_by env true number (Deferred_Node.check_permission i coerce) coerce binders (SOME i)
         app (fold (unify_eq env) eqs st1);
     val found = numbered ();
-    val variables = news @ Deferred_Node.slots app [];
+    val variables = news @ slots app [];
     val st3 =
       unify_eq env (U, result) st2
       |> map_nodes (Deferred_Node.place_arguments i found
@@ -2571,11 +2581,10 @@ fun examine_nodes (env: env) (ops: 'st node_ops) ids st =
   else
     let
       val {tye, nodes, tables, idx, ...} = #core ops st;
-      val reader = Unsynchronized.ref (tables, idx);
-      val answers =
-        ids |> map (fn i =>
-          (i, Deferred_Node.examine_node (#ctxt env) (#kinds env) (write_markers NONE)
-            (node_counts (#counts env)) tye nodes reader i));
+      val (answers, tables_idx) =
+        fold_map (fn i =>
+            Deferred_Node.examine_node (#node_env env) (write_markers NONE) tye nodes i #>> pair i)
+          ids (tables, idx);
       val stamps =
         map (fn (i, (_, reads)) => (i, (norm_typ tye (#headT (#1 (the (Nodetab.lookup nodes i)))),
           reads))) answers;
@@ -2586,7 +2595,7 @@ fun examine_nodes (env: env) (ops: 'st node_ops) ids st =
         | apply (i, (Deferred_Node.Refine U, _)) (changed, st) =
             if undecided i st then (true, #refine ops i U st) else (changed, st)
         | apply (_, (Deferred_Node.Wait, _)) result = result;
-    in fold apply answers (false, #stamp ops stamps (! reader) st) end;
+    in fold apply answers (false, #stamp ops stamps tables_idx st) end;
 
 
 (*the coercions of the insertion points: a function of the marker and its two types*)
@@ -2649,14 +2658,13 @@ fun final_round (env: env) (ops: 'st node_ops) batch (copy: state) st =
       Deferred_Node.kind_batch (#ctxt env) (#tye copy) nodes (write_markers (SOME build)) batch ids;
     fun undecided st i =
       (case Nodetab.lookup (#nodes (#core ops st)) i of SOME (_, Open _) => true | _ => false);
-    fun apply decides st =
+    fun apply decides _ st =
       #forced ops (fold (fn (i, t) => fn st =>
         if undecided st i then audited_decide env ops i t st else st) decides st);
   in
     count copies 1; count final_rounds 1; count node_looks (Nodetab.size nodes);
-    Deferred_Node.final_round_by (#ctxt env) (#kinds env) (#memo env) (write_markers NONE)
-      (node_counts (#counts env)) true (#tye copy) nodes
-      (Unsynchronized.ref (#tables copy, #idx copy)) the_batch apply (open_nodes nodes) st
+    Deferred_Node.final_round_by (#node_env env) (write_markers NONE) true (#tye copy) nodes
+      the_batch apply (open_nodes nodes) (#tables copy, #idx copy) st
   end;
 
 (*the reference solver: the nodes a fixpoint examines by a sweep*)
@@ -2664,7 +2672,7 @@ fun reference_nodes (env: env) batch : state node_steps =
   let val ops = reference_node_ops env in
    {examination = fn st => examine_nodes env ops (due_nodes env st) st,
     final_round = fn st =>
-      let val copy = solve env (map_nodes Deferred_Node.drop_open st)
+      let val copy = solve env (map_nodes drop_open st)
       in final_round env ops batch copy st end}
   end;
 
@@ -2679,7 +2687,7 @@ fun fast_nodes (env: env) batch : fstate node_steps =
             let val core = ! (#core m) in
               count (#node_looks (#counts env)) (Nodetab.size (#nodes core));
               List.app (close_node m) (open_nodes (#nodes core));
-              on_core env m [] (map_nodes Deferred_Node.drop_open)
+              on_core env m [] (map_nodes drop_open)
             end));
       in final_round env ops batch copy fst end}
   end;
@@ -2698,9 +2706,8 @@ fun last_check (env: env) batch (st: state) =
     fun check (kind, ids) =
       if forall confirmed
         (ids ~~
-          Deferred_Node.examine_final (#ctxt env) (#memo env) (write_markers NONE)
-            (node_counts (#counts env)) (#tye st) (#nodes st)
-            (Unsynchronized.ref (#tables st, #idx st)) (the_batch ids) kind ids)
+          #1 (Deferred_Node.examine_final (#node_env env) (write_markers NONE) (#tye st)
+            (#nodes st) (the_batch ids) kind ids (#tables st, #idx st)))
       then ()
       else clash 7 (K "the last check of the deferred nodes rejects a decision");
   in List.app check (Deferred_Node.by_kind (#kinds env) (#nodes st) (Nodetab.keys decided)) end;
@@ -2733,7 +2740,8 @@ fun variable_types ctxt kinds ts =
 
 fun make_env ctxt kinds memo counts ts : env =
   let
-    val {closed, above, below, first_step, fun_edges, depth} = Subtyping.derived_of ctxt;
+    val {declared = declared_coercions, closed, above, below, first_step, fun_edges, depth} =
+      Subtyping.derived_of ctxt;
     (*the deepest type of the batch, and the size of its types*)
     fun limit () =
       let
@@ -2742,13 +2750,13 @@ fun make_env ctxt kinds memo counts ts : env =
             (Integer.max (Subtyping.typ_depth T) d, n + Term.size_of_typ T))) ts (0, 0);
       in (batch_depth + depth + 1) * (size + 1) end;
   in
-    {ctxt = ctxt, coes = Subtyping.coes_of ctxt, tmaps = Subtyping.tmaps_of ctxt,
-     closed = closed, above = above, below = below,
+    {ctxt = ctxt, tmaps = Subtyping.tmaps_of ctxt,
+     declared = declared_coercions, closed = closed, above = above, below = below,
      first_step = first_step,
      fun_edges = fun_edges,
      limit = once limit,
      solver = Config.get ctxt solver, check = Config.get ctxt check_mode, kinds = kinds,
-     memo = memo, counts = counts}
+     node_env = node_env ctxt kinds memo counts, counts = counts}
   end;
 
 (*report: what to do with the operation counts of the solver, when it ran: those of both versions
@@ -2766,7 +2774,7 @@ fun infer_prepared report ctxt tables (idx, ts) =
     (*7.1: with nodes, the inference that handles them, with its final rounds*)
     val attempt =
       if with_nodes then
-        SOME (Deferred_Node.infer_nodes ctxt kinds memo (node_counts counts) false tables (ts, idx))
+        SOME (Deferred_Node.infer_nodes (node_env ctxt kinds memo counts) false tables (ts, idx))
           handle CLASH _ => NONE
       else
         SOME (#1 (plain_infer ctxt ts idx), ts, []) handle PLAIN_FAILED => NONE;
