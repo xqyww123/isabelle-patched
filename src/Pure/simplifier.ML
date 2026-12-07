@@ -913,6 +913,9 @@ fun relation_solver_tac match ctxt =
 val relation_unsafe_solver = mk_solver "relation unsafe" (relation_solver_tac false);
 val relation_safe_solver = mk_solver "relation safe" (relation_solver_tac true);
 
+(*the object logic's judgment, for the closure step of conditions (Raw_Simplifier.Judgment)*)
+val _ = Theory.setup (set_judgment (try Object_Logic.judgment_name));
+
 
 (* registering a relation by its reflexivity theorem (F8.2, plan 3.1) *)
 

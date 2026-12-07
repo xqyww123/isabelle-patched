@@ -188,6 +188,7 @@ sig
   val add_prems: thm list -> Proof.context -> Proof.context
   type trace_ops
   val set_trace_ops: trace_ops -> theory -> theory
+  val set_judgment: (Proof.context -> string option) -> theory -> theory
   val rewrite_cterm: bool * bool * bool ->
     (Proof.context -> thm -> thm option) -> Proof.context -> conv
   val rewrite_term: theory -> thm list -> (term -> term option) list -> term -> term
@@ -1439,6 +1440,21 @@ val trace_ops = Trace_Ops.get o Proof_Context.theory_of;
 fun trace_invoke args ctxt = #trace_invoke (trace_ops ctxt) args ctxt;
 fun trace_rrule args ctxt = #trace_rrule (trace_ops ctxt) args ctxt;
 fun trace_simproc args ctxt = #trace_simproc (trace_ops ctxt) args ctxt;
+
+
+(* the object logic's judgment (extended_cong) *)
+
+(*its name as Object_Logic declares it, NONE without one; Object_Logic comes later, so
+  simplifier.ML installs the function, as Simplifier_Trace installs the trace operations*)
+structure Judgment = Theory_Data
+(
+  type T = Proof.context -> string option;
+  val empty: T = K NONE;
+  fun merge (judgment, _) = judgment;
+);
+
+val set_judgment = Judgment.put;
+fun judgment ctxt = Judgment.get (Proof_Context.theory_of ctxt) ctxt;
 
 
 
@@ -3673,12 +3689,13 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
   recursion ends whatever the rules*)
 fun closure_step (run: run) ctxt key ct =
   let
-    (*the statement: the argument of a judgment (Trueprop in HOL), else the proposition*)
+    (*the statement: the argument of the object logic's judgment, else the proposition*)
     val (cstmt, lift) =
       (case Thm.term_of ct of
-        Const (c, Type ("fun", [_, Type ("prop", [])])) $ _ =>
-          if c = "Pure.all" then (ct, I)
-          else (Thm.dest_arg ct, Thm.combination (Thm.reflexive (Thm.dest_fun ct)))
+        Const (c, _) $ _ =>
+          if judgment ctxt = SOME c
+          then (Thm.dest_arg ct, Thm.combination (Thm.reflexive (Thm.dest_fun ct)))
+          else (ct, I)
       | _ => (ct, I));
     val size = size_of_term key;
     fun prover ctxt' th =
