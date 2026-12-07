@@ -20,6 +20,8 @@ sig
   val implode_input: Input.source -> string
   val read_input_pos: string -> Position.T
   val read_input: string -> Input.source
+  val add_structure_mark: Position.T -> string -> string
+  val structure_mark_of: string -> Position.T option
   val parse_input: Proof.context -> (XML.tree list -> 'a) ->
     (bool -> Markup.T) -> (Symbol_Pos.T list * Position.T -> 'a) -> string -> 'a
   val parse_trrule: Proof.context -> (string * string) trrule -> Ast.ast trrule
@@ -38,6 +40,7 @@ sig
   val check_prop: Proof.context -> term -> term
   val check_typs: Proof.context -> typ list -> typ list
   val check_terms: Proof.context -> term list -> term list
+  val check_terms_marks: Proof.context -> term list -> term list * (term * Position.T) list
   val check_props: Proof.context -> term list -> term list
   val uncheck_sort: Proof.context -> sort -> sort
   val uncheck_arity: Proof.context -> arity -> arity
@@ -100,6 +103,7 @@ sig
   val mode_default: mode
   val mode_input: mode
   val empty_syntax: syntax
+  val remove_xprods: (Syntax_Ext.xprod -> bool) -> syntax -> Syntax_Ext.xprod list * syntax
   val merge_syntax: syntax * syntax -> syntax
   val print_gram: syntax -> unit
   val print_trans: syntax -> unit
@@ -116,6 +120,9 @@ sig
     mode -> (string * typ * mixfix) list -> syntax -> syntax
   val update_consts: Proof.context -> (string * string list) list -> syntax -> syntax
   val update_trrules: Proof.context -> bool -> Ast.ast trrule list -> syntax -> syntax
+  structure New_Mixfix: HOOKS
+    where type arg = Proof.context * (string * typ * mixfix) list and type state = unit
+  val check_new_mixfix: Proof.context -> (string * typ * mixfix) list -> unit
   val get_polarity: Proof.context -> bool
   val set_polarity: bool -> Proof.context -> Proof.context
   val set_polarity_generic: bool -> Context.generic -> Context.generic
@@ -151,6 +158,7 @@ type operations =
   unparse_term: Proof.context -> term -> Pretty.T,
   check_typs: Proof.context -> typ list -> typ list,
   check_terms: Proof.context -> term list -> term list,
+  check_terms_marks: Proof.context -> term list -> term list * (term * Position.T) list,
   check_props: Proof.context -> term list -> term list,
   uncheck_typs: Proof.context -> typ list -> typ list,
   uncheck_terms: Proof.context -> term list -> term list};
@@ -238,6 +246,37 @@ fun parse_input ctxt decode markup parse str =
 end;
 
 
+(* (structure) after a proposition, recorded in its input markup *)
+
+local
+
+val structure_markN = "structure_mark";
+val structure_mark_prefix = structure_markN ^ "_";
+
+in
+
+fun add_structure_mark pos str =
+  (case YXML.parse_body str handle Fail msg => error msg of
+    [XML.Elem ((name, props), body)] =>
+      if name = Markup.inputN then
+        YXML.string_of (XML.Elem ((name, props @ (structure_markN, "") ::
+          map (apfst (prefix structure_mark_prefix)) (Position.properties_of pos)), body))
+      else raise Fail "Syntax.add_structure_mark: no input"
+  | _ => raise Fail "Syntax.add_structure_mark: no input");
+
+fun structure_mark_of str =
+  (case try YXML.parse_body str of
+    SOME [XML.Elem ((name, props), _)] =>
+      if name = Markup.inputN andalso Properties.defined props structure_markN then
+        props
+        |> map_filter (fn (a, b) => Option.map (rpair b) (try (unprefix structure_mark_prefix) a))
+        |> Position.of_properties |> SOME
+      else NONE
+  | _ => NONE);
+
+end;
+
+
 (* (un)parsing *)
 
 val parse_trrule = operation #parse_trrule;
@@ -254,6 +293,7 @@ val unparse_term = operation #unparse_term;
 
 val check_typs = operation #check_typs;
 val check_terms = operation #check_terms;
+val check_terms_marks = operation #check_terms_marks;
 val check_props = operation #check_props;
 
 val check_typ = singleton o check_typs;
@@ -624,6 +664,36 @@ fun remove_syntax (mode, inout) syn_ext (Syntax (tabs, _)) =
   end;
 
 
+(* remove_xprods *)
+
+(*the productions that satisfy pred, and the syntax without them: they leave the grammar and
+  the print tables of every print mode; translations stay*)
+fun remove_xprods pred (syn as Syntax (tabs, _)) =
+  let
+    val {input, keywords = _, gram = _, consts, prmodes, parse_ast_trtab, parse_ruletab,
+      parse_trtab, print_trtab, print_ruletab, print_ast_trtab, prtabs} = tabs;
+    val (xprods, input') = List.partition pred input;
+  in
+    if null xprods then ([], syn)
+    else
+      (xprods,
+        Syntax
+        ({input = input',
+          keywords =
+            make_keywords (Symset.build (input' |> (fold o Syntax_Ext.fold_delims) Symset.insert)),
+          gram = new_gram input',
+          consts = consts,
+          prmodes = prmodes,
+          parse_ast_trtab = parse_ast_trtab,
+          parse_ruletab = parse_ruletab,
+          parse_trtab = parse_trtab,
+          print_trtab = print_trtab,
+          print_ruletab = print_ruletab,
+          print_ast_trtab = print_ast_trtab,
+          prtabs = fold (fn mode => Printer.remove_prtabs mode xprods) prmodes prtabs}, stamp ()))
+  end;
+
+
 (* merge_syntax *)
 
 fun merge_syntax (Syntax (tabs1, _), Syntax (tabs2, _)) =
@@ -775,6 +845,19 @@ val update_consts = update_syntax mode_default oo Syntax_Ext.syn_ext_consts;
 fun update_trrules ctxt add =
   (if add then update_syntax else remove_syntax) mode_default o
     Syntax_Ext.syn_ext_rules ctxt o check_rules;
+
+
+(* new mixfix declarations *)
+
+(*sees the mixfix annotations of a declaration where it is first made: never where a stored
+  declaration is activated again*)
+structure New_Mixfix =
+  Hooks(type arg = Proof.context * (string * typ * mixfix) list type state = unit);
+
+fun check_new_mixfix ctxt decls =
+  (case filter_out (Mixfix.is_empty o #3) decls of
+    [] => ()
+  | decls' => New_Mixfix.invoke (Context.Proof ctxt) (ctxt, decls') ());
 
 
 (* polarity of declarations: true = add, false = del *)

@@ -21,7 +21,8 @@ sig
     Assumes of (Attrib.binding * ('term * 'term list) list) list |
     Defines of (Attrib.binding * ('term * 'term list)) list |
     Notes of string * (Attrib.binding * ('fact * Token.src list) list) list |
-    Lazy_Notes of string * (binding * 'fact lazy)
+    Lazy_Notes of string * (binding * 'fact lazy) |
+    Structures of ('term * 'typ option) list
   type context = (string, string, Facts.ref) ctxt
   type context_i = (typ, term, thm list) ctxt
   val map_ctxt: {binding: binding -> binding, typ: 'typ -> 'a, term: 'term -> 'b,
@@ -85,7 +86,8 @@ datatype ('typ, 'term, 'fact) ctxt =
   Assumes of (Attrib.binding * ('term * 'term list) list) list |
   Defines of (Attrib.binding * ('term * 'term list)) list |
   Notes of string * (Attrib.binding * ('fact * Token.src list) list) list |
-  Lazy_Notes of string * (binding * 'fact lazy);
+  Lazy_Notes of string * (binding * 'fact lazy) |
+  Structures of ('term * 'typ option) list;  (*marks of implicit structures, until read*)
 
 type context = (string, string, Facts.ref) ctxt;
 type context_i = (typ, term, thm list) ctxt;
@@ -100,7 +102,8 @@ fun map_ctxt {binding, typ, term, pattern, fact, attrib} =
       ((binding a, map attrib atts), (term t, map pattern ps))))
    | Notes (kind, facts) => Notes (kind, facts |> map (fn ((a, atts), bs) =>
       ((binding a, map attrib atts), bs |> map (fn (ths, btts) => (fact ths, map attrib btts)))))
-   | Lazy_Notes (kind, (a, ths)) => Lazy_Notes (kind, (binding a, Lazy.map fact ths));
+   | Lazy_Notes (kind, (a, ths)) => Lazy_Notes (kind, (binding a, Lazy.map fact ths))
+   | Structures marks => Structures (marks |> map (fn (t, T) => (term t, Option.map typ T)));
 
 fun map_ctxt_attrib attrib =
   map_ctxt {binding = I, typ = I, term = I, pattern = I, fact = I, attrib = attrib};
@@ -190,6 +193,9 @@ fun gen_pretty_ctxt show_attribs ctxt =
       Pretty.block (Pretty.breaks (prt_binding a ":" @ map (prt_term o fst) ts));
     fun prt_def (a, (t, _)) =
       Pretty.block (Pretty.breaks (prt_binding a ":" @ [prt_term t]));
+    fun prt_structure (t, SOME T) =
+          Pretty.block [prt_term t, Pretty.str " ::", Pretty.brk 1, prt_typ T]
+      | prt_structure (t, NONE) = prt_term t;
 
     fun prt_note (a, ths) =
       Pretty.block (Pretty.breaks (flat (prt_binding a " =" :: map prt_fact ths)));
@@ -204,6 +210,7 @@ fun gen_pretty_ctxt show_attribs ctxt =
      | Notes (kind, facts) => pretty_items (notes_kind kind) "and" (map prt_note facts)
      | Lazy_Notes (kind, (a, ths)) =>
         pretty_items (notes_kind kind) "and" [prt_note ((a, []), [(Lazy.force ths, [])])]
+     | Structures marks => pretty_items "structure" "and" (map prt_structure marks)
   end;
 
 val pretty_ctxt = gen_pretty_ctxt true;
@@ -472,7 +479,8 @@ fun init (Fixes fixes) = Context.map_proof (Proof_Context.add_fixes fixes #> #2)
           |> Proof_Context.add_assms Local_Defs.def_export (map #2 asms);
       in ctxt' end)
   | init (Notes (kind, facts)) = Attrib.generic_notes kind facts #> #2
-  | init (Lazy_Notes (kind, ths)) = Attrib.lazy_notes kind ths;
+  | init (Lazy_Notes (kind, ths)) = Attrib.lazy_notes kind ths
+  | init (Structures _) = I;
 
 
 (* activate *)

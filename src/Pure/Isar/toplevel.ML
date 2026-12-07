@@ -51,6 +51,8 @@ sig
   val type_error: transition -> string
   val position: Position.T -> transition -> transition
   val markers: Input.source list -> transition -> transition
+  val bracket: ((string * string option) list * Position.T) option -> transition -> transition
+  val pending_bracket: transition -> ((string * string option) list * Position.T) option
   val timing: Time.time -> transition -> transition
   val is_theory_begin: transition -> bool
   val prepare_init: transition -> transition
@@ -400,14 +402,16 @@ datatype transition = Transition of
   pos: Position.T,            (*source position*)
   markers: Input.source list, (*semantic document markers*)
   timing: Time.time,          (*prescient timing information*)
-  trans: trans list};         (*primitive transitions (union)*)
+  trans: trans list,          (*primitive transitions (union)*)
+  bracket: ((string * string option) list * Position.T) option};
+    (*marks written in (structure ...), until a transition that gives a context takes them*)
 
-fun make_transition (name, kind, is_begin, pos, markers, timing, trans) =
+fun make_transition (name, kind, is_begin, pos, markers, timing, trans, bracket) =
   Transition {name = name, kind = kind, is_begin = is_begin, pos = pos,
-    markers = markers, timing = timing, trans = trans};
+    markers = markers, timing = timing, trans = trans, bracket = bracket};
 
-fun map_transition f (Transition {name, kind, is_begin, pos, markers, timing, trans}) =
-  make_transition (f (name, kind, is_begin, pos, markers, timing, trans));
+fun map_transition f (Transition {name, kind, is_begin, pos, markers, timing, trans, bracket}) =
+  make_transition (f (name, kind, is_begin, pos, markers, timing, trans, bracket));
 
 fun make {name, kind, is_begin, pos} =
   let
@@ -418,7 +422,7 @@ fun make {name, kind, is_begin, pos} =
       else if name = Thy_Header.endN then theory_end
       else not (theory_begin orelse theory_end);
   in
-    if ok then make_transition (name, kind, is_begin, pos, [], Time.zeroTime, [])
+    if ok then make_transition (name, kind, is_begin, pos, [], Time.zeroTime, [], NONE)
     else raise Fail ("Bad command classification: name " ^ quote name ^ ", kind " ^ quote kind)
   end;
 
@@ -433,6 +437,7 @@ val name_of = #name o rep_transition;
 val kind_of = #kind o rep_transition;
 val pos_of = #pos o rep_transition;
 val timing_of = #timing o rep_transition;
+val pending_bracket = #bracket o rep_transition;
 
 val is_begin = #is_begin o rep_transition;
 
@@ -446,20 +451,53 @@ fun type_error tr = command_msg "Bad context for " tr;
 
 (* modify transitions *)
 
-fun position pos = map_transition (fn (name, kind, is_begin, _, markers, timing, trans) =>
-  (name, kind, is_begin, pos, markers, timing, trans));
+fun position pos =
+  map_transition (fn (name, kind, is_begin, _, markers, timing, trans, bracket) =>
+    (name, kind, is_begin, pos, markers, timing, trans, bracket));
 
-fun markers markers = map_transition (fn (name, kind, is_begin, pos, _, timing, trans) =>
-  (name, kind, is_begin, pos, markers, timing, trans));
+fun markers markers =
+  map_transition (fn (name, kind, is_begin, pos, _, timing, trans, bracket) =>
+    (name, kind, is_begin, pos, markers, timing, trans, bracket));
 
-fun timing timing = map_transition (fn (name, kind, is_begin, pos, markers, _, trans) =>
-  (name, kind, is_begin, pos, markers, timing, trans));
+fun timing timing =
+  map_transition (fn (name, kind, is_begin, pos, markers, _, trans, bracket) =>
+    (name, kind, is_begin, pos, markers, timing, trans, bracket));
 
-fun add_trans tr = map_transition (fn (name, kind, is_begin, pos, markers, timing, trans) =>
-  (name, kind, is_begin, pos, markers, timing, tr :: trans));
+fun add_trans tr =
+  map_transition (fn (name, kind, is_begin, pos, markers, timing, trans, bracket) =>
+    (name, kind, is_begin, pos, markers, timing, tr :: trans, bracket));
 
-val reset_trans = map_transition (fn (name, kind, is_begin, pos, markers, timing, _) =>
-  (name, kind, is_begin, pos, markers, timing, []));
+val reset_trans =
+  map_transition (fn (name, kind, is_begin, pos, markers, timing, _, bracket) =>
+    (name, kind, is_begin, pos, markers, timing, [], bracket));
+
+fun bracket b =
+  map_transition (fn (name, kind, is_begin, pos, markers, timing, trans, _) =>
+    (name, kind, is_begin, pos, markers, timing, trans, b));
+
+
+(* the bracket of a command *)
+
+(*a transition that gives the command a context takes the bracket off and reads it there*)
+fun with_bracket make tr = make (pending_bracket tr) (bracket NONE tr);
+
+fun read_bracket NONE = I
+  | read_bracket (SOME (marks, _)) = Proof_Context.read_bracket marks;
+
+fun bracket_state NONE = I
+  | bracket_state bracket = (fn State ((node, pr_ctxt), prev) =>
+      let
+        val node' =
+          (case node of
+            Theory {skipped, level, gthy} =>
+              Theory {skipped = skipped, level = level,
+                gthy =
+                  Context.Proof
+                    (read_bracket bracket (Context.cases Named_Target.theory_init I gthy))}
+          | Proof (prf, x) =>
+              Proof (Proof_Node.apply (Proof.map_context (read_bracket bracket)) prf, x)
+          | _ => node);
+      in State ((node', pr_ctxt), prev) end);
 
 
 (* basic transitions *)
@@ -479,7 +517,7 @@ fun transaction f = present_transaction f NONE;
 fun transaction0 f = transaction (node_presentation o f);
 
 fun present g = add_trans (Keep (fn _ => (), SOME g));
-fun keep f = add_trans (Keep (f, NONE));
+fun keep f = with_bracket (fn bracket => add_trans (Keep (f o bracket_state bracket, NONE)));
 
 fun keep_proof f =
   keep (fn st =>
@@ -586,7 +624,7 @@ val end_nested_target = transaction
         end
     | _ => raise UNDEF);
 
-fun local_theory' restricted target f = present_transaction
+fun local_theory' restricted target f g = with_bracket (fn bracket => present_transaction
   (fn node as Theory {skipped, level, gthy} =>
         if skipped then (report_skipped (); node_presentation node)
         else
@@ -595,10 +633,11 @@ fun local_theory' restricted target f = present_transaction
             val lthy' = lthy
               |> Proof_Context.restricted restricted
               |> Local_Theory.new_group
+              |> read_bracket bracket
               |> f
               |> Local_Theory.reset_group;
           in (Theory {skipped = skipped, level = level, gthy = finish lthy'}, lthy') end
-    | _ => raise UNDEF);
+    | _ => raise UNDEF) g);
 
 fun local_theory_presentation restricted target f g = local_theory' restricted target f (SOME g);
 fun local_theory restricted target f = local_theory' restricted target f NONE;
@@ -652,15 +691,17 @@ fun begin_proof is_notepad init_proof = transaction0
           end
   | _ => raise UNDEF);
 
-fun local_theory_to_proof' restricted target is_notepad f = begin_proof is_notepad
+fun local_theory_to_proof' restricted target is_notepad f = with_bracket (fn bracket =>
+  begin_proof is_notepad
   (fn gthy =>
     let
       val (finish, lthy) = Target_Context.switch_named_cmd target gthy;
       val prf = lthy
         |> Proof_Context.restricted restricted
         |> Local_Theory.new_group
+        |> read_bracket bracket
         |> f;
-    in (finish o Local_Theory.reset_group, prf) end);
+    in (finish o Local_Theory.reset_group, prf) end));
 
 in
 

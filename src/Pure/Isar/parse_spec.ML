@@ -21,6 +21,7 @@ sig
   val includes: Bundle.xname list parser
   val opening: Bundle.xname list parser
   val locale_fixes: (binding * string option * mixfix) list parser
+  val structure_marks: (string * string option) list parser
   val locale_insts: (string option list * (Attrib.binding * string) list) parser
   val class_expression: string list parser
   val locale_prefix: (string * bool) parser
@@ -102,6 +103,9 @@ val locale_fixes =
     >> (single o Scan.triple1) ||
   Parse.params) >> flat;
 
+val structure_marks =
+  Parse.and_list1 (Parse.term -- Scan.option (Parse.$$$ "::" |-- Parse.!!! Parse.typ));
+
 val locale_insts =
   Scan.optional
     (Parse.$$$ "[" |-- Parse.!!! (Scan.repeat1 (Parse.maybe Parse.term) --| Parse.$$$ "]")) [] --
@@ -119,7 +123,8 @@ val loc_element =
   Parse.$$$ "defines" |-- Parse.!!! (Parse.and_list1 (opt_thm_name ":" -- Parse.propp))
     >> Element.Defines ||
   Parse.$$$ "notes" |-- Parse.!!! (Parse.and_list1 (opt_thm_name "=" -- Parse.thms1))
-    >> (curry Element.Notes "");
+    >> (curry Element.Notes "") ||
+  Parse.$$$ "structure" |-- Parse.!!! structure_marks >> Element.Structures;
 
 fun plus1_unless test scan =
   scan ::: Scan.repeat (Parse.$$$ "+" |-- Scan.unless test (Parse.!!! scan));
@@ -138,7 +143,7 @@ val locale_prefix =
 
 val locale_keyword =
   Parse.$$$ "fixes" || Parse.$$$ "constrains" || Parse.$$$ "assumes" ||
-  Parse.$$$ "defines" || Parse.$$$ "notes";
+  Parse.$$$ "defines" || Parse.$$$ "notes" || Parse.$$$ "structure";
 
 val locale_keyword' =
   Parse.$$$ "includes" || locale_keyword;

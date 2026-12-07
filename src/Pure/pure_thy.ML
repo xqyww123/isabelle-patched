@@ -234,6 +234,15 @@ val _ = Theory.setup
     (qualify (Binding.make ("prop", \<^here>)), typ "prop \<Rightarrow> prop", NoSyn),
     (qualify (Binding.make ("type", \<^here>)), typ "'a itself", NoSyn),
     (qualify (Binding.make ("dummy_pattern", \<^here>)), typ "'a", Mixfix.mixfix "'_"),
+    (*the head of a notation that a term check resolves: its argument is an abstraction, whose
+      bound name is the key of the notation*)
+    (qualify (Binding.make ("concept_notation", \<^here>)), typ "('a \<Rightarrow> 'b) \<Rightarrow> 'a", NoSyn),
+    (*marks of implicit structures, gone at the exit of every term check: a mark of the
+      statement around its structure; the bracket of a command around a term, with the
+      structure; an annotation around a term, with the structure*)
+    (qualify (Binding.make ("implicit_structure", \<^here>)), typ "'a \<Rightarrow> 'a", NoSyn),
+    (qualify (Binding.make ("implicit_structure_scope", \<^here>)), typ "'a \<Rightarrow> 'b \<Rightarrow> 'a", NoSyn),
+    (qualify (Binding.make ("implicit_structure_annotation", \<^here>)), typ "'a \<Rightarrow> 'b \<Rightarrow> 'a", NoSyn),
     (qualify (Binding.make ("Appt", \<^here>)), typ "Pure.proof \<Rightarrow> 'a \<Rightarrow> Pure.proof", NoSyn),
     (qualify (Binding.make ("AppP", \<^here>)), typ "Pure.proof \<Rightarrow> Pure.proof \<Rightarrow> Pure.proof", NoSyn),
     (qualify (Binding.make ("Abst", \<^here>)), typ "('a \<Rightarrow> Pure.proof) \<Rightarrow> Pure.proof", NoSyn),
@@ -247,6 +256,10 @@ val _ = Theory.setup
   #> Theory.add_deps_const "Pure.all"
   #> Theory.add_deps_const "Pure.type"
   #> Theory.add_deps_const "Pure.dummy_pattern"
+  #> Theory.add_deps_const "Pure.concept_notation"
+  #> Theory.add_deps_const "Pure.implicit_structure"
+  #> Theory.add_deps_const "Pure.implicit_structure_scope"
+  #> Theory.add_deps_const "Pure.implicit_structure_annotation"
   #> Sign.parse_ast_translation Syntax_Trans.pure_parse_ast_translation
   #> Sign.parse_translation Syntax_Trans.pure_parse_translation
   #> Sign.print_ast_translation Syntax_Trans.pure_print_ast_translation

@@ -221,7 +221,55 @@ local
 val before_command =
   Scan.option (Parse.position (Parse.private >> K true || Parse.qualified >> K false));
 
-fun parse_command thy markers is_begin =
+
+(* the bracket (structure ...) of a command *)
+
+fun is_keyword s = Token.keyword_with (fn s' => s = s');
+
+fun depth_change tok =
+  if is_keyword "(" tok orelse is_keyword "[" tok then 1
+  else if is_keyword ")" tok orelse is_keyword "]" tok then ~1
+  else 0;
+
+val bracket =
+  Scan.trace (Parse.$$$ "(" |-- Parse.$$$ "structure" |--
+    Scan.unless (Parse.$$$ ")") (Parse.!!! (Parse_Spec.structure_marks --| Parse.$$$ ")")))
+  >> (fn (marks, toks) => (marks, Position.range_position (Token.range_of toks)));
+
+(*the bracket after the first "where" outside parentheses and brackets, or else right after the
+  command name; never on a statement with a goal of its own*)
+fun cut_bracket keywords toks =
+  (case chop_prefix (not o Token.is_command) toks of
+    (before, cmd :: args) =>
+      if Keyword.command_kind keywords (Token.content_of cmd) = Keyword.thy_goal_stmt
+      then (NONE, toks)
+      else
+        let
+          fun find_where _ _ [] = NONE
+            | find_where d acc (tok :: rest) =
+                if d = 0 andalso is_keyword "where" tok then SOME (rev (tok :: acc), rest)
+                else find_where (d + depth_change tok) (tok :: acc) rest;
+          val (prefix, suffix) = the_default ([], args) (find_where 0 [] args);
+        in
+          (case Scan.error (Scan.finite Token.stopper (Scan.option bracket)) suffix of
+            (SOME b, suffix') => (SOME b, before @ cmd :: prefix @ suffix')
+          | (NONE, _) => (NONE, toks))
+        end
+  | _ => (NONE, toks));
+
+(*a bracket that no transition has taken off: the command gives it no context*)
+fun check_bracket tr =
+  (case Toplevel.pending_bracket tr of
+    NONE => tr
+  | SOME (marks, pos) =>
+      error (cat_lines (marks |> map (fn (raw_t, _) =>
+        Proof_Context.structure_text raw_t pos ^
+        " is marked in " ^ quote (Toplevel.name_of tr) ^ ", which is not allowed"))));
+
+
+(* parse commands *)
+
+fun parse_command thy markers is_begin bracket =
   Scan.ahead (before_command |-- Parse.position Parse.command) :|-- (fn (name, pos) =>
     let
       val keywords = Thy_Header.get_keywords thy;
@@ -229,7 +277,8 @@ fun parse_command thy markers is_begin =
       val tr0 =
         Toplevel.make {name = name, kind = kind, is_begin = is_begin, pos = pos}
         |> Symset.member Keyword.proof_open_kinds kind ? Toplevel.skip_proof_open
-        |> Symset.member Keyword.proof_close_kinds kind ? Toplevel.skip_proof_close;
+        |> Symset.member Keyword.proof_close_kinds kind ? Toplevel.skip_proof_close
+        |> Toplevel.bracket bracket;
       val command_markers =
         Parse.command |-- Document_Source.old_tags >>
           (fn tags => Toplevel.markers (map Document_Marker.legacy_tag tags @ markers) tr0);
@@ -260,14 +309,19 @@ fun parse_span thy init span =
 
     val markers = map Token.input_of (filter Token.is_document_marker span);
     fun parse () =
-      filter Token.is_proper span
-      |> Source.of_list
-      |> Source.source Token.stopper
-          (Scan.bulk (fn xs => Parse.!!! (parse_command thy markers is_begin) xs))
-      |> Source.exhaust;
+      let
+        val (bracket, toks) =
+          cut_bracket (Thy_Header.get_keywords thy) (filter Token.is_proper span);
+      in
+        toks
+        |> Source.of_list
+        |> Source.source Token.stopper
+            (Scan.bulk (fn xs => Parse.!!! (parse_command thy markers is_begin bracket) xs))
+        |> Source.exhaust
+      end;
   in
     (case parse () of
-      [tr] => Toplevel.provide_init init tr
+      [tr] => Toplevel.provide_init init (check_bracket tr)
     | [] => Toplevel.ignored (#1 full_range)
     | _ => Toplevel.malformed (#1 core_range) "Exactly one command expected")
     handle ERROR msg => Toplevel.malformed (#1 core_range) msg

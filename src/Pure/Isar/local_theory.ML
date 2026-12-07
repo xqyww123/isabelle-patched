@@ -77,7 +77,14 @@ sig
   val type_notation_cmd: bool -> Syntax.mode -> (string * mixfix) list ->
     local_theory -> local_theory
   val notation: bool -> Syntax.mode -> (term * mixfix) list -> local_theory -> local_theory
+  structure Local_Notation: HOOKS
+    where type arg = local_theory
+    and type state =
+      (bool -> Syntax.mode -> (string * mixfix) list -> local_theory -> local_theory) option
   val notation_cmd: bool -> Syntax.mode -> (string * mixfix) list -> local_theory -> local_theory
+  structure Local_Alias: HOOKS
+    where type arg = local_theory * {kind: string, binding: binding, name: string}
+    and type state = unit
   val type_alias: binding -> string -> local_theory -> local_theory
   val const_alias: binding -> string -> local_theory -> local_theory
   val init: {background_naming: Name_Space.naming, setup: theory -> Proof.context,
@@ -347,6 +354,7 @@ fun set_defsort S =
 fun gen_syntax prep_type add mode raw_args lthy =
   let
     val args = map (fn (c, T, mx) => (c, prep_type lthy T, mx)) raw_args;
+    val _ = if add then Syntax.check_new_mixfix lthy args else ();
     val args' = map (fn (c, T, mx) => (c, T, Mixfix.reset_pos mx)) args;
     val _ = lthy |> Context_Position.is_visible lthy ? Proof_Context.syntax add mode args;
   in
@@ -396,6 +404,7 @@ fun gen_notation prep_const add mode raw_args lthy =
   let
     val prepare = prep_const lthy #> Assumption.export_term lthy (target_of lthy);
     val args = map (apfst prepare) raw_args;
+    val _ = if add then Proof_Context.check_new_notation lthy args else ();
     val args' = map (apsnd Mixfix.reset_pos) args;
     val _ = lthy |> Context_Position.is_visible lthy ? Proof_Context.notation add mode args;
   in
@@ -410,20 +419,41 @@ val type_notation_cmd =
   gen_type_notation (Proof_Context.read_type_name {proper = true, strict = false});
 
 val notation = gen_notation (K I);
-val notation_cmd = gen_notation (Proof_Context.read_const {proper = false, strict = false});
+
+(*a package that keeps the notation of a local theory answers with the function that declares
+  notation there, from the text as written; without an answer, the stock notation*)
+structure Local_Notation = Hooks
+(
+  type arg = local_theory
+  type state =
+    (bool -> Syntax.mode -> (string * mixfix) list -> local_theory -> local_theory) option
+);
+
+fun notation_cmd add mode args lthy =
+  (case Local_Notation.invoke (Context.Proof lthy) lthy NONE of
+    SOME declare => declare add mode args lthy
+  | NONE =>
+      gen_notation (Proof_Context.read_const {proper = false, strict = false}) add mode args lthy);
 
 end;
 
 
 (* name space aliases *)
 
-fun syntax_alias global_alias local_alias b name =
+(*sees every alias declared in a local theory, by a command or a package; never where the
+  declaration is applied again; kind: Markup.type_nameN or Markup.constantN*)
+structure Local_Alias =
+  Hooks(type arg = local_theory * {kind: string, binding: binding, name: string} type state = unit);
+
+fun syntax_alias kind global_alias local_alias b name =
+  tap (fn lthy =>
+    Local_Alias.invoke (Context.Proof lthy) (lthy, {kind = kind, binding = b, name = name}) ()) #>
   declaration {syntax = true, pervasive = false, pos = Position.thread_data ()} (fn phi =>
     let val b' = Morphism.binding phi b
     in Context.mapping (global_alias b' name) (local_alias b' name) end);
 
-val type_alias = syntax_alias Sign.type_alias Proof_Context.type_alias;
-val const_alias = syntax_alias Sign.const_alias Proof_Context.const_alias;
+val type_alias = syntax_alias Markup.type_nameN Sign.type_alias Proof_Context.type_alias;
+val const_alias = syntax_alias Markup.constantN Sign.const_alias Proof_Context.const_alias;
 
 
 
@@ -466,7 +496,7 @@ fun begin_nested lthy =
     val _ = assert lthy;
     val (scope, target) = Proof_Context.new_scope lthy;
     val entry = make_lthy (background_naming_of lthy, operations_of lthy,
-      Proof_Context.restore_naming lthy, target);
+      Proof_Context.restore_naming lthy #> Proof_Context.restore_bracket lthy, target);
     val lthy' = Data.map (cons entry) target;
   in (scope, lthy') end;
 

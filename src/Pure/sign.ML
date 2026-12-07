@@ -12,6 +12,7 @@ sig
   val change_end_local: Proof.context -> Proof.context
   val change_check: theory -> theory
   val syntax_of: theory -> Syntax.syntax
+  val map_syn: (Syntax.syntax -> Syntax.syntax) -> theory -> theory
   val tsig_of: theory -> Type.tsig
   val classes_of: theory -> Sorts.algebra
   val all_classes: theory -> class list
@@ -438,6 +439,7 @@ fun gen_add_consts prep_typ ctxt raw_args thy =
         val T' = Logic.varifyT_global T;
       in ((b, T'), (Lexicon.mark_const c, T', mx), Const (c, T)) end;
     val args = map prep raw_args;
+    val _ = Syntax.check_new_mixfix ctxt (map #2 args);
   in
     thy
     |> map_consts (fold (Consts.declare (inherit_naming thy ctxt) o #1) args)

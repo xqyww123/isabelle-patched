@@ -413,7 +413,15 @@ val literal_fact = inner_syntax (group (fn () => "literal fact") (alt_string || 
 val is_terms = Scan.repeat1 ($$$ "is" |-- term);
 val is_props = Scan.repeat1 ($$$ "is" |-- prop);
 
-val propp = prop -- Scan.optional ($$$ "(" |-- !!! (is_props --| $$$ ")")) [];
+(*(structure) after a proposition: recorded in its input markup*)
+val structure_mark =
+  Scan.trace ($$$ "(" -- $$$ "structure" -- $$$ ")")
+    >> (Position.range_position o Token.range_of o #2);
+
+val propp =
+  (prop -- Scan.option structure_mark >> (fn (p, mark) =>
+    fold Syntax.add_structure_mark (the_list mark) p)) --
+  Scan.optional ($$$ "(" |-- !!! (is_props --| $$$ ")")) [];
 val termp = term -- Scan.optional ($$$ "(" |-- !!! (is_terms --| $$$ ")")) [];
 
 

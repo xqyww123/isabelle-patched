@@ -195,14 +195,16 @@ end;
 
 local
 
-fun gen_obtain prep_stmt prep_att that_binding raw_decls raw_fixes raw_prems raw_concls state =
+fun gen_obtain prep_stmt take_structure_vars prep_att that_binding raw_decls raw_fixes raw_prems
+    raw_concls state =
   let
     val _ = Proof.assert_forward_or_chain state;
 
     val ((_, thesis), thesis_ctxt) = obtain_thesis (Proof.context_of state);
 
-    val ({vars, propss, binds, result_binds, ...}, params_ctxt) =
-      prep_stmt (raw_decls @ raw_fixes) (raw_prems @ map #2 raw_concls) thesis_ctxt;
+    val (raw_decls', decl_vars) = take_structure_vars (Proof.context_of state) raw_decls;
+    val ({vars, propss, binds, result_binds, marks, ...}, params_ctxt) =
+      prep_stmt (raw_decls' @ raw_fixes) (raw_prems @ map #2 raw_concls) thesis_ctxt;
     val (decls, fixes) = chop (length raw_decls) vars ||> map #2;
     val (premss, conclss) = chop (length raw_prems) propss;
     val propss' = (map o map) (Logic.close_prop fixes (flat premss)) conclss;
@@ -222,6 +224,7 @@ fun gen_obtain prep_stmt prep_att that_binding raw_decls raw_fixes raw_prems raw
         |> Proof.fix (map #1 decls)
         |> Proof.map_context (fold (Variable.bind_term o apsnd (Logic.close_term fixes)) binds)
         |> Proof.assm (obtain_export params_ctxt rule cparams) [] [] asms
+        |> Proof.map_context (Proof_Context.add_command_marks decl_vars (map #2 fixes) marks)
       end;
   in
     state
@@ -235,8 +238,9 @@ fun gen_obtain prep_stmt prep_att that_binding raw_decls raw_fixes raw_prems raw
 
 in
 
-val obtain = gen_obtain Proof_Context.cert_stmt (K I);
-val obtain_cmd = gen_obtain Proof_Context.read_stmt Attrib.attribute_cmd;
+val obtain = gen_obtain Proof_Context.cert_stmt (K (rpair [])) (K I);
+val obtain_cmd =
+  gen_obtain Proof_Context.read_stmt Proof_Context.take_structure_vars Attrib.attribute_cmd;
 
 end;
 

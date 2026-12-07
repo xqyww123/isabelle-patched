@@ -122,9 +122,35 @@ sig
   val maybe_bind_term: indexname * term option -> Proof.context -> Proof.context
   val bind_term: indexname * term -> Proof.context -> Proof.context
   val cert_propp: Proof.context -> (term * term list) list list ->
-    (term list list * (indexname * term) list)
+    (term list list * (indexname * term) list * (term * Position.T) list)
   val read_propp: Proof.context -> (string * string list) list list ->
-    (term list list * (indexname * term) list)
+    (term list list * (indexname * term) list * (term * Position.T) list)
+  type mark = {term: term, pos: Position.T, consts: Consts.T, type_space: Name_Space.T}
+  val marks_of: Proof.context -> {block: mark list, outer: mark list, statement: mark list}
+  val add_marks: (term * Position.T) list -> Proof.context -> Proof.context
+  val merge_marks: Proof.context -> Proof.context
+  val add_statement_marks: (term * Position.T) list -> Proof.context -> Proof.context
+  val marks_refused: Proof.context -> bool
+  val refuse_marks: Proof.context -> Proof.context
+  val implicit_structureN: string
+  val implicit_structure_scopeN: string
+  val implicit_structure_annotationN: string
+  val structure_mark: Position.T -> term -> term
+  val parsed_marks: term list -> (term * Position.T) list
+  structure Implicit_Structure_Type: HOOKS
+    where type arg = Proof.context * typ and type state = bool
+  val structure_text: string -> Position.T -> string
+  val read_structure_mark: Proof.context -> string * string option -> term * Position.T
+  val mark_proposition: Proof.context -> Position.T -> string -> term -> term
+  val take_structure_vars: Proof.context -> (binding * string option * mixfix) list ->
+    (binding * string option * mixfix) list * (string * (typ * Position.T)) list
+  val structure_var_mark: Proof.context -> string * (typ * Position.T) -> term
+  val add_command_marks: (string * (typ * Position.T)) list -> term list ->
+    (term * Position.T) list -> Proof.context -> Proof.context
+  val bracket_of: Proof.context -> mark list
+  val read_bracket: (string * string option) list -> Proof.context -> Proof.context
+  val restore_bracket: Proof.context -> Proof.context -> Proof.context
+  val bracket_term: Proof.context -> term -> term
   val fact_tac: Proof.context -> thm list -> int -> tactic
   val some_fact_tac: Proof.context -> int -> tactic
   val lookup_fact: Proof.context -> string -> {dynamic: bool, thms: thm list} option
@@ -180,6 +206,7 @@ sig
   val generic_translations: bool -> Ast.ast Syntax.trrule list -> Context.generic -> Context.generic
   val type_notation: bool -> Syntax.mode -> (typ * mixfix) list -> Proof.context -> Proof.context
   val notation: bool -> Syntax.mode -> (term * mixfix) list -> Proof.context -> Proof.context
+  val check_new_notation: Proof.context -> (term * mixfix) list -> unit
   val generic_type_notation: bool -> Syntax.mode -> (typ * mixfix) list -> morphism ->
     Context.generic -> Context.generic
   val generic_notation: bool -> Syntax.mode -> (term * mixfix) list -> morphism ->
@@ -196,7 +223,8 @@ sig
    {vars: ((binding * typ option * mixfix) * (string * term)) list,
     propss: term list list,
     binds: (indexname * term) list,
-    result_binds: (indexname * term) list}
+    result_binds: (indexname * term) list,
+    marks: (term * Position.T) list}
   val cert_stmt: (binding * typ option * mixfix) list -> (term * term list) list list ->
     Proof.context -> stmt * Proof.context
   val read_stmt: (binding * string option * mixfix) list -> (string * string list) list list ->
@@ -207,7 +235,8 @@ sig
     shows: term list list,
     result_binds: (indexname * term option) list,
     text: term,
-    result_text: term}
+    result_text: term,
+    marks: (term * Position.T) list}
   val cert_statement: (binding * typ option * mixfix) list ->
     (term * term list) list list -> (term * term list) list list -> Proof.context ->
     statement * Proof.context
@@ -1054,20 +1083,193 @@ local
 
 fun prep_propp prep_props ctxt raw_args =
   let
-    val props = prep_props ctxt (maps (map fst) raw_args);
+    val (props, marks) = prep_props ctxt (maps (map fst) raw_args);
     val props_ctxt = fold Variable.declare_term props ctxt;
-    val patss = maps (map (prep_props (set_mode mode_pattern props_ctxt) o snd)) raw_args;
+    val patss = maps (map (#1 o prep_props (set_mode mode_pattern props_ctxt) o snd)) raw_args;
 
     val propps = unflat raw_args (props ~~ patss);
     val binds = (maps o maps) (simult_matches props_ctxt) propps;
-  in (map (map fst) propps, binds) end;
+  in (map (map fst) propps, binds, marks) end;
+
+(*the propositions, and the marks that govern the whole statement*)
+fun read_props_marks ctxt =
+  grouped 10 Par_List.map_independent (Syntax.parse_prop ctxt) #>
+  map (Type.constraint propT) #> Syntax.check_terms_marks ctxt;
 
 in
 
-val cert_propp = prep_propp (map o cert_prop);
-val read_propp = prep_propp Syntax.read_props;
+val cert_propp = prep_propp (fn ctxt => rpair [] o map (cert_prop ctxt));
+val read_propp = prep_propp read_props_marks;
 
 end;
+
+
+
+(** marks of implicit structures **)
+
+(*a mark is a term with the position of the mark: its structure as written, or its proposition*)
+
+(* the slot *)
+
+(*a stored mark, with the constants and the type names of the context where it took effect;
+  its term is checked in the block and outer parts of the slot, parsed in the statement part
+  and in the bracket of a command*)
+type mark = {term: term, pos: Position.T, consts: Consts.T, type_space: Name_Space.T};
+
+fun stored_marks ctxt : (term * Position.T) list -> mark list =
+  map (fn (t, pos) =>
+    {term = t, pos = pos, consts = consts_of ctxt, type_space = type_space ctxt});
+
+(*the marks that govern the whole statement: of the current proof block, in writing order; of
+  the outer statements and blocks, inner first; and of the statement being read, its head so far*)
+structure Marks = Proof_Data
+(
+  type T = {block: mark list, outer: mark list, statement: mark list};
+  fun init _ = {block = [], outer = [], statement = []};
+);
+
+val marks_of = Marks.get;
+
+fun add_marks marks ctxt = ctxt |> Marks.map (fn {block, outer, statement} =>
+  {block = block @ stored_marks ctxt marks, outer = outer, statement = statement});
+
+val merge_marks = Marks.map (fn {block, outer, statement} =>
+  {block = [], outer = block @ outer, statement = statement});
+
+fun add_statement_marks marks ctxt = ctxt |> Marks.map (fn {block, outer, statement} =>
+  {block = block, outer = outer, statement = statement @ stored_marks ctxt marks});
+
+(*a reading that does not accept marks that govern the whole statement: a term check refuses
+  them; variables keep their (structure)*)
+structure Marks_Refused = Proof_Data (type T = bool fun init _ = false);
+
+val marks_refused = Marks_Refused.get;
+val refuse_marks = Marks_Refused.put true;
+
+
+(* making marks *)
+
+val implicit_structureN = "Pure.implicit_structure";
+val implicit_structure_scopeN = "Pure.implicit_structure_scope";
+val implicit_structure_annotationN = "Pure.implicit_structure_annotation";
+
+(*a mark constant with the position of the mark on its head*)
+fun mark_head pos c =
+  Type.constraint (TFree (Term_Position.encode_syntax [pos], dummyS)) (Const (c, dummyT));
+
+fun structure_mark pos t = mark_head pos implicit_structureN $ t;
+
+(*marks around parsed terms outside any binder, in writing order*)
+fun parsed_marks ts =
+  let
+    fun head_positions (Const ("_type_constraint_", Type ("fun", [T, _])) $ t) =
+          Option.map (append (Term_Position.decode_positionT T)) (head_positions t)
+      | head_positions (Const (c, _)) = if c = implicit_structureN then SOME [] else NONE
+      | head_positions _ = NONE;
+    fun marks (u $ t) =
+          (case head_positions u of
+            SOME ps =>
+              cons (t, (case ps of {pos, ...} :: _ => pos | [] => Position.none)) #> marks t
+          | NONE => marks u #> marks t)
+      | marks _ = I;
+  in rev (fold marks ts []) end;
+
+(*whether a written type -- parsed, not checked -- is the type of an implicit structure*)
+structure Implicit_Structure_Type = Hooks(type arg = Proof.context * typ type state = bool);
+
+fun implicit_structure_type ctxt T =
+  Implicit_Structure_Type.invoke (Context.Proof ctxt) (ctxt, T) false;
+
+(*a mark written in text is refused while no hook knows types of implicit structures, i.e. where
+  the package of implicit structures is not loaded*)
+fun check_written_mark ctxt msg =
+  if Implicit_Structure_Type.is_empty (Context.Proof ctxt) then error (msg ()) else ();
+
+(*the start of the messages about a written structure*)
+fun structure_text raw_t pos =
+  "The structure " ^ quote (Input.string_of (Syntax.read_input raw_t)) ^ Position.here pos;
+
+(*"t" :: "T": the structure under its type, with the position of the structure*)
+fun read_structure_mark ctxt (raw_t, raw_T) =
+  let
+    val pos = Syntax.read_input_pos raw_t;
+    val T = Option.map (Syntax.parse_typ ctxt) raw_T;
+    val _ =
+      check_written_mark ctxt (fn () =>
+        structure_text raw_t pos ^
+        (case T of
+          SOME U =>
+            if U = dummyT then " must be annotated with a concept type"
+            else
+              " must have a concept type, but its type is " ^
+              quote (Syntax.string_of_typ ctxt U)
+        | NONE => " must be annotated with a concept type"));
+  in (fold Type.constraint (the_list T) (Syntax.parse_term ctxt raw_t), pos) end;
+
+(*a parsed proposition with (structure) after it, read as if the mark were written inside the
+  judgment*)
+fun mark_proposition ctxt pos text =
+  let
+    val _ =
+      check_written_mark ctxt (fn () =>
+        "The proposition " ^ quote text ^ " marked with " ^ quote "(structure)" ^
+        Position.here pos ^ " must be a concept fact");
+    val judgment = try Object_Logic.judgment_name ctxt;
+    fun mark (t as (j as Const (c, _)) $ u) =
+          if SOME c = judgment then j $ structure_mark pos u else structure_mark pos t
+      | mark t = structure_mark pos t;
+  in mark end;
+
+(*variables whose written type is the type of an implicit structure give marks instead of their
+  (structure): the variables without it, and the name, parsed type and position of each mark*)
+fun take_structure_vars ctxt vars =
+  let
+    fun take_var (var as (b, SOME raw_T, Structure range)) =
+          let val T = Syntax.parse_typ ctxt raw_T in
+            if implicit_structure_type ctxt T then
+              ((b, SOME raw_T, NoSyn), [(Binding.name_of b, (T, Position.range_position range))])
+            else (var, [])
+          end
+      | take_var var = (var, []);
+  in
+    if marks_refused ctxt orelse Implicit_Structure_Type.is_empty (Context.Proof ctxt)
+    then (vars, [])
+    else split_list (map take_var vars) ||> flat
+  end;
+
+(*the mark of a fixed variable*)
+fun structure_var_mark ctxt (x, (T, pos)) =
+  structure_mark pos (Type.constraint T (Free (the (Variable.lookup_fixed ctxt x), dummyT)));
+
+(*the marks that fix, assume, presume, obtain and define leave for the proof text after them:
+  of their variables, checked; then of their statement, without those on its parameters, which
+  do not exist after it*)
+fun add_command_marks vars params marks ctxt =
+  let
+    val var_marks =
+      if null vars then []
+      else #2 (Syntax.check_terms_marks ctxt (map (structure_var_mark ctxt) vars));
+    val stmt_marks = filter_out (Term.exists_subterm (member (op aconv) params) o #1) marks;
+  in add_marks (var_marks @ stmt_marks) ctxt end;
+
+
+(* the bracket of a command *)
+
+(*the marks written in "(structure ...)" after a command, read in its context: around every
+  term that the command parses, the first outermost*)
+structure Bracket = Proof_Data (type T = mark list fun init _ = []);
+
+val bracket_of = Bracket.get;
+
+fun read_bracket raw_marks ctxt =
+  let val ctxt' = Bracket.put [] ctxt
+  in Bracket.put (stored_marks ctxt' (map (read_structure_mark ctxt') raw_marks)) ctxt' end;
+
+val restore_bracket = Bracket.put o Bracket.get;
+
+fun bracket_term ctxt t =
+  fold_rev (fn {term, pos, ...}: mark => fn u => mark_head pos implicit_structure_scopeN $ u $ term)
+    (Bracket.get ctxt) t;
 
 
 
@@ -1301,6 +1503,7 @@ fun prep_var prep_typ internal (b, raw_T, mx) ctxt =
       else Type.no_tvars T handle TYPE (msg, _, _) => error msg;
     val opt_T = Option.map (cond_tvars o prep_typ ctxt) raw_T;
     val (T, ctxt') = ctxt |> declare_var (x, opt_T, mx);
+    val _ = if internal then () else Syntax.check_new_mixfix ctxt [(x, T, mx)];
     val mx' = if Mixfix.is_empty mx then mx else check_mixfix ctxt' (b, T, mx);
   in ((b, SOME T, mx'), ctxt') end;
 
@@ -1377,6 +1580,9 @@ in
 
 val type_notation = gen_notation (K type_syntax);
 val notation = gen_notation const_syntax;
+
+fun check_new_notation ctxt args =
+  Syntax.check_new_mixfix ctxt (map #2 (map_filter (const_syntax ctxt) args));
 
 fun generic_type_notation add mode args phi =
   let
@@ -1468,7 +1674,7 @@ local
 
 fun gen_assms prep_propp exp args ctxt =
   let
-    val (propss, binds) = prep_propp ctxt (map snd args);
+    val (propss, binds, _) = prep_propp ctxt (map snd args);
     val props = flat propss;
   in
     ctxt
@@ -1573,7 +1779,8 @@ type stmt =
  {vars: ((binding * typ option * mixfix) * (string * term)) list,
   propss: term list list,
   binds: (indexname * term) list,
-  result_binds: (indexname * term) list};
+  result_binds: (indexname * term) list,
+  marks: (term * Position.T) list};
 
 type statement =
  {fixes: (string * term) list,
@@ -1581,7 +1788,8 @@ type statement =
   shows: term list list,
   result_binds: (indexname * term option) list,
   text: term,
-  result_text: term};
+  result_text: term,
+  marks: (term * Position.T) list};
 
 local
 
@@ -1599,7 +1807,7 @@ fun prep_stmt prep_var prep_propp raw_vars raw_propps ctxt =
     val xs = map (Variable.check_name o #1) vars;
     val (xs', fixes_ctxt) = add_fixes vars vars_ctxt;
 
-    val (propss, binds) = prep_propp fixes_ctxt raw_propps;
+    val (propss, binds, marks) = prep_propp fixes_ctxt raw_propps;
     val (ps, params_ctxt) = fixes_ctxt
       |> (fold o fold) Variable.declare_term propss
       |> fold_map inferred_param xs';
@@ -1613,16 +1821,17 @@ fun prep_stmt prep_var prep_propp raw_vars raw_propps ctxt =
 
     val _ = Variable.warn_extra_tfrees fixes_ctxt params_ctxt;
     val result : stmt =
-      {vars = vars' ~~ params, propss = propss, binds = binds, result_binds = binds'};
+      {vars = vars' ~~ params, propss = propss, binds = binds, result_binds = binds',
+        marks = marks};
   in (result, params_ctxt) end;
 
 fun prep_statement prep_var prep_propp raw_fixes raw_assumes raw_shows ctxt =
   let
-    val ((fixes, (assumes, shows), binds), ctxt') = ctxt
+    val ((fixes, (assumes, shows), binds, marks), ctxt') = ctxt
       |> prep_stmt prep_var prep_propp raw_fixes (raw_assumes @ raw_shows)
-      |-> (fn {vars, propss, binds, ...} =>
+      |-> (fn {vars, propss, binds, marks, ...} =>
         fold Variable.bind_term binds #>
-        pair (map #2 vars, chop (length raw_assumes) propss, binds));
+        pair (map #2 vars, chop (length raw_assumes) propss, binds, marks));
     val binds' =
       (Auto_Bind.facts ctxt' (flat shows) @
         (case try List.last (flat shows) of
@@ -1639,7 +1848,8 @@ fun prep_statement prep_var prep_propp raw_fixes raw_assumes raw_shows ctxt =
       shows = shows,
       result_binds = binds',
       text = text,
-      result_text = text'};
+      result_text = text',
+      marks = marks};
   in (result, ctxt') end;
 
 in

@@ -615,7 +615,8 @@ fun read_arg (c, mx) ctxt =
 
 fun gen_write prep_arg mode args =
   assert_forward
-  #> map_context (fold_map prep_arg args #-> Proof_Context.notation true mode)
+  #> map_context (fold_map prep_arg args #-> (fn args' => fn ctxt =>
+      (Proof_Context.check_new_notation ctxt args'; Proof_Context.notation true mode args' ctxt)))
   #> reset_facts;
 
 in
@@ -630,15 +631,19 @@ end;
 
 local
 
-fun gen_fix add_fixes raw_fixes =
+fun gen_fix add_fixes take_structure_vars raw_fixes =
   assert_forward
-  #> map_context (snd o add_fixes raw_fixes)
+  #> map_context (fn ctxt =>
+    let
+      val (raw_fixes', vars) = take_structure_vars ctxt raw_fixes;
+      val ctxt' = #2 (add_fixes raw_fixes' ctxt);
+    in Proof_Context.add_command_marks vars [] [] ctxt' end)
   #> reset_facts;
 
 in
 
-val fix = gen_fix Proof_Context.add_fixes;
-val fix_cmd = gen_fix Proof_Context.add_fixes_cmd;
+val fix = gen_fix Proof_Context.add_fixes (K (rpair []));
+val fix_cmd = gen_fix Proof_Context.add_fixes_cmd Proof_Context.take_structure_vars;
 
 end;
 
@@ -652,8 +657,8 @@ fun gen_assume prep_statement prep_att export raw_fixes raw_prems raw_concls sta
     val ctxt = context_of state;
 
     val bindings = map (apsnd (map (prep_att ctxt)) o fst) raw_concls;
-    val {fixes = params, assumes = prems_propss, shows = concl_propss, result_binds, text, ...} =
-      #1 (prep_statement raw_fixes raw_prems (map snd raw_concls) ctxt);
+    val {fixes = params, assumes = prems_propss, shows = concl_propss, result_binds, text, marks,
+        ...} = #1 (prep_statement raw_fixes raw_prems (map snd raw_concls) ctxt);
     val propss = (map o map) (Logic.close_prop params (flat prems_propss)) concl_propss;
   in
     state
@@ -664,7 +669,8 @@ fun gen_assume prep_statement prep_att export raw_fixes raw_prems raw_concls sta
       |> fold Variable.maybe_bind_term result_binds
       |> fold_burrow (Assumption.add_assms export o map (Thm.cterm_of ctxt)) propss
       |-> (fn premss =>
-        Proof_Context.note_thmss "" (bindings ~~ (map o map) (fn th => ([th], [])) premss)))
+        Proof_Context.note_thmss "" (bindings ~~ (map o map) (fn th => ([th], [])) premss))
+      ||> Proof_Context.add_command_marks [] (map #2 params) marks)
     |> these_factss [] |> #2
   end;
 
@@ -813,14 +819,15 @@ end;
 
 local
 
-fun gen_define prep_stmt prep_att raw_decls raw_fixes raw_defs state =
+fun gen_define prep_stmt take_structure_vars prep_att raw_decls raw_fixes raw_defs state =
   let
     val _ = assert_forward state;
     val ctxt = context_of state;
 
     (*vars*)
-    val ({vars, propss, result_binds, ...}, vars_ctxt) =
-      prep_stmt (raw_decls @ raw_fixes) (map snd raw_defs) ctxt;
+    val (raw_decls', decl_vars) = take_structure_vars ctxt raw_decls;
+    val ({vars, propss, result_binds, marks, ...}, vars_ctxt) =
+      prep_stmt (raw_decls' @ raw_fixes) (map snd raw_defs) ctxt;
     val (decls, fixes) = chop (length raw_decls) vars;
     val show_term = Syntax.string_of_term vars_ctxt;
 
@@ -854,13 +861,15 @@ fun gen_define prep_stmt prep_att raw_decls raw_fixes raw_defs state =
   in
     state
     |> map_context (K defs_ctxt #> fold Variable.bind_term result_binds)
+    |> map_context (Proof_Context.add_command_marks decl_vars (map (#2 o #2) fixes) marks)
     |> note_thmss notes
   end;
 
 in
 
-val define = gen_define Proof_Context.cert_stmt (K I);
-val define_cmd = gen_define Proof_Context.read_stmt Attrib.attribute_cmd;
+val define = gen_define Proof_Context.cert_stmt (K (rpair [])) (K I);
+val define_cmd =
+  gen_define Proof_Context.read_stmt Proof_Context.take_structure_vars Attrib.attribute_cmd;
 
 end;
 
@@ -1036,7 +1045,8 @@ fun generic_goal kind before_qed after_qed goal_ctxt goal_propss result_binds st
       (K goal_ctxt
         #> init_context
         #> Variable.set_body true
-        #> Proof_Context.auto_bind_goal goal_props)
+        #> Proof_Context.auto_bind_goal goal_props
+        #> Proof_Context.merge_marks)
     |> set_goal (make_goal (statement, [], Goal.init goal, before_qed, after_qed'))
     |> chaining ? (`the_facts #-> using_facts)
     |> reset_facts
@@ -1072,7 +1082,7 @@ fun local_goal print_results prep_statement prep_att strict_asm
 
     (*params*)
     val ({fixes = params, assumes = assumes_propss, shows = shows_propss,
-          result_binds, result_text, text}, params_ctxt) = ctxt
+          result_binds, result_text, text, marks}, params_ctxt) = ctxt
       |> prep_statement raw_fixes (map snd raw_assumes) (map snd raw_shows);
 
     (*prems*)
@@ -1091,6 +1101,7 @@ fun local_goal print_results prep_statement prep_att strict_asm
                   ((Binding.name Auto_Bind.thatN, []), [(prems, [])]))
               |> (snd o Proof_Context.note_thmss ""
                   (assumes_bindings ~~ map (map (fn th => ([th], []))) premss))
+              |> Proof_Context.add_marks marks
           in (prems, ctxt'') end);
 
     (*result*)
@@ -1128,11 +1139,12 @@ fun local_qed arg =
 
 fun global_goal prep_propp before_qed after_qed propp ctxt =
   let
-    val (propss, binds) =
+    val (propss, binds, marks) =
       prep_propp (Proof_Context.set_mode Proof_Context.mode_schematic ctxt) propp;
     val goal_ctxt = ctxt
       |> (fold o fold) Proof_Context.augment propss
-      |> fold Variable.bind_term binds;
+      |> fold Variable.bind_term binds
+      |> Proof_Context.add_marks marks;
     (*undo init: the naming and inner statement mode*)
     fun after_qed' (result_ctxt, results) ctxt' = ctxt'
       |> Proof_Context.restore_naming ctxt

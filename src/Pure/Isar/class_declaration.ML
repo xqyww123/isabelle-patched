@@ -175,6 +175,7 @@ fun prep_class_elems prep_decl ctxt sups raw_elems =
     val ((raw_supparams, _, raw_inferred_elems, _), _) =
       ctxt
       |> Context.proof_map (Syntax_Phases.term_check 0 "unify_params" (K unify_params))
+      |> Proof_Context.refuse_marks
       |> prep_decl raw_supexpr init_class_body raw_elems;
     fun filter_element (Element.Fixes []) = NONE
       | filter_element (e as Element.Fixes _) = SOME e
@@ -187,7 +188,8 @@ fun prep_class_elems prep_decl ctxt sups raw_elems =
       | filter_element (Element.Notes _) =
           error ("\"notes\" element not allowed in class specification.")
       | filter_element (Element.Lazy_Notes _) =
-          error ("\"notes\" element not allowed in class specification.");
+          error ("\"notes\" element not allowed in class specification.")
+      | filter_element (Element.Structures _) = NONE;
     val inferred_elems = map_filter filter_element raw_inferred_elems;
     fun fold_element_types f (Element.Fixes fxs) = fold (fn (_, SOME T, _) => f T) fxs
       | fold_element_types f (Element.Constrains cnstrs) = fold (f o snd) cnstrs

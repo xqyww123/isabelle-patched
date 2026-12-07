@@ -7,14 +7,23 @@ of parse/unparse operations.
 
 signature SYNTAX_PHASES =
 sig
+  val markup_const: Proof.context -> string -> Markup.T list
   val markup_free: Proof.context -> string -> Markup.T list
   val reports_of_scope: Position.T list -> Position.report list
   val decode_sort: term -> sort
   val decode_typ: term -> typ
+  structure Head_Position: HOOKS
+    where type arg = Proof.context * string and type state = bool
+  structure Decode_Free: HOOKS
+    where type arg = Proof.context * (string * Position.T list) and type state = term
   val decode_term: Proof.context ->
     Position.report_text list * term Exn.result -> Position.report_text list * term Exn.result
   val term_of_typ: Proof.context -> typ -> term
   val print_checks: Proof.context -> unit
+  val check_positions: Proof.context -> typ -> Term_Position.T list
+  val marks_term_check: int -> string ->
+    (term list -> Proof.context -> term list * Proof.context) ->
+    Context.generic -> Context.generic
   val typ_check: int -> string -> (Proof.context -> typ list -> typ list) ->
     Context.generic -> Context.generic
   val term_check: int -> string -> (Proof.context -> term list -> term list) ->
@@ -148,6 +157,12 @@ fun decode_typ tm =
 
 (* parsetree_to_ast *)
 
+(*whether the head of a syntax constant carries the positions of its delimiters, as the head of
+  a marked constant does: its parse translation then gets them as its first argument*)
+structure Head_Position = Hooks(type arg = Proof.context * string type state = bool);
+
+fun head_position ctxt a = Head_Position.invoke (Context.Proof ctxt) (ctxt, a) false;
+
 fun parsetree_literals (Parser.Markup (_, ts)) = maps parsetree_literals ts
   | parsetree_literals (Parser.Node _) = []
   | parsetree_literals (Parser.Tip tok) =
@@ -222,6 +237,7 @@ fun parsetree_to_ast ctxt trf parsetree =
             val args = maps asts_of pts;
             fun head () =
               if not (null ps) andalso (Lexicon.is_fixed a orelse Lexicon.is_const a)
+                orelse head_position ctxt a
               then Ast.constrain (Ast.Constant a) (ast_of_pos ps)
               else Ast.Constant a;
             val _ = List.app (fn pos => report pos markup_cache a) ps;
@@ -250,13 +266,24 @@ fun ast_to_term ctxt trf =
         NONE => Term.list_comb (Syntax.const a, args)
       | SOME f => f ctxt args);
 
-    fun term_of (Ast.Constant a) = trans a []
-      | term_of (Ast.Variable x) = Lexicon.read_var x
-      | term_of (Ast.Appl (Ast.Constant a :: (asts as _ :: _))) =
-          trans a (map term_of asts)
-      | term_of (Ast.Appl (ast :: (asts as _ :: _))) =
-          Term.list_comb (term_of ast, map term_of asts)
-      | term_of (ast as Ast.Appl _) = raise Ast.AST ("ast_to_term: malformed ast", [ast]);
+    (*a constant head, with what its translation gets first if it carries its positions: these,
+      or the empty position where an ast translation or a rule has stripped them*)
+    val no_position = Lexicon.read_var (Term_Position.encode []);
+    fun const_head (Ast.Constant a) = SOME (a, if head_position ctxt a then [no_position] else [])
+      | const_head (Ast.Appl [Ast.Constant "_constrain", Ast.Constant a, Ast.Variable x]) =
+          if Term_Position.detect x andalso head_position ctxt a
+          then SOME (a, [Lexicon.read_var x]) else NONE
+      | const_head _ = NONE;
+
+    fun term_of (Ast.Variable x) = Lexicon.read_var x
+      | term_of ast =
+          (case (const_head ast, ast) of
+            (SOME (a, ps), _) => trans a ps
+          | (NONE, Ast.Appl (head :: (asts as _ :: _))) =>
+              (case const_head head of
+                SOME (a, ps) => trans a (ps @ map term_of asts)
+              | NONE => Term.list_comb (term_of head, map term_of asts))
+          | _ => raise Ast.AST ("ast_to_term: malformed ast", [ast]));
   in term_of end;
 
 
@@ -265,6 +292,11 @@ fun ast_to_term ctxt trf =
 fun decode_const ctxt (c, ps) =
   Proof_Context.check_const {proper = true, strict = false} ctxt (c, ps)
   |>> dest_Const_name;
+
+(*how a free identifier is read, before the lookup of variables and constants: a hook that
+  takes it over raises Success with the term*)
+structure Decode_Free =
+  Hooks(type arg = Proof.context * (string * Position.T list) type state = term);
 
 fun decode_term ctxt =
   let
@@ -301,16 +333,19 @@ fun decode_term ctxt =
                       | NONE =>
                           let val c = #1 (decode_const ctxt (a, []))
                           in report ps markup_const_cache c; Const (c, T) end))
-              | decode ps _ _ (Free (a, T)) =
+              | decode ps _ _ (tm as Free (a, T)) =
                   ((Name.reject_internal (a, map #pos ps) handle ERROR msg =>
                       error (msg ^ Proof_Context.consts_completion_message ctxt (a, map #pos ps)));
-                    (case Proof_Context.lookup_free ctxt a of
-                      SOME x => (report ps markup_free_cache x; Free (x, T))
-                    | NONE =>
-                        let
-                          val (c, rs) = decode_const ctxt (a, map #pos ps);
-                          val _ = append_reports rs;
-                        in Const (c, T) end))
+                    Decode_Free.invoke_until_success (Context.Proof ctxt)
+                      (fn (_, (a', _)) => fn _ =>
+                        (case Proof_Context.lookup_free ctxt a' of
+                          SOME x => (report ps markup_free_cache x; Free (x, T))
+                        | NONE =>
+                            let
+                              val (c, rs) = decode_const ctxt (a', map #pos ps);
+                              val _ = append_reports rs;
+                            in Const (c, T) end))
+                      (ctxt, (a, map #pos ps)) tm)
               | decode ps _ _ (Var (xi, T)) = (report ps markup_var xi; Var (xi, T))
               | decode ps _ bs (t as Bound i) =
                   (case try (nth bs) i of
@@ -401,13 +436,22 @@ fun parse_typ ctxt =
       |> decode_typ
       handle ERROR msg => parse_failed ctxt pos msg "type");
 
-fun parse_term is_prop ctxt =
+fun parse_term is_prop ctxt str =
   let
     val (markup, kind, root, constrain) =
       if is_prop
       then (Markup.language_prop, "prop", "prop", Type.constraint propT)
       else (Markup.language_term, "term", Config.get ctxt Syntax.root, I);
     val decode = constrain o Term_XML.Decode.term (Proof_Context.consts_of ctxt);
+
+    (*the marks around the text: (structure) after it, the bracket of the command; each parse
+      tree is checked with them*)
+    val mark =
+      (case Syntax.structure_mark_of str of
+        NONE => I
+      | SOME pos =>
+          Proof_Context.mark_proposition ctxt pos (Input.string_of (Syntax.read_input str)))
+      #> Proof_Context.bracket_term ctxt;
   in
     Syntax.parse_input ctxt decode markup
       (fn (syms, pos) =>
@@ -420,7 +464,7 @@ fun parse_term is_prop ctxt =
 
           (*brute-force disambiguation via type-inference*)
           fun check t =
-            (Syntax.check_term (Proof_Context.allow_dummies ctxt) (constrain t); Exn.Res t)
+            (Syntax.check_term (Proof_Context.allow_dummies ctxt) (constrain (mark t)); Exn.Res t)
               handle exn as ERROR _ => Exn.Exn exn;
 
           fun par_map xs = Par_List.map' {name = "Syntax_Phases.parse_term", sequential = false} xs;
@@ -443,7 +487,7 @@ fun parse_term is_prop ctxt =
                 (cat_lines (ambig_msgs @
                   ["Fortunately, only one parse tree is well-formed and type-correct,\n\
                    \but you may still want to disambiguate your grammar or your input."]))
-             else (); report_result ctxt pos [] results')
+             else (); mark (report_result ctxt pos [] results'))
           else
             report_result ctxt pos []
               [(reports', Exn.Exn (ERROR (cat_lines (ambig_msgs @
@@ -452,7 +496,7 @@ fun parse_term is_prop ctxt =
                    else " (" ^ string_of_int limit ^ " displayed)") ^ ":") ::
                   map (Pretty.string_of o Pretty.item o single o Syntax.pretty_term ctxt)
                     (take limit checked))))))]
-        end handle ERROR msg => parse_failed ctxt pos msg kind)
+        end handle ERROR msg => parse_failed ctxt pos msg kind) str
   end;
 
 
@@ -956,21 +1000,107 @@ end;
 
 local
 
+(*the positions of the terms under check, each with the inference parameter that has taken
+  its place: for term checks*)
+structure Positions = Proof_Data
+(
+  type T = (Term_Position.T * typ) list;
+  fun init _ = [];
+);
+
+(*the positions of the marks that govern the whole statement, in writing order: noted after the
+  term check that reads marks*)
+structure Mark_Positions = Proof_Data
+(
+  type T = Position.T list option;
+  fun init _ = NONE;
+);
+
 fun check_stage fs = perhaps_loop (perhaps_apply (map uncurry fs));
 fun check_all fs = perhaps_apply (map check_stage fs);
 
+(*the checked items and the last context of the check*)
 fun check which uncheck ctxt0 xs0 =
   let
     val funs = which (Checks.get (Context.Proof ctxt0))
       |> map_filter (fn ((i, u), fs) => if uncheck = u then SOME (i, map (snd o fst) fs) else NONE)
       |> Library.sort (int_ord o apply2 fst) |> map snd
       |> not uncheck ? map rev;
-  in #1 (perhaps (check_all funs) (xs0, ctxt0)) end;
+  in perhaps (check_all funs) (xs0, ctxt0) end;
 
-val apply_typ_check = check fst false;
+val apply_typ_check = #1 oo check fst false;
 val apply_term_check = check snd false;
-val apply_typ_uncheck = check fst true;
-val apply_term_uncheck = check snd true;
+val apply_typ_uncheck = #1 oo check fst true;
+val apply_term_uncheck = #1 oo check snd true;
+
+
+(* marks of implicit structures *)
+
+val implicit_structureN = Proof_Context.implicit_structureN;
+
+fun is_mark c =
+  c = implicit_structureN orelse
+  c = Proof_Context.implicit_structure_scopeN orelse
+  c = Proof_Context.implicit_structure_annotationN;
+
+(*the head of a mark under its type constraints, with the types of the constraints*)
+fun dest_mark_head (Const ("_type_constraint_", T) $ t) =
+      Option.map (apsnd (cons T)) (dest_mark_head t)
+  | dest_mark_head (t as Const (c, _)) = if is_mark c then SOME (t, []) else NONE
+  | dest_mark_head _ = NONE;
+
+fun dest_marked t =
+  let
+    fun dest u args =
+      (case dest_mark_head u of
+        SOME (h, Ts) => SOME (h, Ts, args)
+      | NONE => (case u of u1 $ u2 => dest u1 (u2 :: args) | _ => NONE));
+  in dest t [] end;
+
+(*the term without its marks, and in writing order -- function before argument, left to right --
+  the marks Pure.implicit_structure that govern the whole statement: whose structure has no
+  loose bound variable; with the types of the constraints on their heads*)
+fun strip_marks t =
+  (case dest_marked t of
+    SOME (Const (c, U), Ts, args) =>
+      let
+        val n = if c = implicit_structureN then 1 else 2;
+        (*a mark means its first argument*)
+        val meaning =
+          fold_rev (fn T => fn b => Abs ("x", T, b))
+            (take n (Term.binder_types U @ replicate n dummyT)) (Bound (n - 1));
+        val (args', mss) = split_list (map strip_marks args);
+        val m =
+          (case args' of
+            a :: _ =>
+              if c = implicit_structureN andalso not (Term.is_open a) then [(a, Ts)] else []
+          | [] => []);
+      in
+        (Term.list_comb (Term.betapplys (meaning, take n args'), drop n args'),
+          m @ flat (take 1 mss) @ flat (drop n mss))
+      end
+  | _ =>
+      (case t of
+        t1 $ t2 =>
+          let
+            val (t1', ms1) = strip_marks t1;
+            val (t2', ms2) = strip_marks t2;
+          in (t1' $ t2', ms1 @ ms2) end
+      | Abs (x, T, b) => let val (b', ms) = strip_marks b in (Abs (x, T, b'), ms) end
+      | _ => (t, [])));
+
+(*the exit of every term check: the term without its marks, and without an outermost \<And>
+  whose variable only marks used*)
+fun strip_term (Const ("Pure.all", T) $ Abs (x, U, b)) =
+      let val (b', ms) = strip_term b in
+        if Term.loose_bvar1 (b, 0) andalso not (Term.loose_bvar1 (b', 0))
+        then (Term.incr_boundvars ~1 b', ms)
+        else (Const ("Pure.all", T) $ Abs (x, U, b'), ms)
+      end
+  | strip_term t = strip_marks t;
+
+fun exit_marks t =
+  if Term.exists_Const (is_mark o #1) t then strip_term t else (t, []);
 
 in
 
@@ -984,15 +1114,15 @@ fun check_typs ctxt raw_tys =
     |> Term_Sharing.typs (Proof_Context.theory_of ctxt)
   end;
 
-fun check_terms ctxt raw_ts =
+fun check_terms_marks ctxt raw_ts =
   let
     val (sorting_report, raw_ts') = Proof_Context.prepare_sorts ctxt raw_ts;
     val (ts, ps) = Type_Infer_Context.prepare_positions ctxt raw_ts';
 
     val tys = map (Logic.mk_type o snd) ps;
-    val (ts', tys') = ts @ tys
-      |> apply_term_check ctxt
-      |> chop (length ts);
+    val (ts_tys', check_ctxt) =
+      apply_term_check (ctxt |> Positions.put ps |> Mark_Positions.put NONE) (ts @ tys);
+    val (ts', tys') = chop (length ts) ts_tys';
     val typing_report =
       fold2 (fn ({pos, ...}, _) => fn ty =>
         if Position.is_reported pos then
@@ -1003,9 +1133,36 @@ fun check_terms ctxt raw_ts =
     val _ =
       if Context_Position.reports_enabled ctxt
       then Output.report (sorting_report @ typing_report) else ();
-  in Term_Sharing.terms (Proof_Context.theory_of ctxt) ts' end;
+
+    val (ts'', marks) = split_list (map exit_marks ts') ||> maps (map #1);
+    val no_positions = map (K Position.none) marks;
+    val positions =
+      (case Mark_Positions.get check_ctxt of
+        SOME positions => if length positions = length marks then positions else no_positions
+      | NONE => no_positions);
+  in (Term_Sharing.terms (Proof_Context.theory_of ctxt) ts'', marks ~~ positions) end;
+
+fun check_terms ctxt = #1 o check_terms_marks ctxt;
 
 fun check_props ctxt = map (Type.constraint propT) #> check_terms ctxt;
+
+fun check_positions ctxt T =
+  map_filter (fn (pos, U) => if U = T then SOME pos else NONE) (Positions.get ctxt);
+
+(*the term check that reads marks: it runs once per check, and the positions of the marks that
+  remain in the terms it hands on are noted, in the context it hands on, for check_terms_marks*)
+fun marks_term_check stage name f =
+  term_check' stage name (fn ts => fn ctxt =>
+    if is_some (Mark_Positions.get ctxt) then NONE
+    else
+      let
+        val (ts', ctxt') = f ts ctxt;
+        fun position Ts =
+          (case maps (fn Type ("fun", [U, _]) => check_positions ctxt U | _ => []) Ts of
+            {pos, ...} :: _ => pos
+          | [] => Position.none);
+        val positions = maps (map (position o #2) o #2 o exit_marks) ts';
+      in SOME (ts', Mark_Positions.put (SOME positions) ctxt') end);
 
 val uncheck_typs = apply_typ_uncheck;
 val uncheck_terms = apply_term_uncheck;
@@ -1028,6 +1185,7 @@ val _ =
       unparse_term = unparse_term,
       check_typs = check_typs,
       check_terms = check_terms,
+      check_terms_marks = check_terms_marks,
       check_props = check_props,
       uncheck_typs = uncheck_typs,
       uncheck_terms = uncheck_terms});

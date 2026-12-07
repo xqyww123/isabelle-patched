@@ -52,6 +52,7 @@ fun context_begin_nested_cmd raw_includes raw_elems gthy =
   |> includes raw_includes
   |> Expression.read_declaration ([], []) I raw_elems
   |> (#4 o fst)
+  |> Proof_Context.merge_marks
   |> Local_Theory.begin_nested
   |> snd;
 
