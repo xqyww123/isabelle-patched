@@ -1780,8 +1780,8 @@ type sets =
  {root: unit Termtab.table option Unsynchronized.ref,
   props: int Termtab.table Unsynchronized.ref,
   next_prop: int Unsynchronized.ref,
-  numbers: int Intlisttab.table Unsynchronized.ref,     (*key: the sorted propositions*)
-  members: unit Inttab.table Inttab.table Unsynchronized.ref,
+  members: (unit Inttab.table * int) Inttab.table Unsynchronized.ref,   (*with their hash*)
+  numbers: int list Inttab.table Unsynchronized.ref,    (*key: the hash of the members*)
   next_set: int Unsynchronized.ref,
   steps: int Intlisttab.table Unsynchronized.ref,       (*key: a set, then new propositions*)
   subsets: bool Intpairtab.table Unsynchronized.ref,    (*memo: s1 is a subset of s2*)
@@ -1819,8 +1819,9 @@ fun new_cache () : cache =
    specific = Unsynchronized.ref Intpairtab.empty, kept = Unsynchronized.ref Kept_Tab.empty,
    sets =
     {root = Unsynchronized.ref NONE, props = Unsynchronized.ref Termtab.empty,
-     next_prop = Unsynchronized.ref 1, numbers = Unsynchronized.ref (Intlisttab.make [([], 0)]),
-     members = Unsynchronized.ref (Inttab.make [(0, Inttab.empty)]),
+     next_prop = Unsynchronized.ref 1,
+     members = Unsynchronized.ref (Inttab.make [(0, (Inttab.empty, 0))]),
+     numbers = Unsynchronized.ref (Inttab.make [(0, [0])]),
      next_set = Unsynchronized.ref 1, steps = Unsynchronized.ref Intlisttab.empty,
      subsets = Unsynchronized.ref Intpairtab.empty, last = Unsynchronized.ref NONE}};
 
@@ -1828,13 +1829,13 @@ fun new_cache () : cache =
 fun snapshot (cache: cache) =
   let
     val {conditions, normal_forms, members, reaches, entails, same, no_paths, rthms, specific,
-      kept, sets = {root, props, next_prop, numbers, members = set_members, next_set, steps,
+      kept, sets = {root, props, next_prop, members = set_members, numbers, next_set, steps,
       subsets, last}} = cache;
     fun keep r = let val x = ! r in fn () => r := x end;
     val restores =
       [keep conditions, keep normal_forms, keep members, keep reaches, keep entails, keep same,
        keep no_paths, keep rthms, keep specific, keep kept, keep root, keep props, keep next_prop,
-       keep numbers, keep set_members, keep next_set, keep steps, keep subsets, keep last];
+       keep set_members, keep numbers, keep next_set, keep steps, keep subsets, keep last];
   in fn () => List.app (fn restore => restore ()) restores end;
 
 type run =
@@ -2005,19 +2006,35 @@ fun under_hyps (m as Mark (skel, ext)) =
 
 (*the numbers of sets and propositions (B2.3)*)
 
-fun set_members (sets: sets) s = the (Inttab.lookup (! (#members sets)) s);
+fun set_entry (sets: sets) s = the (Inttab.lookup (! (#members sets)) s);
+fun set_members sets s = #1 (set_entry sets s);
 
-(*the number of the set of the propositions ps (numbers, sorted)*)
-fun set_number (sets: sets) ps =
-  (case Intlisttab.lookup (! (#numbers sets)) ps of
-    SOME s => s
-  | NONE =>
-      let val s = ! (#next_set sets) in
-        #next_set sets := s + 1;
-        #numbers sets := Intlisttab.update (ps, s) (! (#numbers sets));
-        #members sets := Inttab.update (s, Inttab.make_set ps) (! (#members sets));
-        s
-      end);
+(*the members with the proposition i, and their hash: the exclusive or of one value per member*)
+fun add_member i (entry as (ms, h)) =
+  if Inttab.defined ms i then entry
+  else
+    let val w = Word.fromInt i * 0wx5BD1E995 in
+      (Inttab.update (i, ()) ms,
+        Word.toInt (Word.xorb (Word.fromInt h, Word.xorb (w, Word.>> (w, 0w15)))))
+    end;
+
+(*the number of the set with these members and hash; members compared only on equal hashes*)
+fun set_number (sets: sets) (entry as (ms, h)) =
+  let
+    fun same s =
+      let val ms' = set_members sets s
+      in pointer_eq (ms', ms) orelse Inttab.keys ms' = Inttab.keys ms end;
+  in
+    (case find_first same (Inttab.lookup_list (! (#numbers sets)) h) of
+      SOME s => s
+    | NONE =>
+        let val s = ! (#next_set sets) in
+          #next_set sets := s + 1;
+          #members sets := Inttab.update (s, entry) (! (#members sets));
+          #numbers sets := Inttab.cons_list (h, s) (! (#numbers sets));
+          s
+        end)
+  end;
 
 fun prop_number (sets: sets) t =
   (case Termtab.lookup (! (#props sets)) t of
@@ -2040,7 +2057,9 @@ fun local_numbers (sets: sets) props =
 fun describe (sets: sets) prems =
   let
     fun compute () =
-      let val s = set_number sets (local_numbers sets (assumed_props_of prems))
+      let
+        val ps = local_numbers sets (assumed_props_of prems);
+        val s = set_number sets (fold add_member ps (Inttab.empty, 0));
       in #last sets := SOME (prems, s); s end;
   in
     (case ! (#last sets) of
@@ -2064,7 +2083,7 @@ fun set_here (run: run) ctxt =
   | NONE => describe (#sets (cache_of run)) (prems_of ctxt));
 
 (*ctxt, made from ctxt0 by adding the premises asms: its slot describes its set, the set of
-  ctxt0 with their propositions*)
+  ctxt0 with their propositions, made from the parent's members without copying them*)
 fun assume_set (run: run) ctxt0 asms ctxt =
   let
     val sets = #sets (cache_of run);
@@ -2077,10 +2096,7 @@ fun assume_set (run: run) ctxt0 asms ctxt =
           (case Intlisttab.lookup (! (#steps sets)) key of
             SOME s => s
           | NONE =>
-              let
-                val ps = Inttab.keys (fold (fn i => Inttab.update (i, ())) news
-                  (set_members sets parent));
-                val s = set_number sets ps;
+              let val s = set_number sets (fold add_member news (set_entry sets parent))
               in #steps sets := Intlisttab.update (key, s) (! (#steps sets)); s end)
         end;
   in Assumed_Set.put (SOME {run = #id run, prems = prems_of ctxt, set = set}) ctxt end;
@@ -4219,11 +4235,15 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
             val started = Unsynchronized.ref [Thm.term_of t0];
             val repeated = Unsynchronized.ref false;
             val weaken = Unsynchronized.ref false;
+            (*the node went on past its first application or descent: only then can its result
+              come back to t0*)
+            val went_on = Unsynchronized.ref false;
             (*a start at cur, refused at a term already started from; up to eta: the next
               application starts at the right side of its result, which can differ from the term
               chosen at by eta*)
             fun start cur =
               let val u = Thm.term_of cur; val u' = Envir.eta_contract u in
+                went_on := true;
                 if exists (fn v => v aconv u orelse Envir.eta_contract v aconv u') (! started)
                 then (repeated := true; false)
                 else (started := u :: ! started; true)
@@ -4269,6 +4289,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                 | SOME (thm', m') =>
                     let val r' = compose r (Eq (Thm.combination thm' (Thm.reflexive cr), plain))
                     in
+                      went_on := true;
                       tick run Simp_Stats.Reselections;
                       compose r'
                         (subc rel skel0 (Open (App (unkept m', List.last spine))) false ctxt
@@ -4310,7 +4331,8 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                   (case after_read_change {by_rule = false} of
                     Weaken => weakened_result ()
                   | Choose_Again =>
-                     (tick run Simp_Stats.Reselections;
+                     (went_on := true;
+                      tick run Simp_Stats.Reselections;
                       compose r' (subc rel skel0 (Open (form_of ctxt cur m)) false ctxt t1)))
                 else
                   (case entry_with_rules_at rel ext_tab h1 of
@@ -4329,7 +4351,8 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                   end);
           in
             (*an application that came back to t0 changed nothing (A5.2)*)
-            if not (is_same r) andalso Thm.term_of (rhs_of t0 r) aconv Thm.term_of t0
+            if ! went_on andalso not (is_same r) andalso
+              Thm.term_of (rhs_of t0 r) aconv Thm.term_of t0
             then same (mark_of r) else r
           end
 
@@ -4753,10 +4776,9 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
           end;
 
       in try_botc end;
-  in
-    traversal (Simp_Stats.get ctxt0)
-      (if active then install_root (force_cache cache) id ctxt0 else ctxt0)
-  end;
+    val stats = Simp_Stats.get ctxt0;
+    val _ = Simp_Stats.tick stats Simp_Stats.Simp_Calls;  (*rewrite_cterm is the only caller*)
+  in traversal stats (if active then install_root (force_cache cache) id ctxt0 else ctxt0) end;
 
 
 (* Meta-rewriting: rewrites t to u and returns the theorem t \<equiv> u *)
@@ -4787,7 +4809,6 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
     val _ =
       cond_tracing ctxt (fn () =>
         print_term ctxt "SIMPLIFIER INVOKED ON THE FOLLOWING TERM:" (Thm.term_of ct));
-    val _ = Simp_Stats.tick (Simp_Stats.get ctxt) Simp_Stats.Simp_Calls;
   in
     ct
     |> bottomc (mode, Option.map (Drule.flexflex_unique (SOME ctxt)) oo prover, maxidx) ctxt
