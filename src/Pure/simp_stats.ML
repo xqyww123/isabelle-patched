@@ -13,8 +13,8 @@ signature SIMP_STATS =
 sig
   datatype counter =
     Simp_Calls | Visits | Differences | Skips | Recorded_Skips |
-    Selections | Selection_Hits | Reselections | Candidates | Taken | Several_Taken |
-    Rounds | Applications | Passes | Instances | Combinations | Joins |
+    Selections | Selection_Hits | Reselections | Candidates | Attempts | Taken |
+    Applications | Instances | Combinations |
     Condition_Proofs | Condition_Failures | Condition_Cache_Hits |
     Refl_Trans_Proofs | Refl_Trans_Failures | Engine_Questions | Normal_Forms |
     Eq_Steps | Relation_Steps | Relation_Rule_Tries
@@ -32,8 +32,8 @@ struct
 
 datatype counter =
   Simp_Calls | Visits | Differences | Skips | Recorded_Skips |
-  Selections | Selection_Hits | Reselections | Candidates | Taken | Several_Taken |
-  Rounds | Applications | Passes | Instances | Combinations | Joins |
+  Selections | Selection_Hits | Reselections | Candidates | Attempts | Taken |
+  Applications | Instances | Combinations |
   Condition_Proofs | Condition_Failures | Condition_Cache_Hits |
   Refl_Trans_Proofs | Refl_Trans_Failures | Engine_Questions | Normal_Forms |
   Eq_Steps | Relation_Steps | Relation_Rule_Tries;
@@ -50,29 +50,26 @@ fun index Simp_Calls = 0
   | index Selection_Hits = 6
   | index Reselections = 7
   | index Candidates = 8
-  | index Taken = 9
-  | index Several_Taken = 10
-  | index Rounds = 11
-  | index Applications = 12
-  | index Passes = 13
-  | index Instances = 14
-  | index Combinations = 15
-  | index Joins = 16
-  | index Condition_Proofs = 17
-  | index Condition_Failures = 18
-  | index Condition_Cache_Hits = 19
-  | index Refl_Trans_Proofs = 20
-  | index Refl_Trans_Failures = 21
-  | index Engine_Questions = 22
-  | index Normal_Forms = 23
-  | index Eq_Steps = 24
-  | index Relation_Steps = 25
-  | index Relation_Rule_Tries = 26;
+  | index Attempts = 9
+  | index Taken = 10
+  | index Applications = 11
+  | index Instances = 12
+  | index Combinations = 13
+  | index Condition_Proofs = 14
+  | index Condition_Failures = 15
+  | index Condition_Cache_Hits = 16
+  | index Refl_Trans_Proofs = 17
+  | index Refl_Trans_Failures = 18
+  | index Engine_Questions = 19
+  | index Normal_Forms = 20
+  | index Eq_Steps = 21
+  | index Relation_Steps = 22
+  | index Relation_Rule_Tries = 23;
 
 val counter_names =
   ["simp_calls", "visits", "differences", "skips", "recorded_skips",
-   "selections", "selection_hits", "reselections", "candidates", "taken", "several_taken",
-   "rounds", "applications", "passes", "instances", "combinations", "joins",
+   "selections", "selection_hits", "reselections", "candidates", "attempts", "taken",
+   "applications", "instances", "combinations",
    "condition_proofs", "condition_failures", "condition_cache_hits",
    "refl_trans_proofs", "refl_trans_failures", "engine_questions", "normal_forms",
    "eq_steps", "relation_steps", "relation_rule_tries"];
