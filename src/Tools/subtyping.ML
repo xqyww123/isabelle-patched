@@ -10,6 +10,23 @@ sig
   val add_type_map: term -> Context.generic -> Context.generic
   val add_coercion: term -> Context.generic -> Context.generic
   val print_coercions: Proof.context -> unit
+
+  (*for the new inference (Tools/coercion_inference.ML)*)
+  datatype variance = COVARIANT | CONTRAVARIANT | INVARIANT | INVARIANT_TO of typ
+  datatype coerce_arg = PERMIT | FORBID | LEAVE
+  type derived =
+   {closed: int Graph.T,
+    above: string list Symtab.table,
+    below: string list Symtab.table,
+    first_step: string * string -> string,
+    fun_edges: bool,
+    depth: int}
+  val typ_depth: typ -> int
+  val coes_of: Proof.context -> (term * ((typ list * typ list) * term list)) Symreltab.table
+  val tmaps_of: Proof.context -> (term * variance list) Symtab.table
+  val derived_of: Proof.context -> derived
+  val update_coerce_arg: Proof.context -> bool -> term -> bool
+  val coercion_infer_types: Proof.context -> term list -> term list
 end;
 
 structure Subtyping: SUBTYPING =
@@ -20,6 +37,49 @@ struct
 datatype variance = COVARIANT | CONTRAVARIANT | INVARIANT | INVARIANT_TO of typ;
 datatype coerce_arg = PERMIT | FORBID | LEAVE
 
+(*what the new inference (Tools/coercion_inference.ML) reads of the data besides their tables*)
+type derived =
+ {closed: int Graph.T,  (*the transitive closure of the full graph*)
+  above: string list Symtab.table,  (*a head, then the heads above it, those with fewer heads
+    below them first: an order that extends the order of the heads*)
+  below: string list Symtab.table,  (*a head, then the heads below it, those with fewer heads
+    above them first*)
+  first_step: string * string -> string,  (*of an edge of closed: the second head of its first
+    irreducible path; computed when first asked for, once for these data*)
+  fun_edges: bool,  (*some coercion leads into "fun"*)
+  depth: int};  (*the heads and one more, times the depth of the deepest type of a declared
+    coercion*)
+
+fun typ_depth (Type (_, Ts)) = 1 + fold (Integer.max o typ_depth) Ts 0
+  | typ_depth _ = 0;
+
+(*the declared coercions are the entries of coes without component coercions*)
+fun derive coes graph : derived =
+  let
+    (*a theory merge takes the union of two closed graphs, which need not be closed*)
+    val closed =
+      fold (fn ((a, _), bs) => fold (fn b => Graph.add_edge_trans_acyclic (a, b)) bs)
+        (Graph.dest graph) graph;
+    val coercion_depth =
+      Symreltab.fold (fn (_, (co, (_, []))) => Integer.max (typ_depth (fastype_of co)) | _ => I)
+        coes 0;
+    fun number side a = Graph.Keys.fold (K (Integer.add 1)) (side closed a) 0;
+    (*a and the heads on one side of it, by their number of heads on the other side*)
+    fun ordered side other =
+      Symtab.make (Graph.keys closed |> map (fn a =>
+        (a, a :: map #2 (sort (int_ord o apply2 #1)
+          (map (fn h => (number other h, h)) (Graph.Keys.dest (side closed a)))))));
+  in
+    {closed = closed,
+     above = ordered Graph.imm_succs Graph.imm_preds,
+     below = ordered Graph.imm_preds Graph.imm_succs,
+     first_step =
+       Cache.create Symreltab.empty Symreltab.lookup Symreltab.update
+         (fn edge => nth (hd (Graph.irreducible_paths closed edge)) 1),
+     fun_edges = not (Graph.is_minimal closed "fun") handle Graph.UNDEF _ => false,
+     depth = (length (Graph.keys graph) + 1) * coercion_depth}
+  end;
+
 datatype data = Data of
   {coes: (term * ((typ list * typ list) * term list)) Symreltab.table,  (*coercions table*)
    (*full coercions graph - only used at coercion declaration/deletion*)
@@ -27,11 +87,13 @@ datatype data = Data of
    (*coercions graph restricted to base types - for efficiency reasons stored in the context*)
    coes_graph: int Graph.T,
    tmaps: (term * variance list) Symtab.table,  (*map functions*)
-   coerce_args: coerce_arg list Symtab.table  (*special constants with non-coercible arguments*)};
+   coerce_args: coerce_arg list Symtab.table,  (*special constants with non-coercible arguments*)
+   derived: derived lazy  (*computed at most once for each value of the data*)};
 
 fun make_data (coes, full_graph, coes_graph, tmaps, coerce_args) =
   Data {coes = coes, full_graph = full_graph, coes_graph = coes_graph,
-    tmaps = tmaps, coerce_args = coerce_args};
+    tmaps = tmaps, coerce_args = coerce_args,
+    derived = Lazy.lazy (fn () => derive coes full_graph)};
 
 fun merge_error_coes (a, b) =
   error ("Cannot merge coercion tables.\nConflicting declarations for coercions from " ^
@@ -51,9 +113,9 @@ structure Data = Generic_Data
   val empty = make_data (Symreltab.empty, Graph.empty, Graph.empty, Symtab.empty, Symtab.empty);
   fun merge
     (Data {coes = coes1, full_graph = full_graph1, coes_graph = coes_graph1,
-      tmaps = tmaps1, coerce_args = coerce_args1},
+      tmaps = tmaps1, coerce_args = coerce_args1, ...},
       Data {coes = coes2, full_graph = full_graph2, coes_graph = coes_graph2,
-        tmaps = tmaps2, coerce_args = coerce_args2}) =
+        tmaps = tmaps2, coerce_args = coerce_args2, ...}) =
     make_data (Symreltab.merge (eq_pair (op aconv)
         (eq_pair (eq_pair (eq_list (op =)) (eq_list (op =))) (eq_list (op aconv))))
         (coes1, coes2) handle Symreltab.DUP key => merge_error_coes key,
@@ -66,7 +128,7 @@ structure Data = Generic_Data
 );
 
 fun map_data f =
-  Data.map (fn Data {coes, full_graph, coes_graph, tmaps, coerce_args} =>
+  Data.map (fn Data {coes, full_graph, coes_graph, tmaps, coerce_args, ...} =>
     make_data (f (coes, full_graph, coes_graph, tmaps, coerce_args)));
 
 fun map_coes_and_graphs f =
@@ -88,6 +150,7 @@ val coes_of = #coes o rep_data;
 val coes_graph_of = #coes_graph o rep_data;
 val tmaps_of = #tmaps o rep_data;
 val coerce_args_of = #coerce_args o rep_data;
+val derived_of = Lazy.force o #derived o rep_data;
 
 
 
@@ -883,11 +946,7 @@ fun coercion_infer_types ctxt raw_ts =
 
 val coercion_enabled = Attrib.setup_config_bool \<^binding>\<open>coercion_enabled\<close> (K false);
 
-val _ =
-  Theory.setup
-    (Context.theory_map
-      (Syntax_Phases.term_check ~100 "coercions"
-        (fn ctxt => Config.get ctxt coercion_enabled ? coercion_infer_types ctxt)));
+(*the check at stage -100 is in Tools/coercion_inference.ML*)
 
 
 (* declarations *)
@@ -938,9 +997,11 @@ fun add_type_map raw_t context =
 
 fun transitive_coercion ctxt tab G (a, b) =
   let
-    fun safe_app t (Abs (x, T', u)) =
+    (*the type variables of t renamed apart from those of the composite so far*)
+    fun safe_app t (abs as Abs (x, T', u)) =
       let
-        val t' = map_types Type_Infer.paramify_vars t;
+        val t' =
+          map_types (Type_Infer.paramify_vars o Logic.incr_tvar (maxidx_of_term abs + 1)) t;
       in
         singleton (coercion_infer_types ctxt) (Abs(x, T', (t' $ u)))
       end;

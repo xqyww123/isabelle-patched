@@ -139,6 +139,8 @@ option skip_proofs : bool = false for content
   -- "skip over proofs (implicit 'sorry')"
 option strict_facts : bool = false for content
   -- "force lazy facts when defined in context"
+option coercion_legacy : bool = true for content
+  -- "read terms by the original coercion inference (Tools/subtyping.ML)"
 
 
 section "Global Session Parameters"

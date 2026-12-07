@@ -10,6 +10,15 @@ sig
   val const_type: Proof.context -> string -> typ option
   val prepare_positions: Proof.context -> term list -> term list * (Term_Position.T * typ) list
   val prepare: Proof.context -> term list -> int * term list
+  val prepare_tables: Proof.context -> term list ->
+    (int * term list) * {params: typ Vartab.table, vars: typ Vartab.table}
+  exception NO_UNIFIER of (unit -> string) * typ Vartab.table
+  val unify: Proof.context -> (indexname * indexname -> bool) ->
+    typ * typ -> typ Vartab.table * int -> typ Vartab.table * int
+  val walk: Proof.context ->
+    ((unit -> string) -> typ Vartab.table -> (string * typ) list -> term -> typ -> term -> typ ->
+      typ Vartab.table * int) ->
+    term -> typ Vartab.table * int -> typ * (typ Vartab.table * int)
   val infer_types: Proof.context -> term list -> term list
   val infer_types_finished: Proof.context -> term list -> term list
 end;
@@ -166,23 +175,30 @@ fun prepare_positions ctxt tms =
 
 (** order-sorted unification of types **)
 
-exception NO_UNIFIER of string * typ Vartab.table;
+(*the text of the failure is made only when it is shown*)
+exception NO_UNIFIER of (unit -> string) * typ Vartab.table;
 
-fun unify ctxt =
+(*assign_first (xi, yi): of two parameters, xi is the one assigned*)
+fun unify ctxt assign_first =
   let
     val thy = Proof_Context.theory_of ctxt;
-    val arity_sorts = Proof_Context.arity_sorts ctxt;
+    val classes = #2 (#classes (Type.rep_tsig (Proof_Context.tsig_of ctxt)));
 
 
     (* adjust sorts of parameters *)
 
-    fun not_of_sort x S' S =
+    fun not_of_sort x S' S () =
       "Variable " ^ x ^ "::" ^ Syntax.string_of_sort ctxt S' ^ " not of sort " ^
         Syntax.string_of_sort ctxt S;
 
+    (*Proof_Context.arity_sorts, without the text of the failure*)
+    fun arity_sorts tye a S =
+      Sorts.mg_domain classes a S handle Sorts.CLASS_ERROR err =>
+        raise NO_UNIFIER (fn () => Sorts.class_error (Context.Proof ctxt) err, tye);
+
     fun meet (_, []) tye_idx = tye_idx
       | meet (Type (a, Ts), S) (tye_idx as (tye, _)) =
-          meets (Ts, arity_sorts a S handle ERROR msg => raise NO_UNIFIER (msg, tye)) tye_idx
+          meets (Ts, arity_sorts tye a S) tye_idx
       | meet (TFree (x, S'), S) (tye_idx as (tye, _)) =
           if Sign.subsort thy (S', S) then tye_idx
           else raise NO_UNIFIER (not_of_sort x S' S, tye)
@@ -200,7 +216,7 @@ fun unify ctxt =
     (* occurs check and assignment *)
 
     fun occurs_check tye xi (TVar (xi', _)) =
-          if xi = xi' then raise NO_UNIFIER ("Occurs check!", tye)
+          if xi = xi' then raise NO_UNIFIER (K "Occurs check!", tye)
           else
             (case Vartab.lookup tye xi' of
               NONE => ()
@@ -222,20 +238,50 @@ fun unify ctxt =
 
     fun unif (T1, T2) (env as (tye, _)) =
       (case apply2 (`Type_Infer.is_paramT o Type_Infer.deref tye) (T1, T2) of
-        ((true, TVar (xi, S)), (_, T)) => assign xi T S env
+        ((true, X as TVar (xi, S)), (true, Y as TVar (yi, S'))) =>
+          if assign_first (xi, yi) then assign xi Y S env else assign yi X S' env
+      | ((true, TVar (xi, S)), (_, T)) => assign xi T S env
       | ((_, T), (true, TVar (xi, S))) => assign xi T S env
       | ((_, Type (a, Ts)), (_, Type (b, Us))) =>
           if a <> b then
-            raise NO_UNIFIER
-              ("Clash of types " ^ show_tycon (a, Ts) ^ " and " ^ show_tycon (b, Us), tye)
+            raise NO_UNIFIER (fn () =>
+              "Clash of types " ^ show_tycon (a, Ts) ^ " and " ^ show_tycon (b, Us), tye)
           else fold unif (Ts ~~ Us) env
-      | ((_, T), (_, U)) => if T = U then env else raise NO_UNIFIER ("", tye));
+      | ((_, T), (_, U)) => if T = U then env else raise NO_UNIFIER (K "", tye));
 
   in unif end;
 
 
 
 (** simple type inference **)
+
+(* walk *)
+
+(*the walk of simple type inference over a prepared term; conflict: the action at an application
+  whose types do not unify*)
+fun walk ctxt conflict =
+  let
+    fun err_loose i = error ("Loose bound variable: B." ^ string_of_int i);
+
+    fun inf _ (Const (_, T)) tye_idx = (T, tye_idx)
+      | inf _ (Free (_, T)) tye_idx = (T, tye_idx)
+      | inf _ (Var (_, T)) tye_idx = (T, tye_idx)
+      | inf bs (Bound i) tye_idx =
+          (snd (nth bs i handle General.Subscript => err_loose i), tye_idx)
+      | inf bs (Abs (x, T, t)) tye_idx =
+          let val (U, tye_idx') = inf ((x, T) :: bs) t tye_idx
+          in (T --> U, tye_idx') end
+      | inf bs (t $ u) tye_idx =
+          let
+            val (T, tye_idx') = inf bs t tye_idx;
+            val (U, (tye, idx)) = inf bs u tye_idx';
+            val V = Type_Infer.mk_param idx [];
+            val tye_idx'' = unify ctxt (K true) (U --> V, T) (tye, idx + 1)
+              handle NO_UNIFIER (msg, tye') => conflict msg tye' bs t T u U;
+          in (V, tye_idx'') end;
+
+  in inf [] end;
+
 
 (* infer *)
 
@@ -253,41 +299,21 @@ fun infer ctxt =
           in Term.subst_bounds (map Syntax_Trans.mark_bound_abs xs, t) end;
       in (map prep ts', Ts') end;
 
-    fun err_loose i = error ("Loose bound variable: B." ^ string_of_int i);
-
     fun unif_failed msg =
       "Type unification failed" ^ (if msg = "" then "" else ": " ^ msg) ^ "\n\n";
 
     fun err_appl msg tye bs t T u U =
       let val ([t', u'], [T', U']) = prep_output tye bs [t, u] [T, U]
-      in error (unif_failed msg ^ Type.appl_error ctxt t' T' u' U' ^ "\n") end;
+      in error (unif_failed (msg ()) ^ Type.appl_error ctxt t' T' u' U' ^ "\n") end;
 
-
-    (* main *)
-
-    fun inf _ (Const (_, T)) tye_idx = (T, tye_idx)
-      | inf _ (Free (_, T)) tye_idx = (T, tye_idx)
-      | inf _ (Var (_, T)) tye_idx = (T, tye_idx)
-      | inf bs (Bound i) tye_idx =
-          (snd (nth bs i handle General.Subscript => err_loose i), tye_idx)
-      | inf bs (Abs (x, T, t)) tye_idx =
-          let val (U, tye_idx') = inf ((x, T) :: bs) t tye_idx
-          in (T --> U, tye_idx') end
-      | inf bs (t $ u) tye_idx =
-          let
-            val (T, tye_idx') = inf bs t tye_idx;
-            val (U, (tye, idx)) = inf bs u tye_idx';
-            val V = Type_Infer.mk_param idx [];
-            val tye_idx'' = unify ctxt (U --> V, T) (tye, idx + 1)
-              handle NO_UNIFIER (msg, tye') => err_appl msg tye' bs t T u U;
-          in (V, tye_idx'') end;
-
-  in inf [] end;
+  in walk ctxt err_appl end;
 
 
 (* main interfaces *)
 
-fun prepare ctxt raw_ts =
+(*the prepared batch, with the tables of the preparation: a written parameter, the parameter that
+  stands for it; a free or schematic variable, its parameter*)
+fun prepare_tables ctxt raw_ts =
   let
     val constrain_vars = Term.map_aterms
       (fn Free (x, T) => Type.constraint T (Free (x, var_type ctxt (x, ~1)))
@@ -296,10 +322,12 @@ fun prepare ctxt raw_ts =
 
     val ts = burrow_types (Syntax.check_typs ctxt) raw_ts;
     val idx = Type_Infer.param_maxidx_of ts + 1;
-    val (ts', (_, _, idx')) =
+    val (ts', (vparams, params, idx')) =
       fold_map (prepare_term ctxt o constrain_vars) ts
         (Vartab.empty, Vartab.empty, idx);
-  in (idx', ts') end;
+  in ((idx', ts'), {params = params, vars = vparams}) end;
+
+fun prepare ctxt raw_ts = #1 (prepare_tables ctxt raw_ts);
 
 fun infer_types ctxt raw_ts =
   let
