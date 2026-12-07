@@ -1864,31 +1864,35 @@ fun snapshot (cache: cache) =
        keep set_members, keep numbers, keep next_set, keep steps, keep subsets, keep last];
   in fn () => List.app (fn restore => restore ()) restores end;
 
-type run =
+(*what a call has when its simpset has extended rules*)
+type ext_run =
  {id: serial,                                   (*the call, as the slot of contexts names it*)
-  active: bool,                                 (*the simpset has extended rules*)
+  compare: bool,                                (*extended_cong_compare_choices*)
+  cache: cache,
+  eq_conv: Proof.context -> conv,               (*this call's own traversal at \<equiv>*)
+  root_step: Proof.context -> term -> cterm -> thm option};
+    (*closure_step of this run: a condition (its key, itself) by one rewrite at its root*)
+
+type run =
+ {mode: bool * bool * bool,                     (*rewrite_cterm's mode*)
   prover: Proof.context -> thm -> thm option,   (*rewrite_cterm's prover*)
   maxidx: int,                                  (*of the term being simplified*)
-  cache: cache option Unsynchronized.ref,       (*made at its first use*)
-  eq_conv: Proof.context -> conv,               (*this call's own traversal at \<equiv>*)
-  root_step: Proof.context -> term -> cterm -> thm option,
-    (*closure_step of this run: a condition (its key, itself) by one rewrite at its root*)
+  ext: ext_run option,                          (*exactly when the simpset has extended rules*)
   stats: Simp_Stats.T option};                  (*the counters; NONE: not counting*)
 
 fun tick (run: run) counter = Simp_Stats.tick (#stats run) counter;
 
+fun ext_of (run: run) =
+  (case #ext run of
+    SOME ext => ext
+  | NONE => raise Fail "extended_cong: the simpset of this call has no extended rules");
+
 (*run with the prover given and the counters of ctxt*)
 fun run_with (run: run) prover ctxt : run =
-  {id = #id run, active = #active run, prover = prover, maxidx = #maxidx run,
-    cache = #cache run, eq_conv = #eq_conv run, root_step = #root_step run,
+  {mode = #mode run, prover = prover, maxidx = #maxidx run, ext = #ext run,
     stats = Simp_Stats.get ctxt};
 
-fun force_cache r =
-  (case ! r of
-    SOME cache => cache
-  | NONE => let val cache = new_cache () in r := SOME cache; cache end);
-
-fun cache_of (run: run) = force_cache (#cache run);
+fun cache_of run = #cache (ext_of run);
 
 (*f with counters of its own and without Simp_Steps; the cache put back after it (the debug
   comparisons)*)
@@ -2104,7 +2108,7 @@ fun install_root (cache: cache) id ctxt =
 fun set_here (run: run) ctxt =
   (case Assumed_Set.get ctxt of
     SOME {run = id, prems, set} =>
-      if id = #id run andalso pointer_eq (prems, prems_of ctxt) then set
+      if id = #id (ext_of run) andalso pointer_eq (prems, prems_of ctxt) then set
       else describe (#sets (cache_of run)) (prems_of ctxt)
   | NONE => describe (#sets (cache_of run)) (prems_of ctxt));
 
@@ -2125,7 +2129,7 @@ fun assume_set (run: run) ctxt0 asms ctxt =
               let val s = set_number sets (fold add_member news (set_entry sets parent))
               in #steps sets := Intlisttab.update (key, s) (! (#steps sets)); s end)
         end;
-  in Assumed_Set.put (SOME {run = #id run, prems = prems_of ctxt, set = set}) ctxt end;
+  in Assumed_Set.put (SOME {run = #id (ext_of run), prems = prems_of ctxt, set = set}) ctxt end;
 
 (*the set s1 is a subset of s2*)
 fun subset_of (run: run) s1 s2 =
@@ -2215,7 +2219,7 @@ fun normal_form (run: run) ctxt R =
     | NONE =>
         let
           val _ = tick run Simp_Stats.Normal_Forms;
-          val eq = Cong_Entailment.normal_form ctxt (#eq_conv run) R;
+          val eq = Cong_Entailment.normal_form ctxt (#eq_conv (ext_of run)) R;
           val _ = normal_forms := add_answer run ctxt R eq (! normal_forms);
         in eq end)
   end;
@@ -2436,7 +2440,7 @@ and prove_condition (run: run) ctxt ct =
                     (solve ctxt ct)
               | SOME (_, {solve = NONE, ...}) => by_prover ()
               | NONE =>
-                  (case #root_step run ctxt key ct of
+                  (case #root_step (ext_of run) ctxt key ct of
                     SOME th => SOME th
                   | NONE => by_prover ()));
             fun prove () =
@@ -3163,7 +3167,7 @@ fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken optio
     else
       let
         val (result, exam_result, target, reach, exam) = evaluate run ctxt note true;
-        val _ = if Config.get ctxt extended_cong_compare_choices then compare result else ();
+        val _ = if #compare (ext_of run) then compare result else ();
         val report =
           {eq_matched = exists (concludes_eq o #rule o cand) cs,
            rel_out =
@@ -4078,7 +4082,7 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : taken option * rep
     (*the debug comparison: a choice made with placeholders or kept, against the choice made
       at the node itself, which records nothing and is counted apart*)
     fun compare ({candidates, choice, ...}: kept) =
-      if not (Config.get ctxt extended_cong_compare_choices) then ()
+      if not (#compare (ext_of run)) then ()
       else
         let
           val (candidates', (opt', _)) =
@@ -4112,7 +4116,7 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : taken option * rep
   at the final term t1 is the rule a applied last, with the same premise relation terms, and
   its application, started at cur, changed no argument in its hyp_reads*)
 fun check_finish (run: run) rel entry ctxt (a: taken) cur t1 =
-  if not (Config.get ctxt extended_cong_compare_choices) then ()
+  if not (#compare (ext_of run)) then ()
   else
     let
       fun same_term (NONE: rel, NONE: rel) = true
@@ -4145,698 +4149,708 @@ datatype application =
       (*a change ends it: the result, the arguments' marks, what starts next (another
         choice, none, or the same rule anew from the last choice)*)
 
-fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
+(* the traversal: its functions take the run of the call *)
+
+(*a Var of a right side is resolved before any decision; consult of Today inlined*)
+fun botc (run: run) rel skel ext ctxt t =
+  (case ext of
+    Today =>
+      if not (is_Var skel) then visit run rel skel ext NONE NONE false ctxt t
+      else if is_none rel then (tick run Simp_Stats.Skips; same_plain)
+      else decide run rel skel ext ctxt t
+  | Env tab =>
+      if is_Var skel then
+        (case Vars.lookup tab (dest_Var skel) of
+          NONE => botc run rel dVar Today ctxt t
+        | SOME (Mark (s, e)) => botc run rel s e ctxt t)
+      else visit run rel skel ext NONE NONE false ctxt t
+  | _ => decide run rel skel ext ctxt t)
+
+and decide run rel skel ext ctxt t =
+  (case consult run ctxt rel skel ext t of
+    Skip_plain => (tick run Simp_Stats.Skips; same_plain)
+  | Skip m =>
+     (tick run Simp_Stats.Skips;
+      (case ext of Done _ => tick run Simp_Stats.Recorded_Skips | _ => ());
+      Same m)
+  | As_is => visit run rel skel ext NONE NONE false ctxt t
+  | Visit {know = Mark (s, e), tried, prior, descent_done} =>
+     (if is_some tried then tick run Simp_Stats.Differences else ();
+      visit run rel s e tried prior descent_done ctxt t))
+
+(*prior: the valid record a difference starts from; it grows when nothing changes*)
+and visit run rel skel ext tried prior dd ctxt t =
   let
-    val active = not (Congtab.is_empty (ext_table (simpset_of ctxt0)));
-    val cache = Unsynchronized.ref (NONE: cache option);
-    val id = if active then serial () else 0;  (*0 names no slot: serial starts above 0*)
-    (*one traversal per call; eq_conv is a traversal of this call, sharing its cache; the
-      counters are those of the context a traversal is given*)
-    fun traversal stats =
+    val _ = tick run Simp_Stats.Visits;
+    val r1 = subc run rel skel ext dd ctxt t;
+    val t1 = rhs_of t r1;
+  in
+    (case rewritec run rel (if is_same r1 then tried else NONE) ctxt t1 (mark_of r1) of
+      NONE =>
+        let val r = stamp run ctxt rel r1 in
+          (case prior of
+            SOME old => if is_same r1 then with_mark r (grow old (mark_of r)) else r
+          | NONE => r)
+        end
+    | SOME (r2, Mark (skel2, ext2)) =>
+        compose (compose r1 r2) (botc run rel skel2 ext2 ctxt (rhs_of t1 r2)))
+  end
+
+and try_botc run ctxt t =
+  (case botc run NONE skel0 Today ctxt t of
+    Eq (trec1, _) => trec1
+  | Same _ => Thm.reflexive t
+  | Steps _ => raise Fail "try_botc")
+
+and subc run rel skel ext dd ctxt t0 =
+  let val Simpset (_, {congs, ext_congs, ...}) = simpset_of ctxt in
+    (case Thm.term_of t0 of
+      Abs (a, _, _) =>
+        let
+          val ((v, t'), ctxt') = Variable.dest_abs_cterm t0 ctxt;
+          val r =
+            (case ext of
+              Today => botc run NONE (skel_body skel) Today ctxt' t'
+            | _ =>
+                let val Mark (s, e) = know_body run ctxt (Thm.term_of t0) skel ext
+                in botc run NONE s e ctxt' t' end);
+        in
+          (case r of
+            Same m => same (body m)
+          | Eq (thm, m) => Eq (Thm.abstract_rule a v thm, body m)
+          | Steps _ => raise Fail "subc")
+        end
+    | t $ _ =>
+      (case t of
+        Const ("Pure.imp", _) $ _  => impc run skel ext ctxt t0
+      | Abs _ =>
+          let
+            val thm = Thm.beta_conversion false t0;
+            val Mark (s, e) = know_beta skel ext;
+          in eq_then thm (subc run rel s e false ctxt (Thm.rhs_of thm)) end
+      | _ => app_node run rel skel ext dd congs ext_congs t ctxt t0)
+    | _ => same_plain)
+  end
+
+(*the existing descent's result r at a node where nothing was chosen: its mark rests on
+  the answers of the choice too*)
+and with_dep run rel ctxt dep r =
+  if null dep orelse is_none rel then r
+  else with_mark r (simplified run ctxt rel dep (mark_of r))
+
+(*an application with a constant or free head: the chosen extended rule, else today's
+  descent*)
+and app_node run rel skel ext dd congs (ext_tab, _) t ctxt t0 =
+  let val (h, ts) = strip_comb t in
+    if Congtab.is_empty ext_tab then
+      if dd then Same (Mark (skel, ext)) else descent run skel ext congs h ts ctxt t0
+    else
       let
-        fun run_of () : run =
-          {id = id, active = active, prover = prover, maxidx = maxidx, cache = cache,
-            eq_conv = fn ctxt => traversal (Simp_Stats.get ctxt) ctxt,
-            root_step = fn ctxt => closure_step (run_of ()) ctxt, stats = stats};
-        val run = run_of ();
+        val entry =
+          (case cong_name h of SOME a => Congtab.lookup ext_tab a | NONE => NONE);
+        (*no choice where the head has no rule for this position*)
+        val choice =
+          (case entry of
+            SOME e =>
+              if has_rules_at rel e then select run rel e ctxt t0 else (NONE, no_report)
+          | NONE => (NONE, no_report));
+      in
+        (case choice of
+          (NONE, report) =>
+            if dd then with_dep run rel ctxt (#dep report) (Same (Mark (skel, ext)))
+            else node run rel skel ext entry h ctxt t0 choice
+        | _ => node run rel skel ext entry h ctxt t0 choice)
+      end
+  end
 
-        (*a Var of a right side is resolved before any decision; consult of Today inlined*)
-        fun botc rel skel ext ctxt t =
-          (case ext of
-            Today =>
-              if not (is_Var skel) then visit rel skel ext NONE NONE false ctxt t
-              else if is_none rel then (tick run Simp_Stats.Skips; same_plain)
-              else decide rel skel ext ctxt t
-          | Env tab =>
-              if is_Var skel then
-                (case Vars.lookup tab (dest_Var skel) of
-                  NONE => botc rel dVar Today ctxt t
-                | SOME (Mark (s, e)) => botc rel s e ctxt t)
-              else visit rel skel ext NONE NONE false ctxt t
-          | _ => decide rel skel ext ctxt t)
-
-        and decide rel skel ext ctxt t =
-          (case consult run ctxt rel skel ext t of
-            Skip_plain => (tick run Simp_Stats.Skips; same_plain)
-          | Skip m =>
-             (tick run Simp_Stats.Skips;
-              (case ext of Done _ => tick run Simp_Stats.Recorded_Skips | _ => ());
-              Same m)
-          | As_is => visit rel skel ext NONE NONE false ctxt t
-          | Visit {know = Mark (s, e), tried, prior, descent_done} =>
-             (if is_some tried then tick run Simp_Stats.Differences else ();
-              visit rel s e tried prior descent_done ctxt t))
-
-        (*prior: the valid record a difference starts from; it grows when nothing changes*)
-        and visit rel skel ext tried prior dd ctxt t =
-          let
-            val _ = tick run Simp_Stats.Visits;
-            val r1 = subc rel skel ext dd ctxt t;
-            val t1 = rhs_of t r1;
-          in
-            (case rewritec run rel (if is_same r1 then tried else NONE) ctxt t1 (mark_of r1) of
-              NONE =>
-                let val r = stamp run ctxt rel r1 in
-                  (case prior of
-                    SOME old => if is_same r1 then with_mark r (grow old (mark_of r)) else r
-                  | NONE => r)
-                end
-            | SOME (r2, Mark (skel2, ext2)) =>
-                compose (compose r1 r2) (botc rel skel2 ext2 ctxt (rhs_of t1 r2)))
-          end
-
-        and try_botc ctxt t =
-          (case botc NONE skel0 Today ctxt t of
-            Eq (trec1, _) => trec1
-          | Same _ => Thm.reflexive t
-          | Steps _ => raise Fail "try_botc")
-
-        and subc rel skel ext dd ctxt t0 =
-          let val Simpset (_, {congs, ext_congs, ...}) = simpset_of ctxt in
-            (case Thm.term_of t0 of
-              Abs (a, _, _) =>
+(*the node application (K1 rev3 A4): the chosen rule applied in its walk order; after a
+  premise whose walk changed an argument the choice reads, a new choice at once; after
+  a change of an argument in restart_reads, the same rule anew from the last choice; the
+  existing descent where nothing is chosen, and a new choice after it changed what the
+  choice reads; at most one start from each term*)
+and node run rel skel ext entry h ctxt t0 choice =
+  let
+    val Simpset (_, {congs, ext_congs = (ext_tab, _), ...}) = simpset_of ctxt;
+    val started = Unsynchronized.ref [Thm.term_of t0];
+    (*the node went on past its first application or descent: only then can its result
+      come back to t0*)
+    val went_on = Unsynchronized.ref false;
+    (*a start at cur, refused at a term already started from; up to eta: the next
+      application starts at the right side of its result, which can differ from the term
+      chosen at by eta*)
+    fun start cur =
+      let val u = Thm.term_of cur; val u' = Envir.eta_contract u in
+        went_on := true;
+        if exists (fn v => v aconv u orelse Envir.eta_contract v aconv u') (! started)
+        then (tick run Simp_Stats.Refused_Starts; false)
+        else (started := u :: ! started; true)
+      end;
+    fun arity cur = length (snd (strip_comb (Thm.term_of cur)));
+    fun form_of_spine spine =
+      App (fold (fn m => fn f => app f m) (take (length spine - 1) spine) plain,
+        List.last spine);
+    (*the rule a applied at cur, r the result from t0 to cur*)
+    fun apply e h (a, report) r spine cur =
+      (case apply_one run rel e (a, report) spine ctxt cur start of
+        Finished (r1, spine1, due, report1) =>
+          finish e h a report1 (compose r r1) spine1 due cur
+      | Stopped (r1, spine1, (opt, report1)) =>
+          let val r' = compose r r1; val cur' = rhs_of t0 r' in
+            (case opt of
+              SOME a' => apply e h (a', report1) r' spine1 cur'
+            | NONE =>
                 let
-                  val ((v, t'), ctxt') = Variable.dest_abs_cterm t0 ctxt;
-                  val r =
-                    (case ext of
-                      Today => botc NONE (skel_body skel) Today ctxt' t'
-                    | _ =>
-                        let val Mark (s, e) = know_body run ctxt (Thm.term_of t0) skel ext
-                        in botc NONE s e ctxt' t' end);
-                in
-                  (case r of
-                    Same m => same (body m)
-                  | Eq (thm, m) => Eq (Thm.abstract_rule a v thm, body m)
-                  | Steps _ => raise Fail "subc")
-                end
-            | t $ _ =>
-              (case t of
-                Const ("Pure.imp", _) $ _  => impc skel ext ctxt t0
-              | Abs _ =>
-                  let
-                    val thm = Thm.beta_conversion false t0;
-                    val Mark (s, e) = know_beta skel ext;
-                  in eq_then thm (subc rel s e false ctxt (Thm.rhs_of thm)) end
-              | _ => app_node rel skel ext dd congs ext_congs t ctxt t0)
-            | _ => same_plain)
-          end
-
-        (*the existing descent's result r at a node where nothing was chosen: its mark rests on
-          the answers of the choice too*)
-        and with_dep rel ctxt dep r =
-          if null dep orelse is_none rel then r
-          else with_mark r (simplified run ctxt rel dep (mark_of r))
-
-        (*an application with a constant or free head: the chosen extended rule, else today's
-          descent*)
-        and app_node rel skel ext dd congs (ext_tab, _) t ctxt t0 =
-          let val (h, ts) = strip_comb t in
-            if Congtab.is_empty ext_tab then
-              if dd then Same (Mark (skel, ext)) else descent skel ext congs h ts ctxt t0
-            else
-              let
-                val entry =
-                  (case cong_name h of SOME a => Congtab.lookup ext_tab a | NONE => NONE);
-                (*no choice where the head has no rule for this position*)
-                val choice =
-                  (case entry of
-                    SOME e =>
-                      if has_rules_at rel e then select run rel e ctxt t0 else (NONE, no_report)
-                  | NONE => (NONE, no_report));
-              in
-                (case choice of
-                  (NONE, report) =>
-                    if dd then with_dep rel ctxt (#dep report) (Same (Mark (skel, ext)))
-                    else node rel skel ext entry h ctxt t0 choice
-                | _ => node rel skel ext entry h ctxt t0 choice)
-              end
-          end
-
-        (*the node application (K1 rev3 A4): the chosen rule applied in its walk order; after a
-          premise whose walk changed an argument the choice reads, a new choice at once; after
-          a change of an argument in restart_reads, the same rule anew from the last choice; the
-          existing descent where nothing is chosen, and a new choice after it changed what the
-          choice reads; at most one start from each term*)
-        and node rel skel ext entry h ctxt t0 choice =
-          let
-            val Simpset (_, {congs, ext_congs = (ext_tab, _), ...}) = simpset_of ctxt;
-            val started = Unsynchronized.ref [Thm.term_of t0];
-            (*the node went on past its first application or descent: only then can its result
-              come back to t0*)
-            val went_on = Unsynchronized.ref false;
-            (*a start at cur, refused at a term already started from; up to eta: the next
-              application starts at the right side of its result, which can differ from the term
-              chosen at by eta*)
-            fun start cur =
-              let val u = Thm.term_of cur; val u' = Envir.eta_contract u in
-                went_on := true;
-                if exists (fn v => v aconv u orelse Envir.eta_contract v aconv u') (! started)
-                then (tick run Simp_Stats.Refused_Starts; false)
-                else (started := u :: ! started; true)
-              end;
-            fun arity cur = length (snd (strip_comb (Thm.term_of cur)));
-            fun form_of_spine spine =
-              App (fold (fn m => fn f => app f m) (take (length spine - 1) spine) plain,
-                List.last spine);
-            (*the rule a applied at cur, r the result from t0 to cur*)
-            fun apply e h (a, report) r spine cur =
-              (case apply_one rel e (a, report) spine ctxt cur start of
-                Finished (r1, spine1, due, report1) =>
-                  finish e h a report1 (compose r r1) spine1 due cur
-              | Stopped (r1, spine1, (opt, report1)) =>
-                  let val r' = compose r r1; val cur' = rhs_of t0 r' in
-                    (case opt of
-                      SOME a' => apply e h (a', report1) r' spine1 cur'
-                    | NONE =>
-                        let
-                          val (f, ts) = strip_comb (Thm.term_of (Thm.dest_fun cur'));
-                          val rD =
-                            descent skel0 (Open (form_of_spine spine1)) congs f ts ctxt cur';
-                        in after_descent (SOME e) h (#dep report1) r' cur' rD end)
-                  end)
-            (*the walk and the node's mark, decided by the last application (A6): the weakened
-              mark when it became due there, else the ordinary mark*)
-            and finish e h (a: taken) report r spine due cur =
-              let
-                val t1 = rhs_of t0 r;
-                val n = length spine;
-                val form = form_of_spine spine;
-                val (cl, cr) = Thm.dest_comb t1;
-              in
-                (case post_process h (n - 1) (SOME (take (n - 1) spine)) ctxt cl of
-                  NONE =>
-                    with_mark r
-                      (if due then
-                        (tick run Simp_Stats.Weakened_Marks; weakened run ctxt rel false form)
-                       else
-                        (check_finish run rel e ctxt a cur t1;
-                         done run ctxt rel false
-                          (eq_complete_of run ctxt rel a report form (Thm.term_of t1))
-                          (#dep report) form))
-                | SOME (thm', m') =>
-                    let val r' = compose r (Eq (Thm.combination thm' (Thm.reflexive cr), plain))
-                    in
-                      went_on := true;
-                      tick run Simp_Stats.Reselections;
-                      compose r'
-                        (subc rel skel0 (Open (App (unkept m', List.last spine))) false ctxt
-                          (rhs_of t0 r'))
-                    end)
-              end
-            (*after the existing descent at cur, rD its result, dep the answers of the choice
-              that chose nothing there: a new choice where it changed what the choice reads*)
-            and after_descent entry h dep r cur rD =
-              let
-                val r' = compose r rD;
-                val t1 = rhs_of cur rD;
-                val m = mark_of rD;
-                val (h1, n1) = head_and_arity (Thm.term_of t1);
-                fun weakened_result () =
-                  (tick run Simp_Stats.Weakened_Marks;
-                   with_mark r' (weakened run ctxt rel true (form_of ctxt cur m)));
-                fun again e h' =
-                  if not (start t1) then weakened_result ()
-                  else
-                   (tick run Simp_Stats.Reselections;
-                    (case select run rel e ctxt t1 of
-                      (SOME a, report) =>
-                        apply e h' (a, report) r'
-                          (spine_knowledge run ctxt (Thm.term_of t1) skel0
-                            (Open (form_of ctxt cur m)) n1) t1
-                    | (NONE, report) => with_dep rel ctxt (#dep report) r'));
-              in
-                if is_same rD then with_dep rel ctxt dep r'
-                else if h1 aconv h andalso n1 = arity cur then
-                  (case entry of
-                    SOME e =>
-                      if args_changed (reads_at rel e) cur t1 then again e h
-                      else with_dep rel ctxt dep r'
-                  | NONE => r')
-                else if not (holds_at_eq m) then
-                  (went_on := true;
-                   tick run Simp_Stats.Reselections;
-                   compose r' (subc rel skel0 (Open (form_of ctxt cur m)) false ctxt t1))
-                else
-                  (case entry_with_rules_at rel ext_tab h1 of
-                    SOME e => again e h1
-                  | NONE => with_dep rel ctxt dep r')
-              end;
-            val r =
-              (case choice of
-                (SOME a, report) =>
-                  apply (the entry) h (a, report) same_plain
-                    (spine_knowledge run ctxt (Thm.term_of t0) skel ext (arity t0)) t0
-              | (NONE, report) =>
-                  let val (f, ts) = strip_comb (Thm.term_of (Thm.dest_fun t0)) in
-                    after_descent entry h (#dep report) same_plain t0
-                      (descent skel ext congs f ts ctxt t0)
-                  end);
-          in
-            (*an application that came back to t0 changed nothing (A5.2)*)
-            if ! went_on andalso not (is_same r) andalso
-              Thm.term_of (rhs_of t0 r) aconv Thm.term_of t0
-            then same (mark_of r) else r
-          end
-
-        (*the argument v entered at the premise of p (prem makes its instance, needed only for
-          \<And>-variables and hypotheses) at the relation r, under its hypotheses: the result,
-          the left related term, the hypotheses, the \<And>-variables*)
-        and enter_premise (p: premise) r prem v (m as Mark (s0, e0)) ctxt =
-          if null (#params p) andalso null (#hyps p) then (botc r s0 e0 ctxt v, v, [], [])
-          else
-          let
-            val (body, lt, zs, ctxt1, m1) =
-              fix_params run (length (#params p)) (prem ()) v m [] ctxt;
-            val (hyps, _) = strip_hyps (length (#hyps p)) body;
-            val ((rrss, asms), ctxt2) = fold_map rules_of_prem hyps ctxt1 |>> split_list;
-            val ctxt3 = if null hyps then ctxt1 else add_rrules (rrss, asms) ctxt2;
-            val Mark (s, e) = if null hyps then m1 else under_hyps m1;
-          in (botc r s e ctxt3 lt, lt, hyps, zs) end
-
-        (*one application of the taken rule a at the node's current term ct (K1 rev3 A4): the
-          premises in the walk order; after one whose walk changed argument i, a new choice when
-          the choice reads i, which ends the application when it gives another rule or none;
-          then, when i is in restart_reads and the weakened mark is not due, the same rule anew
-          from the last choice; else the weakened mark becomes due when i is in hyp_reads.
-          start: a new start at a term*)
-        and apply_one rel entry (a: taken, report: report) spine ctxt ct start =
-          let
-            val _ = tick run Simp_Stats.Applications;
-            val rule = #rule a;
-            val n = length (#args a);
-            val (cf, cargs) = strip_args n ct;
-            (*the arguments the rule does not read: their left-side variable at the current value*)
-            val (instT, insts1, key, inc) = unread_inst run a cargs;
-            val reads = reads_at rel entry;
-            fun newkey (p: premise) = key (incr_var inc (#new p));
-            fun changed_args outs = map_filter (fn (i, (_, SOME _)) => SOME i | _ => NONE) outs;
-            (*the term with the new values of the arguments walked so far*)
-            fun current outs =
-              fold (fn (i, ca) => fn cu =>
-                  Thm.apply cu
-                    (case AList.lookup (op =) outs i of
-                      SOME (_, SOME (_, _, value)) => value
-                    | _ => ca))
-                (map_index I cargs) cf;
-            (*the choice at the current term after a change of a read argument: the same rule,
-              its instance with the merged report, which becomes the last choice; or the choice*)
-            fun again outs =
-              let
-                val _ = tick run Simp_Stats.Reselections;
-                val choice as (opt, rep') = select run rel entry ctxt (current outs);
-                val same =
-                  (case opt of
-                    SOME c =>
-                      let val (b, dep) = same_choice run ctxt a c in
-                        if b then
-                          SOME (c, {eq_matched = #eq_matched rep', rel_out = #rel_out rep',
-                            dep = distinct (op =) (#dep rep' @ dep)})
-                        else NONE
-                      end
-                  | NONE => NONE);
-              in (same, choice) end;
-            (*the premises not entered: their new values are their old ones*)
-            fun rest ps insts outs =
-              fold (fn p: premise => fn (insts', outs') =>
-                  (Vars.update (newkey p, nth cargs (#arg p)) insts',
-                    (#arg p, (nth spine (#arg p), NONE)) :: outs'))
-                ps (insts, outs);
-            (*the premises in the walk order: the new values, what each argument gives, the last
-              choice lc (its instance and report), whether the weakened mark is due, and what
-              starts next when the application ends before its last premise*)
-            fun process [] insts outs lc due = (insts, outs, lc, due, NONE)
-              | process ((p: premise) :: ps) insts outs lc due =
-                  let
-                    val i = #arg p;
-                    val v = nth cargs i;
-                    fun unchanged m =
-                      process ps (Vars.update (newkey p, v) insts) ((i, (m, NONE)) :: outs) lc
-                        due;
-                  in
-                    (case nth (#args a) i of
-                      Enter (_, r) =>
-                        let
-                          fun prem () =
-                            Thm.instantiate_beta_cterm (instT, insts)
-                              (Thm.cprem_of (#rthm a) (#index p + 1));
-                          val (res, lt, hyps, zs) = enter_premise p r prem v (nth spine i) ctxt;
-                          fun changed value proof eq m =
-                            let
-                              val insts' = Vars.update (newkey p, value) insts;
-                              val outs' = (i, (wrap zs m, SOME (proof, eq, value))) :: outs;
-                              (*the application ends after this premise, then next starts*)
-                              fun stop next =
-                                let val (insts'', outs'') = rest ps insts' outs'
-                                in (insts'', outs'', lc, due, SOME next) end;
-                              (*the same rule, last chosen as lc': anew from lc' (A4 (ii)), or
-                                the application goes on (A4 (iii), (iv)); a refused start makes
-                                the weakened mark due*)
-                              fun same_rule lc' =
-                                if member (op =) (#restart_reads rule) i andalso not due then
-                                  if start (current outs') then
-                                    (tick run Simp_Stats.Restarts; stop (SOME (#1 lc'), #2 lc'))
-                                  else process ps insts' outs' lc' true
-                                else
-                                  process ps insts' outs' lc'
-                                    (due orelse member (op =) (#hyp_reads rule) i);
-                            in
-                              if not (member (op =) reads i) then same_rule lc
-                              else
-                                (case again outs' of
-                                  (SOME lc', _) => same_rule lc'
-                                | (NONE, choice) =>
-                                    if start (current outs') then stop choice
-                                    else process ps insts' outs' lc true)
-                            end;
-                          fun no_hyp th =
-                            not (exists (fn h =>
-                              member (op aconv) (Thm.hyps_of th) (Thm.term_of h)) hyps);
-                        in
-                          (case res of
-                            Same m => unchanged (wrap zs m)
-                          | Eq (th, m) =>
-                              let val rhs = Thm.rhs_of th in
-                                if Thm.term_of rhs aconv Thm.term_of lt then unchanged (wrap zs m)
-                                else
-                                  changed (fold_rev Thm.lambda_name zs rhs)
-                                    (close_premise hyps zs
-                                      (case r of
-                                        NONE => th
-                                      | SOME mb => Thm.implies_elim (#of_eq mb (lt, rhs)) th))
-                                    (if no_hyp th then SOME (th, zs) else NONE) m
-                              end
-                          | Steps (st, m) =>
-                              changed (fold_rev Thm.lambda_name zs (#rhs st))
-                                (close_premise hyps zs (#thm st)) NONE m)
-                        end
-                    | Frozen => unchanged (nth spine i))
-                  end;
-            val (insts, outs, (_, rep), due, next) =
-              process (#premises rule) insts1 [] (a, report) false;
-            val spine' = map_index (fn (i, m) =>
-              (case AList.lookup (op =) outs i of SOME (m', _) => m' | NONE => m)) spine;
-            val changed = sort int_ord (changed_args outs);
-            fun out i = AList.lookup (op =) outs i;
-            val result =
-              if null changed then same_plain
-              else if
-                forall (fn i =>
-                  (case out i of SOME (_, SOME (_, SOME _, _)) => true | _ => false)) changed
-              then
-                let
-                  val eqs =
-                    map_index (fn (i, v) =>
-                      (case out i of
-                        SOME (_, SOME (_, SOME e, _)) => abstracted e v
-                      | _ => Thm.reflexive v)) cargs;
-                in
-                  tick run Simp_Stats.Combinations;
-                  Eq (fold (fn e => fn acc => Thm.combination acc e) eqs (Thm.reflexive cf),
-                    plain)
-                end
-              else
-                rule_instance run ctxt a ct (instT, insts) (fn p => fn prem =>
-                  (case out (#arg p) of
-                    SOME (_, SOME (pr, _, _)) => pr
-                  | _ => fill run p (arg_rel a (#arg p)) prem (nth cargs (#arg p)) ctxt));
-            (*one step of Simp_Steps per application that changed the term*)
-            val _ = if null changed then () else Simp_Steps.step ctxt;
-          in
-            (case next of
-              NONE => Finished (result, spine', due, rep)
-            | SOME choice => Stopped (result, spine', choice))
-          end
-
-        and botc_fun skel ext ctxt t0 ct =
-          (case ext of
-            Today => botc NONE (skel_fun skel) Today ctxt ct
-          | _ =>
-              let val Mark (s, e) = know_fun run ctxt (Thm.term_of t0) skel ext
-              in botc NONE s e ctxt ct end)
-
-        and botc_arg skel ext ctxt t0 cu =
-          (case ext of
-            Today => botc NONE (skel_arg skel) Today ctxt cu
-          | _ =>
-              let val Mark (s, e) = know_arg run ctxt (Thm.term_of t0) skel ext
-              in botc NONE s e ctxt cu end)
-
-        (*today's descent: its arguments at \<equiv>, its result an \<equiv> theorem*)
-        and descent skel ext congs h ts ctxt t0 =
-          let
-            fun appc () =
-              let val (ct, cu) = Thm.dest_comb t0 in
-                (case botc_fun skel ext ctxt t0 ct of
-                  Eq (thm1, m1) =>
-                    (case botc_arg skel ext ctxt t0 cu of
-                      Eq (thm2, m2) => Eq (Thm.combination thm1 thm2, app m1 m2)
-                    | Same m2 => Eq (Thm.combination thm1 (Thm.reflexive cu), app m1 m2)
-                    | Steps _ => raise Fail "appc")
-                | Same m1 =>
-                    (case botc_arg skel ext ctxt t0 cu of
-                      Eq (thm1, m2) => Eq (Thm.combination (Thm.reflexive ct) thm1, app m1 m2)
-                    | Same m2 => same (app m1 m2)
-                    | Steps _ => raise Fail "appc")
-                | Steps _ => raise Fail "appc")
-              end;
-
-     (*Prefer congprocs over plain cong rules. In congprocs prefer most specific rules.
-       If there is a matching congproc, then look into the result:
-         1. plain equality: consider normalisation complete (just as with a plain congruence rule),
-         2. conditional rule: treat like congruence rules like SOME cong case below.*)
-
-            fun app_cong () =
-              (case app_congprocs ctxt t0 of
-                SOME (thm, _) => SOME thm
-              | NONE => Option.mapPartial (Congtab.lookup (fst congs)) (cong_name h));
-          in
-            (case app_cong () of
-              NONE => appc ()
-            | SOME cong =>
-     (*post processing: some partial applications h t1 ... tj, j <= length ts,
-       may be a redex. Example: map (\<lambda>x. x) = (\<lambda>xs. xs) wrt map_cong*)
-               (let
-                  val thm = congc (prover ctxt) ctxt maxidx cong t0;
-                  val t = the_default t0 (Option.map Thm.rhs_of thm);
-                  val (cl, cr) = Thm.dest_comb t
-                    handle CTERM _ => Thm.dest_comb t0;  (*e.g. congproc has
-                      normalized such that head is removed from t*)
-                  val known = after_prover run ctxt skel ext cong t0 t;
-                  val r = of_option thm (spine_of known);
-                in
-                  (case post_process h (length ts) (Option.map #1 known) ctxt cl of
-                    NONE => r
-                  | SOME (thm', m') =>
-                      compose r (Eq (Thm.combination thm' (Thm.reflexive cr),
-                        app (unkept m') (last_of known))))
-                end handle Pattern.MATCH => appc ()))
-          end
-
-        (*the post-processing walk: never enters an argument; every leaf Kept when one is
-          recorded*)
-        and post_process h k leaves ctxt cl =
-          let
-            val r =
-              (case leaves of
-                SOME ms =>
-                  if exists (not o is_plain) ms then
-                    botc NONE (list_comb (h, map_index (fn (i, _) => Var (("", i + 1), dummyT)) ms))
-                      (Env (fold_index (fn (i, m) =>
-                        Vars.update ((("", i + 1), dummyT), Mark (skel0, Kept m))) ms Vars.empty))
-                      ctxt cl
-                  else botc NONE (list_comb (h, replicate k dVar)) Today ctxt cl
-              | NONE => botc NONE (list_comb (h, replicate k dVar)) Today ctxt cl);
-          in
-            (case r of
-              Same _ => NONE
-            | Eq (thm', m') => SOME (thm', m')
-            | Steps _ => raise Fail "post_process")
-          end
-
-        and impc skel ext ctxt ct =
-          if mutsimp then mut_impc0 [] [] ct skel ext [] [] ctxt
-          else nonmut_impc skel ext ct ctxt
-
-        and rules_of_prem prem ctxt =
-          if maxidx_of_term (Thm.term_of prem) <> ~1
-          then
-           (cond_tracing ctxt (fn () =>
-              print_term ctxt
-                "Cannot add premise as rewrite rule because it contains (type) unknowns:"
-                (Thm.term_of prem));
-            (([], NONE), ctxt))
-          else
-            let
-              val (asm, ctxt') = Thm.assume_hyps prem ctxt;
-              val (rews, ctxt'') = extract_safe_rrules asm ctxt';
-            in ((rews, SOME asm), ctxt'') end
-
-
-        (*the one place where the traversal adds premises: the slot of the context describes
-          its set of assumed propositions (B2.3)*)
-        and add_rrules (rrss, asms) ctxt =
-          let
-            val asms' = map_filter I asms;
-            val ctxt' = (fold o fold) insert_rrule rrss ctxt |> add_prems asms';
-          in if #active run then assume_set run ctxt asms' ctxt' else ctxt' end
-
-        and disch r prem eq =
-          let
-            val (lhs, rhs) = Thm.dest_equals (Thm.cprop_of eq);
-            val eq' =
-              Thm.implies_elim
-                (Thm.instantiate (TVars.empty, Vars.make3 (vA, prem) (vB, lhs) (vC, rhs))
-                  Drule.imp_cong)
-                (Thm.implies_intr prem eq);
-          in
-            if not r then eq'
-            else
-              let
-                val (prem', concl) = Thm.dest_implies lhs;
-                val (prem'', _) = Thm.dest_implies rhs;
-              in
-                Thm.transitive
-                  (Thm.transitive
-                    (Thm.instantiate (TVars.empty, Vars.make3 (vA, prem') (vB, prem) (vC, concl))
-                      Drule.swap_prems_eq)
-                    eq')
-                  (Thm.instantiate (TVars.empty, Vars.make3 (vA, prem) (vB, prem'') (vC, concl))
-                    Drule.swap_prems_eq)
-              end
-          end
-
-        (*ms: the marks of prems; r: the result of the conclusion*)
-        and rebuild [] _ _ r _ _ _ = r
-          | rebuild (prem :: prems) (m :: ms) concl r (_ :: rrss) (_ :: asms) ctxt =
-              let
-                val ctxt' = add_rrules (rev rrss, rev asms) ctxt;
-                val concl' = Drule.mk_implies (prem, rhs_of concl r);
-                val mc = imp_mark m (mark_of r);
-              in
-                (case rewritec run NONE NONE ctxt' concl' mc of
-                  NONE =>
-                    rebuild prems ms concl'
-                      (case r of
-                        Same _ => same mc
-                      | Eq (eq, _) => Eq (disch false prem eq, mc)
-                      | Steps _ => raise Fail "rebuild")
-                      rrss asms ctxt
-                | SOME (Eq (eq', _), Mark (s, e)) =>
-                    eq_then
-                      (fold (disch false) prems
-                        (case r of
-                          Eq (eq, _) => Thm.transitive (disch false prem eq) eq'
-                        | _ => eq'))
-                      (mut_impc0 (rev prems) (rev ms) (Thm.rhs_of eq') s e (rev rrss) (rev asms)
-                        ctxt)
-                | SOME _ => raise Fail "rebuild")
-              end
-
-        (*skel, ext: the knowledge of concl*)
-        and mut_impc0 prems ms concl skel ext rrss asms ctxt =
-          let
-            val prems' = strip_imp_prems concl;
-            val ((rrss', asms'), ctxt') = fold_map rules_of_prem prems' ctxt |>> split_list;
-            val (ms', cm) =
-              (case ext of
-                Today => (replicate (length prems') fresh, fresh)
-              | _ => imp_parts run ctxt (Thm.term_of concl) (length prems') skel ext);
-          in
-            mut_impc (prems @ prems') (strip_imp_concl concl) cm (rrss @ rrss')
-              (asms @ asms') (ms @ ms') [] [] [] [] [] ctxt' ~1 ~1
-          end
-
-        (*cm: the knowledge of concl; ms, ms': the premises' marks, kept across rounds*)
-        and mut_impc [] concl cm [] [] [] prems' rrss' asms' ms' eqns ctxt changed k =
-            eq_opt_then (fold (fn (eq1, prem) => fn eq2 => transitive1 eq1
-                (Option.map (disch false prem) eq2)) (eqns ~~ prems') NONE)
-              (if changed > 0 then
-                 mut_impc (rev prems') concl cm (rev rrss') (rev asms') (rev ms')
-                   [] [] [] [] [] ctxt ~1 changed
+                  val (f, ts) = strip_comb (Thm.term_of (Thm.dest_fun cur'));
+                  val rD =
+                    descent run skel0 (Open (form_of_spine spine1)) congs f ts ctxt cur';
+                in after_descent (SOME e) h (#dep report1) r' cur' rD end)
+          end)
+    (*the walk and the node's mark, decided by the last application (A6): the weakened
+      mark when it became due there, else the ordinary mark*)
+    and finish e h (a: taken) report r spine due cur =
+      let
+        val t1 = rhs_of t0 r;
+        val n = length spine;
+        val form = form_of_spine spine;
+        val (cl, cr) = Thm.dest_comb t1;
+      in
+        (case post_process run h (n - 1) (SOME (take (n - 1) spine)) ctxt cl of
+          NONE =>
+            with_mark r
+              (if due then
+                (tick run Simp_Stats.Weakened_Marks; weakened run ctxt rel false form)
                else
-                 let val Mark (s, e) = under_hyps cm in
-                   rebuild prems' ms' concl
-                     (botc NONE s e (add_rrules (rev rrss', rev asms') ctxt) concl)
-                     rrss' asms' ctxt
-                 end)
-
-          | mut_impc (prem :: prems) concl cm (rrs :: rrss) (asm :: asms) (m :: ms)
-              prems' rrss' asms' ms' eqns ctxt changed k =
-            let
-              fun unchanged m' =
-                mut_impc prems concl cm rrss asms ms (prem :: prems')
-                  (rrs :: rrss') (asm :: asms') (m' :: ms') (NONE :: eqns) ctxt changed
-                  (if k = 0 then 0 else k - 1);
+                (check_finish run rel e ctxt a cur t1;
+                 done run ctxt rel false
+                  (eq_complete_of run ctxt rel a report form (Thm.term_of t1))
+                  (#dep report) form))
+        | SOME (thm', m') =>
+            let val r' = compose r (Eq (Thm.combination thm' (Thm.reflexive cr), plain))
             in
-              if k = 0 then unchanged m
-              else
-                let val Mark (s, e) = under_hyps m in
-                  (case botc NONE s e (add_rrules (rev rrss' @ rrss, rev asms' @ asms) ctxt) prem of
-                    Same m' => unchanged m'
-                  | Eq (eqn, m') =>
-                      let
-                        val prem' = Thm.rhs_of eqn;
-                        val tprems = map Thm.term_of prems;
-                        val i = 1 + fold Integer.max (map (fn p =>
-                          find_index (fn q => q aconv p) tprems) (Thm.hyps_of eqn)) ~1;
-                        val ((rrs', asm'), ctxt') = rules_of_prem prem' ctxt;
-                      in
-                        mut_impc prems concl cm rrss asms ms (prem' :: prems')
-                          (rrs' :: rrss') (asm' :: asms') (m' :: ms')
-                          (SOME (fold_rev (disch true)
-                            (take i prems)
-                            (Drule.imp_cong_rule eqn (Thm.reflexive (Drule.list_implies
-                              (drop i prems, concl))))) :: eqns)
-                          ctxt' (length prems') ~1
-                      end
-                  | Steps _ => raise Fail "mut_impc")
-                end
-            end
+              went_on := true;
+              tick run Simp_Stats.Reselections;
+              compose r'
+                (subc run rel skel0 (Open (App (unkept m', List.last spine))) false ctxt
+                  (rhs_of t0 r'))
+            end)
+      end
+    (*after the existing descent at cur, rD its result, dep the answers of the choice
+      that chose nothing there: a new choice where it changed what the choice reads*)
+    and after_descent entry h dep r cur rD =
+      let
+        val r' = compose r rD;
+        val t1 = rhs_of cur rD;
+        val m = mark_of rD;
+        val (h1, n1) = head_and_arity (Thm.term_of t1);
+        fun weakened_result () =
+          (tick run Simp_Stats.Weakened_Marks;
+           with_mark r' (weakened run ctxt rel true (form_of ctxt cur m)));
+        fun again e h' =
+          if not (start t1) then weakened_result ()
+          else
+           (tick run Simp_Stats.Reselections;
+            (case select run rel e ctxt t1 of
+              (SOME a, report) =>
+                apply e h' (a, report) r'
+                  (spine_knowledge run ctxt (Thm.term_of t1) skel0
+                    (Open (form_of ctxt cur m)) n1) t1
+            | (NONE, report) => with_dep run rel ctxt (#dep report) r'));
+      in
+        if is_same rD then with_dep run rel ctxt dep r'
+        else if h1 aconv h andalso n1 = arity cur then
+          (case entry of
+            SOME e =>
+              if args_changed (reads_at rel e) cur t1 then again e h
+              else with_dep run rel ctxt dep r'
+          | NONE => r')
+        else if not (holds_at_eq m) then
+          (went_on := true;
+           tick run Simp_Stats.Reselections;
+           compose r' (subc run rel skel0 (Open (form_of ctxt cur m)) false ctxt t1))
+        else
+          (case entry_with_rules_at rel ext_tab h1 of
+            SOME e => again e h1
+          | NONE => with_dep run rel ctxt dep r')
+      end;
+    val r =
+      (case choice of
+        (SOME a, report) =>
+          apply (the entry) h (a, report) same_plain
+            (spine_knowledge run ctxt (Thm.term_of t0) skel ext (arity t0)) t0
+      | (NONE, report) =>
+          let val (f, ts) = strip_comb (Thm.term_of (Thm.dest_fun t0)) in
+            after_descent entry h (#dep report) same_plain t0
+              (descent run skel ext congs f ts ctxt t0)
+          end);
+  in
+    (*an application that came back to t0 changed nothing (A5.2)*)
+    if ! went_on andalso not (is_same r) andalso
+      Thm.term_of (rhs_of t0 r) aconv Thm.term_of t0
+    then same (mark_of r) else r
+  end
 
-        (*legacy code -- only for backwards compatibility*)
-        and nonmut_impc skel ext ct ctxt =
+(*the argument v entered at the premise of p (prem makes its instance, needed only for
+  \<And>-variables and hypotheses) at the relation r, under its hypotheses: the result,
+  the left related term, the hypotheses, the \<And>-variables*)
+and enter_premise run (p: premise) r prem v (m as Mark (s0, e0)) ctxt =
+  if null (#params p) andalso null (#hyps p) then (botc run r s0 e0 ctxt v, v, [], [])
+  else
+  let
+    val (body, lt, zs, ctxt1, m1) =
+      fix_params run (length (#params p)) (prem ()) v m [] ctxt;
+    val (hyps, _) = strip_hyps (length (#hyps p)) body;
+    val ((rrss, asms), ctxt2) = fold_map rules_of_prem hyps ctxt1 |>> split_list;
+    val ctxt3 = if null hyps then ctxt1 else add_rrules run (rrss, asms) ctxt2;
+    val Mark (s, e) = if null hyps then m1 else under_hyps m1;
+  in (botc run r s e ctxt3 lt, lt, hyps, zs) end
+
+(*one application of the taken rule a at the node's current term ct (K1 rev3 A4): the
+  premises in the walk order; after one whose walk changed argument i, a new choice when
+  the choice reads i, which ends the application when it gives another rule or none;
+  then, when i is in restart_reads and the weakened mark is not due, the same rule anew
+  from the last choice; else the weakened mark becomes due when i is in hyp_reads.
+  start: a new start at a term*)
+and apply_one run rel entry (a: taken, report: report) spine ctxt ct start =
+  let
+    val _ = tick run Simp_Stats.Applications;
+    val rule = #rule a;
+    val n = length (#args a);
+    val (cf, cargs) = strip_args n ct;
+    (*the arguments the rule does not read: their left-side variable at the current value*)
+    val (instT, insts1, key, inc) = unread_inst run a cargs;
+    val reads = reads_at rel entry;
+    fun newkey (p: premise) = key (incr_var inc (#new p));
+    fun changed_args outs = map_filter (fn (i, (_, SOME _)) => SOME i | _ => NONE) outs;
+    (*the term with the new values of the arguments walked so far*)
+    fun current outs =
+      fold (fn (i, ca) => fn cu =>
+          Thm.apply cu
+            (case AList.lookup (op =) outs i of
+              SOME (_, SOME (_, _, value)) => value
+            | _ => ca))
+        (map_index I cargs) cf;
+    (*the choice at the current term after a change of a read argument: the same rule,
+      its instance with the merged report, which becomes the last choice; or the choice*)
+    fun again outs =
+      let
+        val _ = tick run Simp_Stats.Reselections;
+        val choice as (opt, rep') = select run rel entry ctxt (current outs);
+        val same =
+          (case opt of
+            SOME c =>
+              let val (b, dep) = same_choice run ctxt a c in
+                if b then
+                  SOME (c, {eq_matched = #eq_matched rep', rel_out = #rel_out rep',
+                    dep = distinct (op =) (#dep rep' @ dep)})
+                else NONE
+              end
+          | NONE => NONE);
+      in (same, choice) end;
+    (*the premises not entered: their new values are their old ones*)
+    fun rest ps insts outs =
+      fold (fn p: premise => fn (insts', outs') =>
+          (Vars.update (newkey p, nth cargs (#arg p)) insts',
+            (#arg p, (nth spine (#arg p), NONE)) :: outs'))
+        ps (insts, outs);
+    (*the premises in the walk order: the new values, what each argument gives, the last
+      choice lc (its instance and report), whether the weakened mark is due, and what
+      starts next when the application ends before its last premise*)
+    fun process [] insts outs lc due = (insts, outs, lc, due, NONE)
+      | process ((p: premise) :: ps) insts outs lc due =
           let
-            val (prem, conc) = Thm.dest_implies ct;
-            val parts =
-              (case ext of
-                Today => NONE
-              | _ => SOME (imp_parts run ctxt (Thm.term_of ct) 1 skel ext));
-            val pm = (case parts of SOME ([pm], _) => pm | _ => fresh);
-            val cm = (case parts of SOME (_, cm) => cm | NONE => fresh);
-            val r1 =
-              if simprem then let val Mark (s, e) = under_hyps pm in botc NONE s e ctxt prem end
-              else (case ext of Today => same_plain | _ => Same fresh);
-            val prem1 = rhs_of prem r1;
-            val ctxt1 =
-              if not useprem then ctxt
-              else
-                let val ((rrs, asm), ctxt') = rules_of_prem prem1 ctxt
-                in add_rrules ([rrs], [asm]) ctxt' end;
-            val Mark (cs, ce) = under_hyps cm;
+            val i = #arg p;
+            val v = nth cargs i;
+            fun unchanged m =
+              process ps (Vars.update (newkey p, v) insts) ((i, (m, NONE)) :: outs) lc
+                due;
           in
-            (case botc NONE cs ce ctxt1 conc of
-              Same mB =>
-                (case r1 of
-                  Same mA => same (imp_mark mA mB)
-                | Eq (thm1', mA) =>
-                    Eq (Drule.imp_cong_rule thm1' (Thm.reflexive conc), imp_mark mA mB)
-                | Steps _ => raise Fail "nonmut_impc")
-            | Eq (thm2, mB) =>
-                let val thm2' = disch false prem1 thm2 in
-                  (case r1 of
-                    Same mA => Eq (thm2', imp_mark mA mB)
-                  | Eq (thm1', mA) =>
-                      Eq (Thm.transitive (Drule.imp_cong_rule thm1' (Thm.reflexive conc)) thm2',
-                        imp_mark mA mB)
-                  | Steps _ => raise Fail "nonmut_impc")
+            (case nth (#args a) i of
+              Enter (_, r) =>
+                let
+                  fun prem () =
+                    Thm.instantiate_beta_cterm (instT, insts)
+                      (Thm.cprem_of (#rthm a) (#index p + 1));
+                  val (res, lt, hyps, zs) = enter_premise run p r prem v (nth spine i) ctxt;
+                  fun changed value proof eq m =
+                    let
+                      val insts' = Vars.update (newkey p, value) insts;
+                      val outs' = (i, (wrap zs m, SOME (proof, eq, value))) :: outs;
+                      (*the application ends after this premise, then next starts*)
+                      fun stop next =
+                        let val (insts'', outs'') = rest ps insts' outs'
+                        in (insts'', outs'', lc, due, SOME next) end;
+                      (*the same rule, last chosen as lc': anew from lc' (A4 (ii)), or
+                        the application goes on (A4 (iii), (iv)); a refused start makes
+                        the weakened mark due*)
+                      fun same_rule lc' =
+                        if member (op =) (#restart_reads rule) i andalso not due then
+                          if start (current outs') then
+                            (tick run Simp_Stats.Restarts; stop (SOME (#1 lc'), #2 lc'))
+                          else process ps insts' outs' lc' true
+                        else
+                          process ps insts' outs' lc'
+                            (due orelse member (op =) (#hyp_reads rule) i);
+                    in
+                      if not (member (op =) reads i) then same_rule lc
+                      else
+                        (case again outs' of
+                          (SOME lc', _) => same_rule lc'
+                        | (NONE, choice) =>
+                            if start (current outs') then stop choice
+                            else process ps insts' outs' lc true)
+                    end;
+                  fun no_hyp th =
+                    not (exists (fn h =>
+                      member (op aconv) (Thm.hyps_of th) (Thm.term_of h)) hyps);
+                in
+                  (case res of
+                    Same m => unchanged (wrap zs m)
+                  | Eq (th, m) =>
+                      let val rhs = Thm.rhs_of th in
+                        if Thm.term_of rhs aconv Thm.term_of lt then unchanged (wrap zs m)
+                        else
+                          changed (fold_rev Thm.lambda_name zs rhs)
+                            (close_premise hyps zs
+                              (case r of
+                                NONE => th
+                              | SOME mb => Thm.implies_elim (#of_eq mb (lt, rhs)) th))
+                            (if no_hyp th then SOME (th, zs) else NONE) m
+                      end
+                  | Steps (st, m) =>
+                      changed (fold_rev Thm.lambda_name zs (#rhs st))
+                        (close_premise hyps zs (#thm st)) NONE m)
                 end
-            | Steps _ => raise Fail "nonmut_impc")
+            | Frozen => unchanged (nth spine i))
           end;
+    val (insts, outs, (_, rep), due, next) =
+      process (#premises rule) insts1 [] (a, report) false;
+    val spine' = map_index (fn (i, m) =>
+      (case AList.lookup (op =) outs i of SOME (m', _) => m' | NONE => m)) spine;
+    val changed = sort int_ord (changed_args outs);
+    fun out i = AList.lookup (op =) outs i;
+    val result =
+      if null changed then same_plain
+      else if
+        forall (fn i =>
+          (case out i of SOME (_, SOME (_, SOME _, _)) => true | _ => false)) changed
+      then
+        let
+          val eqs =
+            map_index (fn (i, v) =>
+              (case out i of
+                SOME (_, SOME (_, SOME e, _)) => abstracted e v
+              | _ => Thm.reflexive v)) cargs;
+        in
+          tick run Simp_Stats.Combinations;
+          Eq (fold (fn e => fn acc => Thm.combination acc e) eqs (Thm.reflexive cf),
+            plain)
+        end
+      else
+        rule_instance run ctxt a ct (instT, insts) (fn p => fn prem =>
+          (case out (#arg p) of
+            SOME (_, SOME (pr, _, _)) => pr
+          | _ => fill run p (arg_rel a (#arg p)) prem (nth cargs (#arg p)) ctxt));
+    (*one step of Simp_Steps per application that changed the term*)
+    val _ = if null changed then () else Simp_Steps.step ctxt;
+  in
+    (case next of
+      NONE => Finished (result, spine', due, rep)
+    | SOME choice => Stopped (result, spine', choice))
+  end
 
-      in try_botc end;
+and botc_fun run skel ext ctxt t0 ct =
+  (case ext of
+    Today => botc run NONE (skel_fun skel) Today ctxt ct
+  | _ =>
+      let val Mark (s, e) = know_fun run ctxt (Thm.term_of t0) skel ext
+      in botc run NONE s e ctxt ct end)
+
+and botc_arg run skel ext ctxt t0 cu =
+  (case ext of
+    Today => botc run NONE (skel_arg skel) Today ctxt cu
+  | _ =>
+      let val Mark (s, e) = know_arg run ctxt (Thm.term_of t0) skel ext
+      in botc run NONE s e ctxt cu end)
+
+(*today's descent: its arguments at \<equiv>, its result an \<equiv> theorem*)
+and descent run skel ext congs h ts ctxt t0 =
+  let
+    fun appc () =
+      let val (ct, cu) = Thm.dest_comb t0 in
+        (case botc_fun run skel ext ctxt t0 ct of
+          Eq (thm1, m1) =>
+            (case botc_arg run skel ext ctxt t0 cu of
+              Eq (thm2, m2) => Eq (Thm.combination thm1 thm2, app m1 m2)
+            | Same m2 => Eq (Thm.combination thm1 (Thm.reflexive cu), app m1 m2)
+            | Steps _ => raise Fail "appc")
+        | Same m1 =>
+            (case botc_arg run skel ext ctxt t0 cu of
+              Eq (thm1, m2) => Eq (Thm.combination (Thm.reflexive ct) thm1, app m1 m2)
+            | Same m2 => same (app m1 m2)
+            | Steps _ => raise Fail "appc")
+        | Steps _ => raise Fail "appc")
+      end;
+
+(*Prefer congprocs over plain cong rules. In congprocs prefer most specific rules.
+If there is a matching congproc, then look into the result:
+ 1. plain equality: consider normalisation complete (just as with a plain congruence rule),
+ 2. conditional rule: treat like congruence rules like SOME cong case below.*)
+
+    fun app_cong () =
+      (case app_congprocs ctxt t0 of
+        SOME (thm, _) => SOME thm
+      | NONE => Option.mapPartial (Congtab.lookup (fst congs)) (cong_name h));
+  in
+    (case app_cong () of
+      NONE => appc ()
+    | SOME cong =>
+(*post processing: some partial applications h t1 ... tj, j <= length ts,
+may be a redex. Example: map (\<lambda>x. x) = (\<lambda>xs. xs) wrt map_cong*)
+       (let
+          val thm = congc (#prover run ctxt) ctxt (#maxidx run) cong t0;
+          val t = the_default t0 (Option.map Thm.rhs_of thm);
+          val (cl, cr) = Thm.dest_comb t
+            handle CTERM _ => Thm.dest_comb t0;  (*e.g. congproc has
+              normalized such that head is removed from t*)
+          val known = after_prover run ctxt skel ext cong t0 t;
+          val r = of_option thm (spine_of known);
+        in
+          (case post_process run h (length ts) (Option.map #1 known) ctxt cl of
+            NONE => r
+          | SOME (thm', m') =>
+              compose r (Eq (Thm.combination thm' (Thm.reflexive cr),
+                app (unkept m') (last_of known))))
+        end handle Pattern.MATCH => appc ()))
+  end
+
+(*the post-processing walk: never enters an argument; every leaf Kept when one is
+  recorded*)
+and post_process run h k leaves ctxt cl =
+  let
+    val r =
+      (case leaves of
+        SOME ms =>
+          if exists (not o is_plain) ms then
+            botc run NONE (list_comb (h, map_index (fn (i, _) => Var (("", i + 1), dummyT)) ms))
+              (Env (fold_index (fn (i, m) =>
+                Vars.update ((("", i + 1), dummyT), Mark (skel0, Kept m))) ms Vars.empty))
+              ctxt cl
+          else botc run NONE (list_comb (h, replicate k dVar)) Today ctxt cl
+      | NONE => botc run NONE (list_comb (h, replicate k dVar)) Today ctxt cl);
+  in
+    (case r of
+      Same _ => NONE
+    | Eq (thm', m') => SOME (thm', m')
+    | Steps _ => raise Fail "post_process")
+  end
+
+and impc run skel ext ctxt ct =
+  let val (_, _, mutsimp) = #mode run in
+    if mutsimp then mut_impc0 run [] [] ct skel ext [] [] ctxt
+    else nonmut_impc run skel ext ct ctxt
+  end
+
+and rules_of_prem prem ctxt =
+  if maxidx_of_term (Thm.term_of prem) <> ~1
+  then
+   (cond_tracing ctxt (fn () =>
+      print_term ctxt
+        "Cannot add premise as rewrite rule because it contains (type) unknowns:"
+        (Thm.term_of prem));
+    (([], NONE), ctxt))
+  else
+    let
+      val (asm, ctxt') = Thm.assume_hyps prem ctxt;
+      val (rews, ctxt'') = extract_safe_rrules asm ctxt';
+    in ((rews, SOME asm), ctxt'') end
+
+
+(*the one place where the traversal adds premises: the slot of the context describes
+  its set of assumed propositions (B2.3)*)
+and add_rrules run (rrss, asms) ctxt =
+  let
+    val asms' = map_filter I asms;
+    val ctxt' = (fold o fold) insert_rrule rrss ctxt |> add_prems asms';
+  in if is_some (#ext run) then assume_set run ctxt asms' ctxt' else ctxt' end
+
+and disch r prem eq =
+  let
+    val (lhs, rhs) = Thm.dest_equals (Thm.cprop_of eq);
+    val eq' =
+      Thm.implies_elim
+        (Thm.instantiate (TVars.empty, Vars.make3 (vA, prem) (vB, lhs) (vC, rhs))
+          Drule.imp_cong)
+        (Thm.implies_intr prem eq);
+  in
+    if not r then eq'
+    else
+      let
+        val (prem', concl) = Thm.dest_implies lhs;
+        val (prem'', _) = Thm.dest_implies rhs;
+      in
+        Thm.transitive
+          (Thm.transitive
+            (Thm.instantiate (TVars.empty, Vars.make3 (vA, prem') (vB, prem) (vC, concl))
+              Drule.swap_prems_eq)
+            eq')
+          (Thm.instantiate (TVars.empty, Vars.make3 (vA, prem) (vB, prem'') (vC, concl))
+            Drule.swap_prems_eq)
+      end
+  end
+
+(*ms: the marks of prems; r: the result of the conclusion*)
+and rebuild run [] _ _ r _ _ _ = r
+  | rebuild run (prem :: prems) (m :: ms) concl r (_ :: rrss) (_ :: asms) ctxt =
+      let
+        val ctxt' = add_rrules run (rev rrss, rev asms) ctxt;
+        val concl' = Drule.mk_implies (prem, rhs_of concl r);
+        val mc = imp_mark m (mark_of r);
+      in
+        (case rewritec run NONE NONE ctxt' concl' mc of
+          NONE =>
+            rebuild run prems ms concl'
+              (case r of
+                Same _ => same mc
+              | Eq (eq, _) => Eq (disch false prem eq, mc)
+              | Steps _ => raise Fail "rebuild")
+              rrss asms ctxt
+        | SOME (Eq (eq', _), Mark (s, e)) =>
+            eq_then
+              (fold (disch false) prems
+                (case r of
+                  Eq (eq, _) => Thm.transitive (disch false prem eq) eq'
+                | _ => eq'))
+              (mut_impc0 run (rev prems) (rev ms) (Thm.rhs_of eq') s e (rev rrss) (rev asms)
+                ctxt)
+        | SOME _ => raise Fail "rebuild")
+      end
+
+(*skel, ext: the knowledge of concl*)
+and mut_impc0 run prems ms concl skel ext rrss asms ctxt =
+  let
+    val prems' = strip_imp_prems concl;
+    val ((rrss', asms'), ctxt') = fold_map rules_of_prem prems' ctxt |>> split_list;
+    val (ms', cm) =
+      (case ext of
+        Today => (replicate (length prems') fresh, fresh)
+      | _ => imp_parts run ctxt (Thm.term_of concl) (length prems') skel ext);
+  in
+    mut_impc run (prems @ prems') (strip_imp_concl concl) cm (rrss @ rrss')
+      (asms @ asms') (ms @ ms') [] [] [] [] [] ctxt' ~1 ~1
+  end
+
+(*cm: the knowledge of concl; ms, ms': the premises' marks, kept across rounds*)
+and mut_impc run [] concl cm [] [] [] prems' rrss' asms' ms' eqns ctxt changed k =
+    eq_opt_then (fold (fn (eq1, prem) => fn eq2 => transitive1 eq1
+        (Option.map (disch false prem) eq2)) (eqns ~~ prems') NONE)
+      (if changed > 0 then
+         mut_impc run (rev prems') concl cm (rev rrss') (rev asms') (rev ms')
+           [] [] [] [] [] ctxt ~1 changed
+       else
+         let val Mark (s, e) = under_hyps cm in
+           rebuild run prems' ms' concl
+             (botc run NONE s e (add_rrules run (rev rrss', rev asms') ctxt) concl)
+             rrss' asms' ctxt
+         end)
+
+  | mut_impc run (prem :: prems) concl cm (rrs :: rrss) (asm :: asms) (m :: ms)
+      prems' rrss' asms' ms' eqns ctxt changed k =
+    let
+      fun unchanged m' =
+        mut_impc run prems concl cm rrss asms ms (prem :: prems')
+          (rrs :: rrss') (asm :: asms') (m' :: ms') (NONE :: eqns) ctxt changed
+          (if k = 0 then 0 else k - 1);
+    in
+      if k = 0 then unchanged m
+      else
+        let val Mark (s, e) = under_hyps m in
+          (case botc run NONE s e (add_rrules run (rev rrss' @ rrss, rev asms' @ asms) ctxt) prem of
+            Same m' => unchanged m'
+          | Eq (eqn, m') =>
+              let
+                val prem' = Thm.rhs_of eqn;
+                val tprems = map Thm.term_of prems;
+                val i = 1 + fold Integer.max (map (fn p =>
+                  find_index (fn q => q aconv p) tprems) (Thm.hyps_of eqn)) ~1;
+                val ((rrs', asm'), ctxt') = rules_of_prem prem' ctxt;
+              in
+                mut_impc run prems concl cm rrss asms ms (prem' :: prems')
+                  (rrs' :: rrss') (asm' :: asms') (m' :: ms')
+                  (SOME (fold_rev (disch true)
+                    (take i prems)
+                    (Drule.imp_cong_rule eqn (Thm.reflexive (Drule.list_implies
+                      (drop i prems, concl))))) :: eqns)
+                  ctxt' (length prems') ~1
+              end
+          | Steps _ => raise Fail "mut_impc")
+        end
+    end
+
+(*legacy code -- only for backwards compatibility*)
+and nonmut_impc run skel ext ct ctxt =
+  let
+    val (simprem, useprem, _) = #mode run;
+    val (prem, conc) = Thm.dest_implies ct;
+    val parts =
+      (case ext of
+        Today => NONE
+      | _ => SOME (imp_parts run ctxt (Thm.term_of ct) 1 skel ext));
+    val pm = (case parts of SOME ([pm], _) => pm | _ => fresh);
+    val cm = (case parts of SOME (_, cm) => cm | NONE => fresh);
+    val r1 =
+      if simprem then let val Mark (s, e) = under_hyps pm in botc run NONE s e ctxt prem end
+      else (case ext of Today => same_plain | _ => Same fresh);
+    val prem1 = rhs_of prem r1;
+    val ctxt1 =
+      if not useprem then ctxt
+      else
+        let val ((rrs, asm), ctxt') = rules_of_prem prem1 ctxt
+        in add_rrules run ([rrs], [asm]) ctxt' end;
+    val Mark (cs, ce) = under_hyps cm;
+  in
+    (case botc run NONE cs ce ctxt1 conc of
+      Same mB =>
+        (case r1 of
+          Same mA => same (imp_mark mA mB)
+        | Eq (thm1', mA) =>
+            Eq (Drule.imp_cong_rule thm1' (Thm.reflexive conc), imp_mark mA mB)
+        | Steps _ => raise Fail "nonmut_impc")
+    | Eq (thm2, mB) =>
+        let val thm2' = disch false prem1 thm2 in
+          (case r1 of
+            Same mA => Eq (thm2', imp_mark mA mB)
+          | Eq (thm1', mA) =>
+              Eq (Thm.transitive (Drule.imp_cong_rule thm1' (Thm.reflexive conc)) thm2',
+                imp_mark mA mB)
+          | Steps _ => raise Fail "nonmut_impc")
+        end
+    | Steps _ => raise Fail "nonmut_impc")
+  end;
+
+(*one call: its run; with extended rules, eq_conv starts another traversal of this call, sharing
+  its cache, with the counters of the context it is given*)
+fun bottomc (mode, prover, maxidx) ctxt0 ct =
+  let
     val stats = Simp_Stats.get ctxt0;
     val _ = Simp_Stats.tick stats Simp_Stats.Simp_Calls;  (*rewrite_cterm is the only caller*)
-  in traversal stats (if active then install_root (force_cache cache) id ctxt0 else ctxt0) end;
+  in
+    if Congtab.is_empty (ext_table (simpset_of ctxt0)) then
+      try_botc {mode = mode, prover = prover, maxidx = maxidx, ext = NONE, stats = stats} ctxt0 ct
+    else
+      let
+        val id = serial ();
+        val cache = new_cache ();
+        val compare = Config.get ctxt0 extended_cong_compare_choices;
+        fun run_of stats : run =
+          let
+            fun run () : run =
+              {mode = mode, prover = prover, maxidx = maxidx, stats = stats,
+                ext = SOME {id = id, compare = compare, cache = cache,
+                  eq_conv = fn ctxt => try_botc (run_of (Simp_Stats.get ctxt)) ctxt,
+                  root_step = fn ctxt => closure_step (run ()) ctxt}};
+          in run () end;
+      in try_botc (run_of stats) (install_root cache id ctxt0) ct end
+  end;
 
 
 (* Meta-rewriting: rewrites t to u and returns the theorem t \<equiv> u *)
@@ -4876,15 +4890,18 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
 (*extended_cong: a run of its own for the conditions (the relation solvers, F8.2)*)
 fun gen_prove_conditions discharge prover ctxt th =
   let
-    val cache = Unsynchronized.ref (NONE: cache option);
+    val cache = new_cache ();
     val id = serial ();
     fun run_of () : run =
-     {id = id, active = true,
+     {mode = (false, false, false),
       prover = fn ctxt' => Option.map (Drule.flexflex_unique (SOME ctxt')) o prover ctxt',
-      maxidx = Thm.maxidx_of th, cache = cache,
-      eq_conv = rewrite_cterm (false, false, false) prover,
-      root_step = fn ctxt' => closure_step (run_of ()) ctxt', stats = Simp_Stats.get ctxt};
-  in discharge (run_of ()) (install_root (force_cache cache) id ctxt) (Thm.nprems_of th) th end;
+      maxidx = Thm.maxidx_of th,
+      ext =
+        SOME {id = id, compare = Config.get ctxt extended_cong_compare_choices, cache = cache,
+          eq_conv = rewrite_cterm (false, false, false) prover,
+          root_step = fn ctxt' => closure_step (run_of ()) ctxt'},
+      stats = Simp_Stats.get ctxt};
+  in discharge (run_of ()) (install_root cache id ctxt) (Thm.nprems_of th) th end;
 
 fun prove_conditions prover = gen_prove_conditions discharge prover;
 fun prove_refl_trans_conditions prover = gen_prove_conditions discharge_refl_trans prover;
