@@ -25,6 +25,9 @@ sig
   val decode_positionS: sort -> T list * sort
   val markers: string list
   val strip_positions: term -> term
+  val stand_in: string * Position.T -> string
+  val dest_stand_in: string -> (string * Position.T) option
+  val has_stand_in: typ -> bool
 end;
 
 structure Term_Position: TERM_POSITION =
@@ -135,5 +138,28 @@ fun strip_positions ((t as Const (c, _)) $ u $ v) =
   | strip_positions (t $ u) = strip_positions t $ strip_positions u
   | strip_positions (Abs (x, T, t)) = Abs (x, T, strip_positions t)
   | strip_positions t = t;
+
+
+(* stand-ins of type constructors *)
+
+(*The name of a type constructor that stands for a type name as it is written, with its position,
+  until the name is read in its context.  No declared type has such a name: a type with a
+  stand-in that is left is refused as one with an undeclared type constructor*)
+
+val stand_inN = "type_stand_in";
+val stand_in_prefix = YXML.XY ^ stand_inN;
+
+fun stand_in (c, pos) =
+  YXML.string_of (XML.Elem ((stand_inN, Position.properties_of pos), [XML.Text c]));
+
+fun dest_stand_in a =
+  if String.isPrefix stand_in_prefix a then
+    (case YXML.parse a of
+      XML.Elem ((_, props), [XML.Text c]) => SOME (c, Position.of_properties props)
+    | _ => NONE)
+  else NONE;
+
+val has_stand_in =
+  Term.exists_subtype (fn Type (a, _) => String.isPrefix stand_in_prefix a | _ => false);
 
 end;

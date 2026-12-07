@@ -16,6 +16,10 @@ sig
     where type arg = Proof.context * string and type state = bool
   structure Decode_Free: HOOKS
     where type arg = Proof.context * (string * Position.T list) and type state = term
+  structure Stand_In_Name: HOOKS where type arg = Proof.context * string and type state = bool
+  structure Read_Stand_Ins: HOOKS
+    where type arg = Proof.context and type state = Position.report list * typ
+  val check_stand_ins: Proof.context -> Position.report list * typ -> Position.report list * typ
   val decode_term: Proof.context ->
     Position.report_text list * term Exn.result -> Position.report_text list * term Exn.result
   val term_of_typ: Proof.context -> typ -> term
@@ -155,6 +159,39 @@ fun decode_typ tm =
   in typ [] NONE tm end;
 
 
+(* stand-ins of type constructors *)
+
+(*A type name that a package keeps outside the type signature is parsed as a stand-in
+  (Term_Position.stand_in), which is read once the context of the type is known.
+  Stand_In_Name: whether a name as it is written is such a name; it is not asked for the
+    type names of translation rules.
+  Read_Stand_Ins: those that keep such names replace, in a type, the stand-ins to which the
+    context gives a meaning, and add the reports of what they have read*)
+structure Stand_In_Name = Hooks(type arg = Proof.context * string type state = bool);
+structure Read_Stand_Ins =
+  Hooks(type arg = Proof.context type state = Position.report list * typ);
+
+(*the stand-ins of a type as the type names of the context*)
+fun check_stand_ins ctxt (reports, T) =
+  let
+    fun check (Type (a, Ts)) reports =
+          let val (Ts', reports') = fold_map check Ts reports in
+            (case Term_Position.dest_stand_in a of
+              SOME name =>
+                let
+                  val (U, rs) =
+                    Proof_Context.check_type_name {proper = true, strict = false} ctxt name;
+                in (Type (dest_Type_name U, Ts'), rs @ reports') end
+            | NONE => (Type (a, Ts'), reports'))
+          end
+      | check T reports = (T, reports);
+  in if Term_Position.has_stand_in T then swap (check T reports) else (reports, T) end;
+
+(*a type without its stand-ins, with the reports of the reading*)
+fun read_stand_ins ctxt T =
+  check_stand_ins ctxt (Read_Stand_Ins.invoke (Context.Proof ctxt) ctxt ([], T));
+
+
 (* parsetree_to_ast *)
 
 (*whether the head of a syntax constant carries the positions of its delimiters, as the head of
@@ -170,7 +207,7 @@ fun parsetree_literals (Parser.Markup (_, ts)) = maps parsetree_literals ts
         not (null (Lexicon.literal_markup (Lexicon.str_of_token tok)))
       then filter Position.is_reported [Lexicon.pos_of_token tok] else [];
 
-fun parsetree_to_ast ctxt trf parsetree =
+fun parsetree_to_ast ctxt {raw} trf parsetree =
   let
     val reports = Unsynchronized.ref ([]: Position.report_text list);
     fun report pos = Term_Position.store_reports reports [pos];
@@ -211,13 +248,20 @@ fun parsetree_to_ast ctxt trf parsetree =
           in [Ast.Constant (Lexicon.mark_class c)] end
       | asts_of (Parser.Node ({const = "_type_name", ...}, [Parser.Tip tok])) =
           let
-            val pos = report_pos tok;
-            val (c, rs) =
-              Proof_Context.check_type_name {proper = true, strict = false} ctxt
-                (Lexicon.str_of_token tok, pos)
-              |>> dest_Type_name;
-            val _ = append_reports rs;
-          in [Ast.Constant (Lexicon.mark_type c)] end
+            val name = (Lexicon.str_of_token tok, report_pos tok);
+            val stand_in =
+              not raw andalso
+                Stand_In_Name.invoke (Context.Proof ctxt) (ctxt, #1 name) false;
+          in
+            if stand_in then [Ast.Constant (Lexicon.mark_type (Term_Position.stand_in name))]
+            else
+              let
+                val (c, rs) =
+                  Proof_Context.check_type_name {proper = true, strict = false} ctxt name
+                  |>> dest_Type_name;
+                val _ = append_reports rs;
+              in [Ast.Constant (Lexicon.mark_type c)] end
+          end
       | asts_of (Parser.Node ({const = "_DDDOT", ...}, [Parser.Tip tok])) =
           [Ast.constrain (Ast.Variable Auto_Bind.dddot_vname) (syntax_ast_of_position tok)]
       | asts_of (Parser.Node ({const = "_position", ...}, [Parser.Tip tok])) =
@@ -401,7 +445,7 @@ fun parse_asts ctxt raw root (syms, pos) =
             (if len <= limit then "" else " (" ^ string_of_int limit ^ " displayed)") ^ ":") ::
             map (Pretty.string_of o Pretty.item o Parser.pretty_tree) (take limit pts))];
 
-  in (ambig_msgs, map (parsetree_to_ast ctxt ast_tr) pts) end;
+  in (ambig_msgs, map (parsetree_to_ast ctxt raw ast_tr) pts) end;
 
 fun parse_tree ctxt root input =
   let
@@ -428,12 +472,28 @@ fun parse_sort ctxt =
       |> Type.minimize_sort (Proof_Context.tsig_of ctxt)
       handle ERROR msg => parse_failed ctxt pos msg "sort");
 
+(*The type of a parse tree.  Its stand-ins are read here, for each tree on its own: a tree with a
+  stand-in that cannot be read fails, as a tree with an undefined type name does.  A bad encoding
+  is raised once its tree is the result, as before*)
+fun typ_result ctxt (reports, Exn.Res tm) =
+      (case Exn.result decode_typ tm of
+        Exn.Res T =>
+          if Term_Position.has_stand_in T then
+            (case Exn.result (read_stand_ins ctxt) T of
+              Exn.Res (reports', T') =>
+                (map (rpair "") reports' @ reports, Exn.Res (Exn.Res T'))
+            | Exn.Exn exn => (reports, Exn.Exn exn))
+          else (reports, Exn.Res (Exn.Res T))
+      | exn => (reports, Exn.Res exn))
+  | typ_result _ (reports, Exn.Exn exn) = (reports, Exn.Exn exn);
+
 fun parse_typ ctxt =
   Syntax.parse_input ctxt Term_XML.Decode.typ Markup.language_type
     (fn (syms, pos) =>
       parse_tree ctxt "type" (syms, pos)
+      ||> map (typ_result ctxt)
       |> uncurry (report_result ctxt pos)
-      |> decode_typ
+      |> Exn.release
       handle ERROR msg => parse_failed ctxt pos msg "type");
 
 fun parse_term is_prop ctxt str =
