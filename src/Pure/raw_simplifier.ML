@@ -136,7 +136,8 @@ sig
     new: indexname * typ}
   type ext_cong =
    {thm: thm, id: serial, lhs: term, concl: term, conds: int list, premises: premise list,
-    frozen: int list, reads: int list, hyp_reads: int list, position_fixed: bool}
+    frozen: int list, reads: int list, hyp_reads: int list, restart_reads: int list,
+    position_fixed: bool}
   (*a declaration: the rule becomes the last declared of its head, also when it is present*)
   val add_ext_cong: ext_cong -> Proof.context -> Proof.context
   (*ext_covers ctxt G C: the general rule G does at C's left side what C does (rule3/final.md
@@ -207,9 +208,12 @@ sig
   val simp_depth_limit: int Config.T
   (*extended_cong, for tests only: every choice of an extended congruence rule is also made
     with every answer asked, and every kept choice is made anew; a difference is an error.
-    compared_choices: the number of choices so compared*)
+    compared_choices: the number of choices so compared.  At every finish where the weakened
+    mark is not due, the choice at the final term is checked (K1 rev3 I3); checked_finishes:
+    their number*)
   val extended_cong_compare_choices: bool Config.T
   val compared_choices: unit -> int
+  val checked_finishes: unit -> int
   val simp_trace_depth_limit: int Config.T
   (*reset_simp_depth ctxt: ctxt with its simpset at simp depth 0, as outside any simplification,
     and a new exceeded flag.  A simplification started with it inside another one counts its
@@ -438,10 +442,13 @@ type ext_cong =
   lhs: term,                      (*f t1 ... tn*)
   concl: term,                    (*the conclusion relation pattern; Pure.eq for \<equiv>*)
   conds: int list,                (*the places of its conditions among the premises*)
-  premises: premise list,         (*in the theorem's premise order*)
+  premises: premise list,         (*in the walk order (A2); index is the place in the theorem*)
   frozen: int list,               (*arguments without a premise*)
   reads: int list,                (*its read arguments*)
   hyp_reads: int list,            (*arguments whose left-side variable occurs in a hypothesis*)
+  restart_reads: int list,        (*arguments with a premise whose old value a hypothesis or a
+                                    premise relation names, but no hypothesis of their premise
+                                    or of a premise before it in the walk order (A3)*)
   position_fixed: bool};          (*its conclusion relation has a variable that lhs lacks*)
 
 fun is_eq_relation (Const ("Pure.eq", _)) = true
@@ -777,6 +784,9 @@ val extended_cong_compare_choices =
 val compared = Synchronized.var "extended_cong compared choices" 0;
 fun compared_choices () = Synchronized.value compared;
 fun count_compared () = Synchronized.change compared (fn n => n + 1);
+
+val checked = Synchronized.var "extended_cong checked finishes" 0;
+fun checked_finishes () = Synchronized.value checked;
 
 val simp_trace_depth_limit = Config.declare_int ("simp_trace_depth_limit", \<^here>) (K 1);
 
@@ -3312,14 +3322,6 @@ fun entry_with_rules_at (rel: rel) tab h =
       | NONE => NONE)
   | NONE => NONE);
 
-(*K1, the owner's open question: what a node does after a change of an argument that the
-  choice reads, made by its chosen rule (by_rule) or by the existing descent.  Answer (a):
-  it chooses again at once, after either (A5.3).  Under answer (b) both give Weaken, under (c)
-  only a change by the rule: the node keeps its result with the weakened mark (A5.5)*)
-datatype after_change = Choose_Again | Weaken;
-
-fun after_read_change {by_rule = _: bool} = Choose_Again;
-
 
 (* through a rewrite step *)
 
@@ -4106,14 +4108,42 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : taken option * rep
     choice
   end;
 
-(*what an application of the chosen rule ended with (A5.3)*)
+(*K1 rev3 I3, under the debug flag, at a finish where the weakened mark is not due: the choice
+  at the final term t1 is the rule a applied last, with the same premise relation terms, and
+  its application, started at cur, changed no argument in its hyp_reads*)
+fun check_finish (run: run) rel entry ctxt (a: taken) cur t1 =
+  if not (Config.get ctxt extended_cong_compare_choices) then ()
+  else
+    let
+      fun same_term (NONE: rel, NONE: rel) = true
+        | same_term (SOME n1, SOME n2) = rel_term n1 aconv rel_term n2
+        | same_term _ = false;
+      fun same_use (Frozen, Frozen) = true
+        | same_use (Enter (_, r1), Enter (_, r2)) = same_term (r1, r2)
+        | same_use _ = false;
+      val ok =
+        apart run ctxt (fn run' => fn ctxt' =>
+          (case select run' rel entry ctxt' t1 of
+            (SOME c, _) =>
+              #1 (same_choice run' ctxt' a c) andalso ListPair.all same_use (#args a, #args c)
+          | (NONE, _) => false)) andalso
+        not (args_changed (#hyp_reads (#rule a)) cur t1);
+    in
+      if ok then Synchronized.change checked (fn n => n + 1)
+      else
+        raise Fail ("extended_cong: at a finish without the weakened mark, the choice at the \
+          \final term is not the rule applied last (K1 rev3 I3), at " ^
+          Syntax.string_of_term ctxt (Thm.term_of t1))
+    end;
+
+(*what an application of the chosen rule ended with (K1 rev3 A4)*)
 datatype application =
-    Finished of result * mark list * int list * report
-      (*it entered its last premise: the result, the arguments' marks, the arguments changed,
-        the report of the last choice*)
+    Finished of result * mark list * bool * report
+      (*it entered its last premise: the result, the arguments' marks, whether the weakened
+        mark is due, the report of the last choice*)
   | Stopped of result * mark list * (taken option * report);
-      (*a premise changed a read argument and the new choice ends it: the result, the
-        arguments' marks, the new choice*)
+      (*a change ends it: the result, the arguments' marks, what starts next (another
+        choice, none, or the same rule anew from the last choice)*)
 
 fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
   let
@@ -4242,16 +4272,15 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
               end
           end
 
-        (*the node application (A5): the chosen rule applied, and under K1 (a) a new choice
-          after a premise whose walk changed a read argument; the existing descent where
-          nothing is chosen, and a new choice after it changed what the choice reads; at most
-          one start from each term*)
+        (*the node application (K1 rev3 A4): the chosen rule applied in its walk order; after a
+          premise whose walk changed an argument the choice reads, a new choice at once; after
+          a change of an argument in restart_reads, the same rule anew from the last choice; the
+          existing descent where nothing is chosen, and a new choice after it changed what the
+          choice reads; at most one start from each term*)
         and node rel skel ext entry h ctxt t0 choice =
           let
             val Simpset (_, {congs, ext_congs = (ext_tab, _), ...}) = simpset_of ctxt;
             val started = Unsynchronized.ref [Thm.term_of t0];
-            val repeated = Unsynchronized.ref false;
-            val weaken = Unsynchronized.ref false;
             (*the node went on past its first application or descent: only then can its result
               come back to t0*)
             val went_on = Unsynchronized.ref false;
@@ -4262,7 +4291,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
               let val u = Thm.term_of cur; val u' = Envir.eta_contract u in
                 went_on := true;
                 if exists (fn v => v aconv u orelse Envir.eta_contract v aconv u') (! started)
-                then (repeated := true; false)
+                then (tick run Simp_Stats.Refused_Starts; false)
                 else (started := u :: ! started; true)
               end;
             fun arity cur = length (snd (strip_comb (Thm.term_of cur)));
@@ -4271,9 +4300,9 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                 List.last spine);
             (*the rule a applied at cur, r the result from t0 to cur*)
             fun apply e h (a, report) r spine cur =
-              (case apply_one rel e (a, report) spine ctxt cur start (fn () => weaken := true) of
-                Finished (r1, spine1, changed, report1) =>
-                  finish h a report1 (compose r r1) spine1 changed
+              (case apply_one rel e (a, report) spine ctxt cur start of
+                Finished (r1, spine1, due, report1) =>
+                  finish e h a report1 (compose r r1) spine1 due cur
               | Stopped (r1, spine1, (opt, report1)) =>
                   let val r' = compose r r1; val cur' = rhs_of t0 r' in
                     (case opt of
@@ -4285,8 +4314,9 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                             descent skel0 (Open (form_of_spine spine1)) congs f ts ctxt cur';
                         in after_descent (SOME e) h (#dep report1) r' cur' rD end)
                   end)
-            (*the walk and the node's mark (A5.4, A5.5)*)
-            and finish h (a: taken) report r spine changed =
+            (*the walk and the node's mark, decided by the last application (A6): the weakened
+              mark when it became due there, else the ordinary mark*)
+            and finish e h (a: taken) report r spine due cur =
               let
                 val t1 = rhs_of t0 r;
                 val n = length spine;
@@ -4296,13 +4326,13 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                 (case post_process h (n - 1) (SOME (take (n - 1) spine)) ctxt cl of
                   NONE =>
                     with_mark r
-                      (if ! repeated orelse ! weaken orelse
-                        exists (member (op =) (#hyp_reads (#rule a))) changed
-                       then weakened run ctxt rel false form
+                      (if due then
+                        (tick run Simp_Stats.Weakened_Marks; weakened run ctxt rel false form)
                        else
-                        done run ctxt rel false
+                        (check_finish run rel e ctxt a cur t1;
+                         done run ctxt rel false
                           (eq_complete_of run ctxt rel a report form (Thm.term_of t1))
-                          (#dep report) form)
+                          (#dep report) form))
                 | SOME (thm', m') =>
                     let val r' = compose r (Eq (Thm.combination thm' (Thm.reflexive cr), plain))
                     in
@@ -4322,20 +4352,18 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                 val m = mark_of rD;
                 val (h1, n1) = head_and_arity (Thm.term_of t1);
                 fun weakened_result () =
-                  with_mark r' (weakened run ctxt rel true (form_of ctxt cur m));
+                  (tick run Simp_Stats.Weakened_Marks;
+                   with_mark r' (weakened run ctxt rel true (form_of ctxt cur m)));
                 fun again e h' =
-                  (case after_read_change {by_rule = false} of
-                    Weaken => weakened_result ()
-                  | Choose_Again =>
-                      if not (start t1) then weakened_result ()
-                      else
-                       (tick run Simp_Stats.Reselections;
-                        (case select run rel e ctxt t1 of
-                          (SOME a, report) =>
-                            apply e h' (a, report) r'
-                              (spine_knowledge run ctxt (Thm.term_of t1) skel0
-                                (Open (form_of ctxt cur m)) n1) t1
-                        | (NONE, report) => with_dep rel ctxt (#dep report) r')));
+                  if not (start t1) then weakened_result ()
+                  else
+                   (tick run Simp_Stats.Reselections;
+                    (case select run rel e ctxt t1 of
+                      (SOME a, report) =>
+                        apply e h' (a, report) r'
+                          (spine_knowledge run ctxt (Thm.term_of t1) skel0
+                            (Open (form_of ctxt cur m)) n1) t1
+                    | (NONE, report) => with_dep rel ctxt (#dep report) r'));
               in
                 if is_same rD then with_dep rel ctxt dep r'
                 else if h1 aconv h andalso n1 = arity cur then
@@ -4345,12 +4373,9 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                       else with_dep rel ctxt dep r'
                   | NONE => r')
                 else if not (holds_at_eq m) then
-                  (case after_read_change {by_rule = false} of
-                    Weaken => weakened_result ()
-                  | Choose_Again =>
-                     (went_on := true;
-                      tick run Simp_Stats.Reselections;
-                      compose r' (subc rel skel0 (Open (form_of ctxt cur m)) false ctxt t1)))
+                  (went_on := true;
+                   tick run Simp_Stats.Reselections;
+                   compose r' (subc rel skel0 (Open (form_of ctxt cur m)) false ctxt t1))
                 else
                   (case entry_with_rules_at rel ext_tab h1 of
                     SOME e => again e h1
@@ -4388,10 +4413,13 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
             val Mark (s, e) = if null hyps then m1 else under_hyps m1;
           in (botc r s e ctxt3 lt, lt, hyps, zs) end
 
-        (*one application of the taken rule a at the node's current term ct (A5.1, A5.2): the
-          premises in the theorem's order; after one whose walk changed a read argument, K1's
-          answer (A5.3).  start: a new start at a term; weaken: the weakened mark is due*)
-        and apply_one rel entry (a: taken, report: report) spine ctxt ct start weaken =
+        (*one application of the taken rule a at the node's current term ct (K1 rev3 A4): the
+          premises in the walk order; after one whose walk changed argument i, a new choice when
+          the choice reads i, which ends the application when it gives another rule or none;
+          then, when i is in restart_reads and the weakened mark is not due, the same rule anew
+          from the last choice; else the weakened mark becomes due when i is in hyp_reads.
+          start: a new start at a term*)
+        and apply_one rel entry (a: taken, report: report) spine ctxt ct start =
           let
             val _ = tick run Simp_Stats.Applications;
             val rule = #rule a;
@@ -4410,42 +4438,40 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                       SOME (_, SOME (_, _, value)) => value
                     | _ => ca))
                 (map_index I cargs) cf;
-            (*after a premise changed a read argument (A5.3).  NONE: the application goes on,
-              with the report of the last choice; SOME: the new choice ends it*)
-            fun again outs rep =
-              (case after_read_change {by_rule = true} of
-                Weaken => (weaken (); (NONE, rep))
-              | Choose_Again =>
-                  let
-                    val _ = tick run Simp_Stats.Reselections;
-                    val cur = current outs;
-                    val choice as (opt, rep') = select run rel entry ctxt cur;
-                    val (same, dep) =
-                      (case opt of SOME c => same_choice run ctxt a c | NONE => (false, []));
-                  in
-                    if same andalso
-                      not (exists (member (op =) (#hyp_reads rule)) (changed_args outs))
-                    then
-                      (NONE,
-                        {eq_matched = #eq_matched rep', rel_out = #rel_out rep',
-                          dep = distinct (op =) (#dep rep' @ dep)})
-                    else if start cur then (SOME choice, rep)
-                    else (NONE, rep)  (*a term already started from: the application goes on*)
-                  end);
+            (*the choice at the current term after a change of a read argument: the same rule,
+              its instance with the merged report, which becomes the last choice; or the choice*)
+            fun again outs =
+              let
+                val _ = tick run Simp_Stats.Reselections;
+                val choice as (opt, rep') = select run rel entry ctxt (current outs);
+                val same =
+                  (case opt of
+                    SOME c =>
+                      let val (b, dep) = same_choice run ctxt a c in
+                        if b then
+                          SOME (c, {eq_matched = #eq_matched rep', rel_out = #rel_out rep',
+                            dep = distinct (op =) (#dep rep' @ dep)})
+                        else NONE
+                      end
+                  | NONE => NONE);
+              in (same, choice) end;
             (*the premises not entered: their new values are their old ones*)
             fun rest ps insts outs =
               fold (fn p: premise => fn (insts', outs') =>
                   (Vars.update (newkey p, nth cargs (#arg p)) insts',
                     (#arg p, (nth spine (#arg p), NONE)) :: outs'))
                 ps (insts, outs);
-            (*the premises in the theorem's order: the new values and what each argument gives*)
-            fun process [] insts outs rep = (insts, outs, rep, NONE)
-              | process ((p: premise) :: ps) insts outs rep =
+            (*the premises in the walk order: the new values, what each argument gives, the last
+              choice lc (its instance and report), whether the weakened mark is due, and what
+              starts next when the application ends before its last premise*)
+            fun process [] insts outs lc due = (insts, outs, lc, due, NONE)
+              | process ((p: premise) :: ps) insts outs lc due =
                   let
                     val i = #arg p;
                     val v = nth cargs i;
                     fun unchanged m =
-                      process ps (Vars.update (newkey p, v) insts) ((i, (m, NONE)) :: outs) rep;
+                      process ps (Vars.update (newkey p, v) insts) ((i, (m, NONE)) :: outs) lc
+                        due;
                   in
                     (case nth (#args a) i of
                       Enter (_, r) =>
@@ -4458,14 +4484,29 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                             let
                               val insts' = Vars.update (newkey p, value) insts;
                               val outs' = (i, (wrap zs m, SOME (proof, eq, value))) :: outs;
+                              (*the application ends after this premise, then next starts*)
+                              fun stop next =
+                                let val (insts'', outs'') = rest ps insts' outs'
+                                in (insts'', outs'', lc, due, SOME next) end;
+                              (*the same rule, last chosen as lc': anew from lc' (A4 (ii)), or
+                                the application goes on (A4 (iii), (iv)); a refused start makes
+                                the weakened mark due*)
+                              fun same_rule lc' =
+                                if member (op =) (#restart_reads rule) i andalso not due then
+                                  if start (current outs') then
+                                    (tick run Simp_Stats.Restarts; stop (SOME (#1 lc'), #2 lc'))
+                                  else process ps insts' outs' lc' true
+                                else
+                                  process ps insts' outs' lc'
+                                    (due orelse member (op =) (#hyp_reads rule) i);
                             in
-                              if not (member (op =) reads i) then process ps insts' outs' rep
+                              if not (member (op =) reads i) then same_rule lc
                               else
-                                (case again outs' rep of
-                                  (NONE, rep') => process ps insts' outs' rep'
-                                | (SOME choice, _) =>
-                                    let val (insts'', outs'') = rest ps insts' outs'
-                                    in (insts'', outs'', rep, SOME choice) end)
+                                (case again outs' of
+                                  (SOME lc', _) => same_rule lc'
+                                | (NONE, choice) =>
+                                    if start (current outs') then stop choice
+                                    else process ps insts' outs' lc true)
                             end;
                           fun no_hyp th =
                             not (exists (fn h =>
@@ -4490,8 +4531,8 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
                         end
                     | Frozen => unchanged (nth spine i))
                   end;
-            val prems = sort (int_ord o apply2 #index) (#premises rule);
-            val (insts, outs, rep, next) = process prems insts1 [] report;
+            val (insts, outs, (_, rep), due, next) =
+              process (#premises rule) insts1 [] (a, report) false;
             val spine' = map_index (fn (i, m) =>
               (case AList.lookup (op =) outs i of SOME (m', _) => m' | NONE => m)) spine;
             val changed = sort int_ord (changed_args outs);
@@ -4522,7 +4563,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) ctxt0 =
             val _ = if null changed then () else Simp_Steps.step ctxt;
           in
             (case next of
-              NONE => Finished (result, spine', changed, rep)
+              NONE => Finished (result, spine', due, rep)
             | SOME choice => Stopped (result, spine', choice))
           end
 

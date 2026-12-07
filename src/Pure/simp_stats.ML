@@ -17,7 +17,8 @@ sig
     Applications | Instances | Combinations |
     Condition_Proofs | Condition_Failures | Condition_Cache_Hits |
     Refl_Trans_Proofs | Refl_Trans_Failures | Engine_Questions | Normal_Forms |
-    Eq_Steps | Relation_Steps | Relation_Rule_Tries
+    Eq_Steps | Relation_Steps | Relation_Rule_Tries |
+    Restarts | Refused_Starts | Weakened_Marks
   datatype timer = Condition_Time | Refl_Trans_Time
   type T
   val get: Proof.context -> T option
@@ -36,7 +37,8 @@ datatype counter =
   Applications | Instances | Combinations |
   Condition_Proofs | Condition_Failures | Condition_Cache_Hits |
   Refl_Trans_Proofs | Refl_Trans_Failures | Engine_Questions | Normal_Forms |
-  Eq_Steps | Relation_Steps | Relation_Rule_Tries;
+  Eq_Steps | Relation_Steps | Relation_Rule_Tries |
+  Restarts | Refused_Starts | Weakened_Marks;
 
 datatype timer = Condition_Time | Refl_Trans_Time;
 
@@ -64,7 +66,10 @@ fun index Simp_Calls = 0
   | index Normal_Forms = 20
   | index Eq_Steps = 21
   | index Relation_Steps = 22
-  | index Relation_Rule_Tries = 23;
+  | index Relation_Rule_Tries = 23
+  | index Restarts = 24
+  | index Refused_Starts = 25
+  | index Weakened_Marks = 26;
 
 val counter_names =
   ["simp_calls", "visits", "differences", "skips", "recorded_skips",
@@ -72,7 +77,8 @@ val counter_names =
    "applications", "instances", "combinations",
    "condition_proofs", "condition_failures", "condition_cache_hits",
    "refl_trans_proofs", "refl_trans_failures", "engine_questions", "normal_forms",
-   "eq_steps", "relation_steps", "relation_rule_tries"];
+   "eq_steps", "relation_steps", "relation_rule_tries",
+   "restarts", "refused_starts", "weakened_marks"];
 
 fun timer_index Condition_Time = 0
   | timer_index Refl_Trans_Time = 1;

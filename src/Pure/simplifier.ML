@@ -550,6 +550,9 @@ fun frozen_warning pr ts =
   | ss =>
       "This congruence rule does not rewrite the arguments " ^ commas ss ^
         ", so the simplifier leaves them unchanged wherever it uses this rule:");
+(*the walk order (K1 rev3 A2) differs from the written order; the rule in effect follows*)
+val reordered_warning =
+  "The simplifier uses this congruence rule with its premises in another order:";
 
 
 (* relations *)
@@ -765,10 +768,68 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
                     | _ => true));
                 val all_hyps = maps (#hyps o #2) args;
                 val hyp_reads = positions |> filter (fn k => exists (meets (arg_vars k)) all_hyps);
+                (*the walk order (K1 rev3 A2), of the premises by their places j: first the
+                  premises of the read arguments with those whose new values their hypotheses
+                  name, then the rest; in a part, p before q where a hypothesis of q names p's
+                  new value, or the old value of p's argument unless q reaches p (a cycle);
+                  else the theorem's order*)
+                val prem = the o AList.lookup (op =) args;
+                fun first p q = exists (occurs (#new (prem p))) (#hyps (prem q));
+                fun second p q =
+                  p <> q andalso exists (meets (arg_vars (#arg (prem p)))) (#hyps (prem q));
+                val part1 =
+                  let
+                    fun close ps =
+                      (case filter (fn p => not (member (op =) ps p) andalso exists (first p) ps)
+                          (map #1 args) of
+                        [] => ps
+                      | ps' => close (ps @ ps'));
+                  in close (map #1 (filter (fn (_, a) => member (op =) reads (#arg a)) args)) end;
+                val part2 = filter_out (member (op =) part1) (map #1 args);
+                fun order part =
+                  let
+                    fun edge p q = first p q orelse second p q;
+                    fun reaches a b =
+                      let
+                        fun go _ [] = false
+                          | go seen (x :: xs) =
+                              let
+                                val next =
+                                  filter (fn y => edge x y andalso not (member (op =) seen y)) part;
+                              in member (op =) next b orelse go (next @ seen) (next @ xs) end;
+                      in go [a] [a] end;
+                    fun required p q = first p q orelse (second p q andalso not (reaches q p));
+                    fun walk taken [] = rev taken
+                      | walk taken rest =
+                          let
+                            fun ready q =
+                              forall (fn p => member (op =) taken p orelse not (required p q)) part;
+                            val j = the (find_first ready rest);
+                          in walk (j :: taken) (remove (op =) j rest) end;
+                  in walk [] (sort int_ord part) end;
+                val walk_order = order part1 @ order part2;
                 val premises =
-                  args |> map (fn (j, a) =>
-                    {arg = #arg a, index = j, params = #params a, hyps = #hyps a, rel = #rel a,
-                      new = #new a});
+                  walk_order |> map (fn j =>
+                    let val a = prem j in
+                      {arg = #arg a, index = j, params = #params a, hyps = #hyps a, rel = #rel a,
+                        new = #new a}
+                    end);
+                (*restart_reads (K1 rev3 A3): an argument with a premise whose old value a
+                  hypothesis or a premise relation names, but no hypothesis of its premise or of
+                  a premise before it in the walk order*)
+                val restart_reads =
+                  walk_order |> map_index I |> map_filter (fn (n, j) =>
+                    let
+                      val k = #arg (prem j);
+                      val named =
+                        member (op =) hyp_reads k orelse
+                          exists (fn (_, a) => meets (arg_vars k) (#rel a)) args;
+                      val earlier_hyps = maps (#hyps o prem) (take (n + 1) walk_order);
+                    in
+                      if named andalso not (exists (meets (arg_vars k)) earlier_hyps)
+                      then SOME k else NONE
+                    end)
+                  |> sort int_ord;
                 val position_fixed =
                   exists (not o member (op =) lvars) kvars orelse
                   exists (not o member (op =) (Term.add_tvars l [])) (Term.add_tvars kappa []);
@@ -787,7 +848,8 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
                  {thm = Thm.trim_context thm', id = serial (), lhs = Envir.eta_contract l,
                   concl = kappa, conds = conds,
                   premises = premises, frozen = filter_out has_premise positions, reads = reads,
-                  hyp_reads = hyp_reads, position_fixed = position_fixed}
+                  hyp_reads = hyp_reads, restart_reads = restart_reads,
+                  position_fixed = position_fixed}
               end)
       end
   end;
@@ -1027,18 +1089,31 @@ fun cong_declaration add source th context =
     val user = Cong_Entailment.written_by_user context;
     fun bad text = if user then error text else context;
     fun today () = map_simpset ((if add then add_cong else del_cong) th) context;
-    (*the frozen warning: where the user writes the declaration, in the real run*)
+    (*the frozen and reordered warnings: where the user writes the declaration, in the real
+      run*)
     val really_visible =
       (case context of
         Context.Proof ctxt' => Context_Position.is_really_visible ctxt'
       | Context.Theory _ => false);
     fun extended (rule: ext_cong) =
-     (if add andalso really_visible andalso not (null (#frozen rule)) then
+     (if add andalso really_visible then
         let
           val ts = snd (Term.strip_comb (#lhs rule));
           val thm = prepare_rule ctxt th;
           val pr = rule_printer ctxt thm;
-        in warning (with_thm pr thm (frozen_warning pr (map (nth ts) (#frozen rule)))) end
+          (*the argument premises in the walk order, at the places they have in the theorem;
+            the conditions stay where they are*)
+          val walked = map #index (#premises rule);
+          val written = sort int_ord walked;
+          val perm =
+            map (fn j => (case find_index (fn i => i = j) written of ~1 => j | k => nth walked k))
+              (0 upto Thm.nprems_of thm - 1);
+        in
+          if null (#frozen rule) then ()
+          else warning (with_thm pr thm (frozen_warning pr (map (nth ts) (#frozen rule))));
+          if walked = written then ()
+          else warning (with_thm pr (Drule.rearrange_prems perm thm) reordered_warning)
+        end
       else ();
       map_simpset ((if add then add_ext_cong else del_ext_cong) rule) context);
     (*an equality as written (read_cong_relation records it as \<equiv>) on an ordinary rule is
