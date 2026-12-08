@@ -506,10 +506,19 @@ fun result_in_condition pr P v =
 fun result_in_relation pr P v =
   "Bad congruence rule: the simplifier needs the relation of the rewriting " ^ term_text pr P ^
     " before any rewriting, but " ^ var_text pr v ^ " is the result of a rewriting:";
+fun declare_it add pr R =
+  (if add then ": declare it with [cong " else ": delete it with [cong del ") ^
+    relation_arg pr R ^ "]:";
 fun concludes add pr R =
   "This congruence rule concludes a statement of the relation " ^ relation_text pr R ^
-    (if add then ": declare it with [cong " else ": delete it with [cong del ") ^
-    relation_arg pr R ^ "]:";
+    declare_it add pr R;
+(*[cong] or [cong "(=)"] on an extended rule that concludes an equality; [cong "R"] on such a
+  rule when R is the relation of none of its rewritings*)
+fun rewrites_by add pr R =
+  "This congruence rule rewrites by the relation " ^ relation_text pr R ^ declare_it add pr R;
+fun no_rewriting pr R =
+  "Neither the conclusion nor a rewriting of this rule is a statement of the relation " ^
+    relation_text pr R ^ ":";
 val bad_shape =
   "Bad congruence rule: its conclusion must relate f t\<^sub>1 \<dots> t\<^sub>n to \
   \f u\<^sub>1 \<dots> u\<^sub>n, where f is a constant or fixed variable:";
@@ -882,9 +891,15 @@ fun relation_refusal ctxt pr R =
     else NONE
   end;
 
-(*what a declaration says of the relation of the conclusion: [cong "R"]; [cong] and
-  [cong "(=)"], the same (the owner, 12-06); nothing (the modifiers, the ML functions)*)
-datatype named = Relation of term | Equality | From_Theorem;
+(*what a declaration says of the relation of the rule: [cong "R"]; [cong] and [cong "(=)"],
+  the same, which declare ordinary rules only; [cong "R"] whose R a morphism instantiated by an
+  equality; nothing (the modifiers, the ML functions)*)
+datatype named = Relation of term | Equality | Instantiated_Equality | From_Theorem;
+
+(*the relation of the first rewriting in the theorem that is not \<equiv>*)
+fun first_relation (rule: ext_cong) =
+  #rel (the (find_first (not o is_eq_relation o #rel)
+    (sort (int_ord o apply2 #index) (#premises rule))));
 
 (*the reading of th0 under a declaration (add) or a deletion*)
 fun read_rule add ctxt named th0 =
@@ -912,14 +927,33 @@ fun read_rule add ctxt named th0 =
   in
     (case named of
       From_Theorem => from_theorem false
-    | Equality => from_theorem true
+    | Equality =>
+        (case from_theorem true of
+          Extended rule => fail (rewrites_by add (p ()) (first_relation rule))
+        | other => other)
+    | Instantiated_Equality => from_theorem true
     | Relation R0 =>
         let
           val R = Logic.incr_indexes ([], Thm.maxidx_of thm + 1) R0;
           val (st, (lv, rv)) = statement R;
         in
           (case try (Pattern.match thy (st, concl)) (Vartab.empty, Vartab.empty) of
-            NONE => fail (not_statement (p ()) R0)
+            NONE =>
+              (*an equality concluded: R is a registered relation, that of one of the
+                rewritings*)
+              (case read_prop ctxt concl of
+                SOME (kappa, lr, converted) =>
+                  if not (is_eq_relation kappa) then fail (not_statement (p ()) R0)
+                  else if is_none (read_prop ctxt st) then fail (not_registered (p ()) R0)
+                  else
+                    (case reading kappa lr converted of
+                      Extended rule =>
+                        if exists (fn {rel, ...} => Pattern.matches thy (R, rel)) (#premises rule)
+                        then Extended rule
+                        else fail (no_rewriting (p ()) R0)
+                    | Ordinary => fail (no_rewriting (p ()) R0)
+                    | other => other)
+              | NONE => fail (not_statement (p ()) R0))
           | SOME env =>
               let val (l, r) = apply2 (Envir.subst_term env) (lv, rv) in
                 if l aconv r andalso is_Var l then
@@ -1083,6 +1117,12 @@ fun register_relation R th0 context =
 (*[cong], [cong del]; [cong "R"], [cong del "R"]; the modifiers simp cong:, cong add:, cong del:*)
 datatype source = Plain | Named of term | Modifier;
 
+(*an equality written in [cong "R"] is kept as a term that says no relation is named; no
+  morphism produces it, so a later application tells it from a relation that a morphism has
+  turned into an equality*)
+fun written_equality T = Term.dummy_pattern (T --> T --> propT);
+val is_written_equality = Term.is_dummy_pattern;
+
 fun cong_declaration add source th context =
   let
     val ctxt = Context.proof_of context;
@@ -1116,10 +1156,10 @@ fun cong_declaration add source th context =
         end
       else ();
       map_simpset ((if add then add_ext_cong else del_ext_cong) rule) context);
-    (*an equality as written (read_cong_relation records it as \<equiv>) on an ordinary rule is
-      [cong], in every application of the declaration; a rule that became ordinary where a
-      morphism instantiated its relation by an equality is skipped*)
-    val written = (case source of Named R => is_eq_relation R | _ => true);
+    (*an equality as written on an ordinary rule is [cong], in every application of the
+      declaration; a rule that became ordinary where a morphism instantiated its relation by an
+      equality is skipped*)
+    val written = (case source of Named R => is_written_equality R | _ => true);
     fun declare named =
       (case read_rule add ctxt named th of
         Ordinary => if written orelse user then today () else context
@@ -1130,8 +1170,10 @@ fun cong_declaration add source th context =
     (case source of
       Plain => declare Equality
     | Named R =>
-        let val R' = kernel_relation ctxt R
-        in declare (if is_equality ctxt R' then Equality else Relation R') end
+        if written then declare Equality
+        else
+          let val R' = kernel_relation ctxt R
+          in declare (if is_equality ctxt R' then Instantiated_Equality else Relation R') end
     | Modifier =>
         if Cong_Entailment.has_relations ctxt then declare From_Theorem else today ())
   end;
@@ -1164,14 +1206,12 @@ fun read_relation ctxt s =
 val relation_arg =
   Scan.peek (fn context => Args.named_term (read_relation (Context.proof_of context)));
 
-(*the relation of [cong "R"], [cong del "R"]: an equality as written (\<equiv> or the object
-  logic's) is kept as \<equiv>, which no morphism changes; so a later application can tell it
-  from a relation that a morphism has turned into an equality*)
+(*the relation of [cong "R"], [cong del "R"]; an equality (\<equiv> or the object logic's) as
+  written_equality*)
 fun read_cong_relation ctxt s =
   let val R = read_relation ctxt s in
-    if is_equality ctxt (kernel_relation ctxt R) then
-      let val T = Term.domain_type (Term.fastype_of R)
-      in Const ("Pure.eq", T --> T --> propT) end
+    if is_equality ctxt (kernel_relation ctxt R)
+    then written_equality (Term.domain_type (Term.fastype_of R))
     else R
   end;
 
