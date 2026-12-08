@@ -5,12 +5,14 @@ together by fixed rules (forced steps, then rounds of choice steps), on the coer
 Tools/subtyping.ML.  Two solvers: the reference version computes every round of choice steps by a
 sweep of the constraints; the incremental version (7.5, 7.6) runs the forced steps by a worklist
 with a maintained topological order, and serves the rounds from data it maintains.  Deferred nodes
-(section 11) inside both solvers.  The check at stage -100, with the switch coercion_legacy.
+(section 11) inside both solvers.  The check at stage -100, with the switch coercion_legacy and
+the census.
 *)
 
 signature COERCION_INFERENCE =
 sig
   val coercion_legacy: bool Config.T
+  val census: string Config.T
   val trace: bool Config.T
   val solver: string Config.T
   val small: int Config.T
@@ -53,6 +55,9 @@ datatype variance = datatype Subtyping.variance;
 
 (*the switch of the transition (10.2): the original inference (Subtyping)*)
 val coercion_legacy = Config.declare_option_bool ("coercion_legacy", \<^here>);
+
+(*the census (10.3): the directory of its records; empty: off*)
+val census = Config.declare_option_string ("coercion_census", \<^here>);
 
 val trace = Config.declare_bool ("Coercion_Inference.trace", \<^here>) (K false);
 
@@ -3038,23 +3043,266 @@ fun audit_reading check ctxt ts =
   end;
 
 
+(** census (10.3) **)
+
+(* comparison *)
+
+(*the atomic types that sel selects renamed by their order of occurrence: the remaining parameters
+  of the results of a batch, the type variables of an instance type*)
+fun rename_in_order sel (fold_typs, map_typs) x =
+  let
+    val vars = rev (fold_typs (fold_atyps (fn A => sel A ? insert (op =) A)) x []);
+    fun rename A =
+      (case find_index (equal A) vars of
+        ~1 => raise Same.SAME
+      | i => TVar (("'c", i), Type.sort_of_atyp A));
+  in map_typs (Term.map_atyps rename) x end;
+
+val rename_params = rename_in_order Type_Infer.is_paramT (fold o fold_types, map o Term.map_types);
+val rename_tvars = rename_in_order (K true) (I, I);
+
+fun pattern_mode ctxt = pointer_eq (Proof_Context.get_mode ctxt, Proof_Context.mode_pattern);
+
+(*as stage 0 compares: beta normal outside pattern mode*)
+fun normal ctxt = if pattern_mode ctxt then I else map Envir.beta_norm;
+
+fun census_string pretty = Print_Mode.setmp [] (Pretty.unformatted_string_of o pretty);
+
+(*for a "changed" difference: the free variables of different types; the instances of constants
+  only on one side, as multisets, without the constants of coercions and map functions*)
+fun census_details ctxt us vs =
+  let
+    val typ = census_string (Syntax.pretty_typ ctxt);
+    val vfrees = fold Term.add_frees vs [];
+    val frees =
+      rev (fold Term.add_frees us []) |> map_filter (fn (x, T) =>
+        (case AList.lookup (op =) vfrees x of
+          SOME U =>
+            if rename_tvars T = rename_tvars U then NONE
+            else
+              SOME ("free " ^ Variable.revert_fixed ctxt x ^ ": " ^ typ T ^ " (original), " ^
+                typ U ^ " (engine)")
+        | NONE => NONE));
+    val excluded =
+      Symtab.make_set
+        (Symreltab.fold (fn (_, (co, _)) => Term.add_const_names co) (Subtyping.coes_of ctxt)
+          (Symtab.fold (fn (_, (tmap, _)) => Term.add_const_names tmap)
+            (Subtyping.tmaps_of ctxt) []));
+    fun instances ts =
+      rev ((fold o Term.fold_aterms)
+        (fn Const (c, T) => not (Symtab.defined excluded c) ? cons (c, rename_tvars T) | _ => I)
+        ts []);
+    (*ys without xs, as multisets*)
+    fun without xs ys = fold (remove1 (op =)) xs ys;
+    fun only side xs ys = map (fn (c, T) => "only in the " ^ side ^ ": " ^ c ^ " :: " ^ typ T)
+      (without ys xs);
+    val (is, js) = (instances us, instances vs);
+    (*in pattern mode: the printer contracts them*)
+    fun redexes (Abs (_, _, b) $ u) = 1 + redexes b + redexes u
+      | redexes (t $ u) = redexes t + redexes u
+      | redexes (Abs (_, _, b)) = redexes b
+      | redexes _ = 0;
+    val (m, n) = apply2 (fn ts => fold (Integer.add o redexes) ts 0) (us, vs);
+    val redex_lines =
+      if m = n then []
+      else ["redexes: " ^ string_of_int m ^ " (original), " ^ string_of_int n ^ " (engine)"];
+  in frees @ only "original" is js @ only "engine" js is @ redex_lines end;
+
+(*the category of the difference of the two results (10.3); NONE: no difference*)
+fun census_category ctxt original engine =
+  (case (original, engine) of
+    (Exn.Exn _, Exn.Exn _) => NONE
+  | (Exn.Exn _, Exn.Res _) => SOME "gain"
+  | (Exn.Res _, Exn.Exn _) => SOME "loss"
+  | (Exn.Res us, Exn.Res vs) =>
+      let val (us', vs') = apply2 (normal ctxt) (us, vs) in
+        if eq_list (op =) (us', vs') then NONE
+        else if eq_list (op aconv) (rename_params us', rename_params vs') then SOME "names"
+        else SOME "changed"
+      end);
+
+
+(* records *)
+
+(*per term (its remaining parameters fixed as stage 100 does) a line that reads back: its
+  variables with their types; the sorts where reading would not give a type variable its sort*)
+fun reading_line ctxt t =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    fun lost xi S = not (Sign.subsort thy (Proof_Context.default_sort ctxt xi, S));
+    val sorts =
+      (Term.exists_type o Term.exists_subtype)
+        (fn TFree (a, S) => lost (a, ~1) S | TVar (xi, S) => lost xi S | _ => false) t;
+    val ctxt' = ctxt |> Config.put show_types true |> Config.put show_sorts sorts;
+  in census_string (Syntax.pretty_term ctxt') t end;
+
+fun error_line exn =
+  "error: " ^
+    the_default "" (try hd (split_lines (Protocol_Message.clean_output (Runtime.exn_message exn))));
+
+fun microseconds (timing: Timing.timing) = Time.toMicroseconds (#elapsed timing);
+
+(*the readings fixed once per side, for their lines and for the details*)
+fun census_record ctxt category (original_timing, original) (engine_timing, engine) =
+  let
+    val pos = Position.thread_data ();
+    val fix = Exn.map_res (Type_Infer.fixate ctxt (pattern_mode ctxt));
+    val (original', engine') = (fix original, fix engine);
+    fun result name timing res =
+      (name ^ ", " ^ string_of_int (microseconds timing) ^ " us:") ::
+        map (prefix "  ")
+          (case res of
+            Exn.Res us => map (reading_line ctxt) us
+          | Exn.Exn exn => [error_line exn]);
+    val details =
+      (case (category, original', engine') of
+        ("changed", Exn.Res us, Exn.Res vs) =>
+          census_details ctxt (normal ctxt us) (normal ctxt vs)
+      | _ => []);
+  in
+    [category ^ ": " ^ Context.theory_long_name (Proof_Context.theory_of ctxt),
+     "position: " ^ the_default "" (Position.file_of pos) ^ ":" ^
+      the_default "" (Option.map string_of_int (Position.line_of pos))] @
+    result "original" original_timing original' @ result "engine" engine_timing engine' @
+    details @ [""]
+  end;
+
+(*the session directories this process has written: forked proofs check concurrently; the first
+  write of a build of the session removes what an earlier build of it left*)
+val census_lock = Synchronized.var "Coercion_Inference.census" ([]: string list);
+
+fun census_append dir thy lines =
+  let
+    val session = (case Session.get_name () of "" => "unnamed" | name => name);
+    val session_dir = Path.explode dir + Path.basic session;
+    val path = session_dir + Path.basic (Context.theory_long_name thy ^ ".census");
+  in
+    Synchronized.change census_lock (fn written =>
+      let
+        val key = Path.implode session_dir;
+        val written' =
+          if member (op =) written key then written
+          else
+            ((if File.is_dir session_dir then Isabelle_System.rm_tree session_dir else ());
+             Isabelle_System.make_directory session_dir;
+             key :: written);
+        val _ = File.append path (cat_lines lines ^ "\n");
+      in written' end)
+  end;
+
+
+(* counts for gate 1 (13.4) *)
+
+(*per theory: the batches; the engine's time on them; those it read by the solver; of these, those
+  whose reading plain type inference reads with every type left to it (the text with the coercions
+  written out); the engine's time on these, and plain type inference's on the written text*)
+val count_names =
+  ["batches", "engine (us)", "solver", "written out", "engine on those (us)",
+   "plain on those (us)"];
+
+val census_counts =
+  Synchronized.var "Coercion_Inference.census_counts" (Symtab.empty: int list Symtab.table);
+
+fun census_count thy ns =
+  Synchronized.change census_counts
+    (Symtab.map_default (Context.theory_long_name thy, map (K 0) count_names)
+      (map2 (curry op +) ns));
+
+fun written_timing ctxt us =
+  let
+    val (timing, result) =
+      Timing.timing (Exn.result (fn () =>
+        let
+          val ((idx, ts), _) =
+            Type_Infer_Context.prepare_tables ctxt (map (Term.map_types (K dummyT)) us);
+        in Type_Infer.finish ctxt (#1 (plain_infer ctxt ts idx)) ([], ts) end)) ();
+  in (case result of Exn.Res _ => SOME timing | Exn.Exn _ => NONE) end;
+
+(*when the session's proofs are done: the theory's counts, also when it has no batch*)
+val _ =
+  Theory.setup (Thy_Presentation.add_hook (fn _ => fn thy =>
+    (case Config.get_global thy census of
+      "" => ()
+    | dir =>
+        let
+          val name = Context.theory_long_name thy;
+          val ns =
+            Synchronized.change_result census_counts (fn tab =>
+              (the_default (map (K 0) count_names) (Symtab.lookup tab name),
+               Symtab.delete_safe name tab));
+        in
+          census_append dir thy
+            ["summary: " ^ commas (map2 (fn a => fn n => a ^ " " ^ string_of_int n) count_names ns),
+             ""]
+        end)));
+
+
+(* both inferences *)
+
+(*the original inference under the switch: a batch with a node of an active kind is rejected
+  (11.7)*)
+fun infer_original ctxt ts =
+  (Deferred_Node.reject_under_legacy ctxt ts; Subtyping.coercion_infer_types ctxt ts);
+
+(*a result without the types of the positions, which the check of a batch appends to it
+  (Syntax_Phases.check_terms): they differ only where the terms differ*)
+val proper_terms = Exn.map_res (filter_out (can Logic.dest_type));
+
+(*the reading under the current setting, from both inferences: a record when they differ*)
+fun census_reading dir legacy ctxt ts =
+  let
+    val original = Timing.timing (Exn.result (infer_original ctxt)) ts;
+    val audit: Deferred_Node.audit =
+     {inference = Unsynchronized.ref "", nodes = Unsynchronized.ref (K Nodetab.empty),
+      tried = Unsynchronized.ref []};
+    val engine as (engine_timing, engine_result) =
+      Timing.timing (Exn.result (infer (Deferred_Node.put_audit (SOME audit) ctxt))) ts;
+    val solver = ! (#inference audit) = "solver";
+    val written =
+      (case (solver, engine_result) of
+        (true, Exn.Res us) => written_timing ctxt us
+      | _ => NONE);
+    val thy = Proof_Context.theory_of ctxt;
+    val _ =
+      census_count thy
+        [1, microseconds engine_timing, if solver then 1 else 0,
+         if is_some written then 1 else 0,
+         if is_some written then microseconds engine_timing else 0,
+         (case written of SOME timing => microseconds timing | NONE => 0)];
+    val (original', engine') = apply2 (apsnd proper_terms) (original, engine);
+    val _ =
+      census_category ctxt (#2 original') (#2 engine') |> Option.app (fn category =>
+        census_append dir thy (census_record ctxt category original' engine'));
+  in Exn.release (#2 (if legacy then original else engine)) end;
+
+
 (** the check at stage -100 (10.2) **)
 
 (*its own output: the check runs again on it in the same stage*)
-structure Engine_Output = Proof_Data (type T = term list option; fun init _ = NONE);
+structure Own_Output = Proof_Data (type T = term list option; fun init _ = NONE);
 
 fun check ts ctxt =
   if not (Config.get ctxt Subtyping.coercion_enabled) then NONE
-  else if Config.get ctxt coercion_legacy then
-    (Deferred_Node.reject_under_legacy ctxt ts;
-     let val ts' = Subtyping.coercion_infer_types ctxt ts
-     in if eq_list (op aconv) (ts, ts') then NONE else SOME (ts', ctxt) end)
-  else if (case Engine_Output.get ctxt of SOME us => eq_list pointer_eq (ts, us) | NONE => false)
-  then NONE
   else
-    let val ts' = infer ctxt ts in
-      if eq_list (op aconv) (ts, ts') then NONE
-      else SOME (ts', Engine_Output.put (SOME ts') ctxt)
+    let
+      val legacy = Config.get ctxt coercion_legacy;
+      val dir = Config.get ctxt census;
+      (*the original reads its own output again*)
+      val marked = not legacy orelse dir <> "";
+    in
+      if marked andalso
+        (case Own_Output.get ctxt of SOME us => eq_list pointer_eq (ts, us) | NONE => false)
+      then NONE
+      else
+        let
+          val ts' =
+            if dir <> "" then census_reading dir legacy ctxt ts
+            else if legacy then infer_original ctxt ts
+            else infer ctxt ts;
+        in
+          if eq_list (op aconv) (ts, ts') then NONE
+          else SOME (ts', if marked then Own_Output.put (SOME ts') ctxt else ctxt)
+        end
     end;
 
 val _ =

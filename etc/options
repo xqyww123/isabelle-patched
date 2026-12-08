@@ -141,6 +141,8 @@ option strict_facts : bool = false for content
   -- "force lazy facts when defined in context"
 option coercion_legacy : bool = true for content
   -- "read terms by the original coercion inference (Tools/subtyping.ML)"
+option coercion_census : string = "" for content
+  -- "directory for records of terms that the two coercion inferences read differently"
 
 
 section "Global Session Parameters"
