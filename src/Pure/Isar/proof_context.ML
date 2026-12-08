@@ -44,6 +44,8 @@ sig
   val type_space: Proof.context -> Name_Space.T
   val const_space: Proof.context -> Name_Space.T
   val lookup_free: Proof.context -> string -> string option
+  structure Printable_Const: HOOKS
+    where type arg = Proof.context * string and type state = bool
   val printable_const: Proof.context -> string -> bool
   val exclude_consts: Symset.T -> Proof.context -> Proof.context
   val defs_context: Proof.context -> Defs.context
@@ -142,6 +144,8 @@ sig
   val structure_text: string -> Position.T -> string
   val read_structure_mark: Proof.context -> string * string option -> term * Position.T
   val mark_proposition: Proof.context -> Position.T -> string -> term -> term
+  val take_structure_var: Proof.context -> binding * string option * mixfix ->
+    (binding * string option * mixfix) * (string * (typ * Position.T)) option
   val take_structure_vars: Proof.context -> (binding * string option * mixfix) list ->
     (binding * string option * mixfix) list * (string * (typ * Position.T)) list
   val structure_var_mark: Proof.context -> string * (typ * Position.T) -> term
@@ -151,6 +155,7 @@ sig
   val read_bracket: (string * string option) list -> Proof.context -> Proof.context
   val restore_bracket: Proof.context -> Proof.context -> Proof.context
   val bracket_term: Proof.context -> term -> term
+  val merge_bracket: Proof.context -> Proof.context
   val fact_tac: Proof.context -> thm list -> int -> tactic
   val some_fact_tac: Proof.context -> int -> tactic
   val lookup_fact: Proof.context -> string -> {dynamic: bool, thms: thm list} option
@@ -422,9 +427,14 @@ fun lookup_free ctxt x =
         in if not is_const orelse is_free_declared then SOME x else NONE end
     | fixed => fixed);
 
+(*whether a constant may print by the name x, asked after the two tests of printable_const: a
+  package that reads some names in its own way refuses those that would not read back*)
+structure Printable_Const = Hooks(type arg = Proof.context * string type state = bool);
+
 fun printable_const ctxt x =
   is_none (lookup_free ctxt x) andalso
-    not (Symset.member (exclude_consts_of ctxt) x);
+    not (Symset.member (exclude_consts_of ctxt) x) andalso
+    Printable_Const.invoke (Context.Proof ctxt) (ctxt, x) true;
 
 fun exclude_consts names2 =
   map_consts (fn (names1, consts, thy_consts) => (Symset.union names1 names2, consts, thy_consts));
@@ -1220,22 +1230,21 @@ fun mark_proposition ctxt pos text =
       | mark t = structure_mark pos t;
   in mark end;
 
-(*variables whose written type is the type of an implicit structure give marks instead of their
-  (structure): the variables without it, and the name, parsed type and position of each mark*)
+(*a variable whose written type is the type of an implicit structure gives a mark instead of its
+  (structure): the variable without it, and the name, parsed type and position of the mark*)
+fun take_structure_var ctxt (var as (b, SOME raw_T, Structure range)) =
+      if marks_refused ctxt orelse Implicit_Structure_Type.is_empty (Context.Proof ctxt)
+      then (var, NONE)
+      else
+        let val T = Syntax.parse_typ ctxt raw_T in
+          if implicit_structure_type ctxt T then
+            ((b, SOME raw_T, NoSyn), SOME (Binding.name_of b, (T, Position.range_position range)))
+          else (var, NONE)
+        end
+  | take_structure_var _ var = (var, NONE);
+
 fun take_structure_vars ctxt vars =
-  let
-    fun take_var (var as (b, SOME raw_T, Structure range)) =
-          let val T = Syntax.parse_typ ctxt raw_T in
-            if implicit_structure_type ctxt T then
-              ((b, SOME raw_T, NoSyn), [(Binding.name_of b, (T, Position.range_position range))])
-            else (var, [])
-          end
-      | take_var var = (var, []);
-  in
-    if marks_refused ctxt orelse Implicit_Structure_Type.is_empty (Context.Proof ctxt)
-    then (vars, [])
-    else split_list (map take_var vars) ||> flat
-  end;
+  split_list (map (take_structure_var ctxt) vars) ||> map_filter I;
 
 (*the mark of a fixed variable*)
 fun structure_var_mark ctxt (x, (T, pos)) =
@@ -1270,6 +1279,28 @@ val restore_bracket = Bracket.put o Bracket.get;
 fun bracket_term ctxt t =
   fold_rev (fn {term, pos, ...}: mark => fn u => mark_head pos implicit_structure_scopeN $ u $ term)
     (Bracket.get ctxt) t;
+
+(*where the command hands its proof over: the bracket leaves; its marks, checked here, go in
+  front of the outer marks, except those whose structure has a variable not fixed here, such as
+  one of a clause*)
+fun merge_bracket ctxt =
+  (case Bracket.get ctxt of
+    [] => ctxt
+  | bracket =>
+      let
+        val ctxt' = Bracket.put [] ctxt;
+        val checked =
+          #2 (Syntax.check_terms_marks ctxt'
+            (map (fn {term, pos, ...}: mark => structure_mark pos term) bracket));
+        val marks =
+          map2 (fn {pos, consts, type_space, ...}: mark => fn (t, _) =>
+            {term = t, pos = pos, consts = consts, type_space = type_space}) bracket checked
+          |> filter (fn {term, ...} =>
+              forall (Variable.is_fixed ctxt') (Term.add_free_names term []));
+      in
+        ctxt' |> Marks.map (fn {block, outer, statement} =>
+          {block = block, outer = marks @ outer, statement = statement})
+      end);
 
 
 

@@ -700,7 +700,8 @@ fun local_theory_to_proof' restricted target is_notepad f = with_bracket (fn bra
         |> Proof_Context.restricted restricted
         |> Local_Theory.new_group
         |> read_bracket bracket
-        |> f;
+        |> f
+        |> Proof.map_contexts Proof_Context.merge_bracket;
     in (finish o Local_Theory.reset_group, prf) end));
 
 in

@@ -330,24 +330,6 @@ fun declare_elem prep_var (Fixes fixes) ctxt =
   | declare_elem _ (Lazy_Notes _) ctxt = ctxt
   | declare_elem _ (Structures _) ctxt = ctxt;
 
-(*the pieces of an element, each with the mark that it gives after it: a structure element
-  after each structure, a fixes element after each variable that gives a mark*)
-fun cut_elem _ _ (Structures marks) = map (fn m => (Structures [m], NONE)) marks
-  | cut_elem take_structure_vars ctxt (elem as Fixes fixes) =
-      (case take_structure_vars ctxt fixes of
-        (_, []) => [(elem, NONE)]
-      | (fixes', marks) =>
-          let
-            fun cut [] [] = []
-              | cut acc [] = [(Fixes (rev acc), NONE)]
-              | cut acc ((var as (b, _, _)) :: rest) =
-                  (case AList.lookup (op =) marks (Binding.name_of b) of
-                    NONE => cut (var :: acc) rest
-                  | SOME mark =>
-                      (Fixes (rev (var :: acc)), SOME (Binding.name_of b, mark)) :: cut [] rest);
-          in cut [] fixes' end)
-  | cut_elem _ _ elem = [(elem, NONE)];
-
 fun elem_terms (Assumes asms) = maps (map #1 o #2) asms
   | elem_terms (Defines defs) = map (#1 o #2) defs
   | elem_terms (Structures marks) = map #1 marks
@@ -416,7 +398,7 @@ fun abs_def ctxt =
 
 fun prep_full_context_statement
     parse_typ parse_prop prep_obtains prep_var_elem prep_inst prep_eqns prep_attr prep_var_inst prep_expr
-    take_structure_vars prep_structure
+    take_structure_var prep_structure
     {strict, do_close, fixed_frees} raw_import init_body raw_elems raw_stmt ctxt1 =
   let
     val thy = Proof_Context.theory_of ctxt1;
@@ -472,8 +454,22 @@ fun prep_full_context_statement
             ctxt';
       in (elems', ctxt'') end;
 
-    fun prep_elem raw_elem ctxt =
-      fold_map prep_piece (cut_elem take_structure_vars ctxt raw_elem) ctxt |>> flat;
+    (*a fixes element is cut after each variable that gives a mark, asked in the context where
+      that variable is declared; a structure element after each structure*)
+    fun prep_fixes acc [] ctxt = prep_piece (Fixes (rev acc), NONE) ctxt
+      | prep_fixes acc (var :: vars) ctxt =
+          (case take_structure_var ctxt var of
+            (var', NONE) => prep_fixes (var' :: acc) vars ctxt
+          | (var', SOME mark) =>
+              let val (elems, ctxt') = prep_piece (Fixes (rev (var' :: acc)), SOME mark) ctxt in
+                if null vars then (elems, ctxt')
+                else prep_fixes [] vars ctxt' |>> append elems
+              end);
+
+    fun prep_elem (Fixes vars) ctxt = prep_fixes [] vars ctxt
+      | prep_elem (Structures marks) ctxt =
+          fold_map (fn m => prep_piece (Structures [m], NONE)) marks ctxt |>> flat
+      | prep_elem raw_elem ctxt = prep_piece (raw_elem, NONE) ctxt;
 
     (*the implicit parameters of the imported locales are stored declarations, not text*)
     val fors =
@@ -517,17 +513,17 @@ in
 fun cert_full_context_statement x =
   prep_full_context_statement (K I) (K I) Obtain.cert_obtains
     Proof_Context.cert_var make_inst Syntax.check_props (K I) Proof_Context.cert_var (K I)
-    (K (rpair [])) cert_structure x;
+    (K (rpair NONE)) cert_structure x;
 
 fun cert_read_full_context_statement x =
   prep_full_context_statement Syntax.parse_typ Syntax.parse_prop Obtain.parse_obtains
     Proof_Context.read_var make_inst Syntax.check_props (K I) Proof_Context.cert_var (K I)
-    Proof_Context.take_structure_vars read_structure x;
+    Proof_Context.take_structure_var read_structure x;
 
 fun read_full_context_statement x =
   prep_full_context_statement Syntax.parse_typ Syntax.parse_prop Obtain.parse_obtains
     Proof_Context.read_var parse_inst Syntax.read_props Attrib.check_src Proof_Context.read_var check_expr
-    Proof_Context.take_structure_vars read_structure x;
+    Proof_Context.take_structure_var read_structure x;
 
 end;
 
