@@ -282,6 +282,8 @@ prems are nonempty: does solving the prems really guarantee instantiation of
 all its Vars? Better: a dynamic check each time a rule is applied.
 *)
 fun rewrite_rule_extra_vars prems elhs erhs =
+  (*an extra variable is one of erhs: none for a ground erhs (P \<equiv> True from a premise), no tables*)
+  Term.is_schematic erhs andalso
   let
     val elhss = elhs :: prems;
     val tvars = TVars.build (fold TVars.add_tvars elhss);
@@ -1788,6 +1790,44 @@ val no_report: report = {eq_matched = false, rel_out = true, dep = []};
 structure Intpairtab = Table(type key = int * int val ord = prod_ord int_ord int_ord);
 structure Intlisttab = Table(type key = int list val ord = list_ord int_ord);
 
+(*a hash of t that the terms equal to t up to the names of bound variables share.  With SOME n
+  it reads t from the left and, unless that read all of it, from the right, no more than n nodes
+  each way: its cost does not grow with large arguments, and keys that differ near either end get
+  different hashes.  With NONE it reads all of t*)
+fun key_hash limit t =
+  let
+    fun name s =
+      let val n = size s in
+        if n = 0 then 0w0
+        else
+          Word.fromInt
+            (n + 64 * (Char.ord (String.sub (s, n - 1)) + 256 * Char.ord (String.sub (s, n div 2))))
+      end;
+    fun step h x = h * 0w1000003 + x;
+    fun walk left t (h, k) =
+      if k = 0 then (h, k)
+      else
+        (case t of
+          f $ u =>
+            if left then walk left u (walk left f (step h 0w6, k - 1))
+            else walk left f (walk left u (step h 0w6, k - 1))
+        | Abs (_, _, b) => walk left b (step h 0w5, k - 1)
+        | Const (c, _) => (step h (0w1 + name c), k - 1)
+        | Free (x, _) => (step h (0w2 + name x), k - 1)
+        | Var ((x, i), _) => (step h (0w3 + name x + Word.fromInt i), k - 1)
+        | Bound i => (step h (0w4 + Word.fromInt i), k - 1));
+    val n = the_default ~1 limit;  (*~1: k never reaches 0*)
+    val (h1, k) = walk true t (0w0, n);
+    val h2 = if k <> 0 then h1 else #1 (walk false t (h1, n));  (*k <> 0: all of t was read*)
+  in Word.toInt (Word.andb (h2, 0wx3FFFFFFF)) end;
+
+(*terms with a hash: two terms are compared only on equal hashes*)
+structure Hashed_Termtab =
+  Table(type key = int * term val ord = prod_ord int_ord Term_Ord.fast_term_ord);
+
+(*t with the hash of all of it*)
+fun hashed t = (key_hash NONE t, t);
+
 (*answers: valid under exactly one set of assumed propositions (its number) at one depth*)
 structure Answertab =
   Table(type key = (int * int) * term
@@ -1803,8 +1843,8 @@ val empty_store = {theorems = Termtab.empty, answers = Answertab.empty};
   throughout it: they are the root, the empty set 0.  Each proposition assumed inside the call
   has a number from 1, and each set one number, whatever the route*)
 type sets =
- {root: unit Termtab.table option Unsynchronized.ref,
-  props: int Termtab.table Unsynchronized.ref,
+ {root: unit Termtab.table lazy Unsynchronized.ref,
+  props: int Hashed_Termtab.table Unsynchronized.ref,
   next_prop: int Unsynchronized.ref,
   members: (unit Inttab.table * int) Inttab.table Unsynchronized.ref,   (*with their hash*)
   numbers: int list Inttab.table Unsynchronized.ref,    (*key: the hash of the members*)
@@ -1844,8 +1884,8 @@ fun new_cache () : cache =
    no_paths = Unsynchronized.ref Termtab.empty, rthms = Unsynchronized.ref Inttab.empty,
    specific = Unsynchronized.ref Intpairtab.empty, kept = Unsynchronized.ref Kept_Tab.empty,
    sets =
-    {root = Unsynchronized.ref NONE, props = Unsynchronized.ref Termtab.empty,
-     next_prop = Unsynchronized.ref 1,
+    {root = Unsynchronized.ref (Lazy.value Termtab.empty),
+     props = Unsynchronized.ref Hashed_Termtab.empty, next_prop = Unsynchronized.ref 1,
      members = Unsynchronized.ref (Inttab.make [(0, (Inttab.empty, 0))]),
      numbers = Unsynchronized.ref (Inttab.make [(0, [0])]),
      next_set = Unsynchronized.ref 1, steps = Unsynchronized.ref Intlisttab.empty,
@@ -1905,10 +1945,11 @@ fun apart (run: run) ctxt f =
   in restore (); x end;
 
 (*the slot of a context in a call (B2.3): the call, the premise list it describes (compared by
-  pointer), and the number of its set of assumed propositions*)
+  pointer), the number of its set of assumed propositions in the call, and the table of the
+  propositions that the premises assume, valid in any call*)
 structure Assumed_Set = Proof_Data
 (
-  type T = {run: serial, prems: thm list, set: int} option;
+  type T = {run: serial, prems: thm list, set: int, assumed: unit Termtab.table lazy} option;
   fun init _ = NONE;
 );
 
@@ -2067,18 +2108,20 @@ fun set_number (sets: sets) (entry as (ms, h)) =
   end;
 
 fun prop_number (sets: sets) t =
-  (case Termtab.lookup (! (#props sets)) t of
-    SOME i => i
-  | NONE =>
-      let val i = ! (#next_prop sets) in
-        #next_prop sets := i + 1;
-        #props sets := Termtab.update (t, i) (! (#props sets));
-        i
-      end);
+  let val key = hashed t in
+    (case Hashed_Termtab.lookup (! (#props sets)) key of
+      SOME i => i
+    | NONE =>
+        let val i = ! (#next_prop sets) in
+          #next_prop sets := i + 1;
+          #props sets := Hashed_Termtab.update (key, i) (! (#props sets));
+          i
+        end)
+  end;
 
 (*the numbers of the propositions that premises assume, except those of the root*)
 fun local_numbers (sets: sets) props =
-  let val root = the_default Termtab.empty (! (#root sets)) in
+  let val root = Lazy.force (! (#root sets)) in
     props |> filter_out (Termtab.defined root) |> map (prop_number sets)
     |> sort_distinct int_ord
   end;
@@ -2097,28 +2140,44 @@ fun describe (sets: sets) prems =
     | NONE => compute ())
   end;
 
+(*the slot of ctxt, if it describes the premises of ctxt*)
+fun slot_of ctxt =
+  (case Assumed_Set.get ctxt of
+    slot as SOME {prems, ...} => if pointer_eq (prems, prems_of ctxt) then slot else NONE
+  | NONE => NONE);
+
+(*the table of the propositions that the premises of ctxt assume*)
+fun assumed_of ctxt =
+  (case slot_of ctxt of
+    SOME {assumed, ...} => assumed
+  | NONE => Lazy.lazy (fn () => Termtab.make_set (assumed_props_of (prems_of ctxt))));
+
 (*the context ctxt at the beginning of the call: its propositions are the root*)
 fun install_root (cache: cache) id ctxt =
-  let val {root, ...} = #sets cache in
-    root := SOME (Termtab.make_set (assumed_props_of (prems_of ctxt)));
-    Assumed_Set.put (SOME {run = id, prems = prems_of ctxt, set = 0}) ctxt
+  let
+    val {root, ...} = #sets cache;
+    val assumed = assumed_of ctxt;
+  in
+    root := assumed;
+    Assumed_Set.put (SOME {run = id, prems = prems_of ctxt, set = 0, assumed = assumed}) ctxt
   end;
 
 (*the number of the set of propositions assumed here*)
 fun set_here (run: run) ctxt =
-  (case Assumed_Set.get ctxt of
-    SOME {run = id, prems, set} =>
-      if id = #id (ext_of run) andalso pointer_eq (prems, prems_of ctxt) then set
-      else describe (#sets (cache_of run)) (prems_of ctxt)
+  (case slot_of ctxt of
+    SOME {run = id, set, ...} =>
+      if id = #id (ext_of run) then set else describe (#sets (cache_of run)) (prems_of ctxt)
   | NONE => describe (#sets (cache_of run)) (prems_of ctxt));
 
-(*ctxt, made from ctxt0 by adding the premises asms: its slot describes its set, the set of
-  ctxt0 with their propositions, made from the parent's members without copying them*)
+(*ctxt, made from ctxt0 by adding the premises asms, which assume their propositions: its slot
+  describes its set, the set of ctxt0 with these propositions, made from the parent's members
+  without copying them, and its table, that of ctxt0 with these propositions*)
 fun assume_set (run: run) ctxt0 asms ctxt =
   let
     val sets = #sets (cache_of run);
     val parent = set_here run ctxt0;
-    val news = local_numbers sets (map Thm.prop_of asms);
+    val props = map Thm.prop_of asms;
+    val news = local_numbers sets props;
     val set =
       if null news then parent
       else
@@ -2129,7 +2188,11 @@ fun assume_set (run: run) ctxt0 asms ctxt =
               let val s = set_number sets (fold add_member news (set_entry sets parent))
               in #steps sets := Intlisttab.update (key, s) (! (#steps sets)); s end)
         end;
-  in Assumed_Set.put (SOME {run = #id (ext_of run), prems = prems_of ctxt, set = set}) ctxt end;
+    val assumed = Lazy.map (fold Termtab.insert_set props) (assumed_of ctxt0);
+  in
+    Assumed_Set.put
+      (SOME {run = #id (ext_of run), prems = prems_of ctxt, set = set, assumed = assumed}) ctxt
+  end;
 
 (*the set s1 is a subset of s2*)
 fun subset_of (run: run) s1 s2 =
@@ -2159,7 +2222,7 @@ fun assumed_part run ctxt own_dep form =
     [] => []
   | deps =>
       let val members = set_members (#sets (cache_of run)) (set_here run ctxt)
-      in distinct (op =) (filter (Inttab.defined members) deps) end);
+      in sort_distinct int_ord (filter (Inttab.defined members) deps) end);
 
 (*the hypotheses that are among the propositions assumed here inside the call, by number*)
 fun locally_assumed run ctxt hyps =
@@ -2171,7 +2234,7 @@ fun locally_assumed run ctxt hyps =
       val props = ! (#props sets);
     in
       distinct (op =) (hyps |> map_filter (fn h =>
-        (case Termtab.lookup props h of
+        (case Hashed_Termtab.lookup props (hashed h) of
           SOME i => if Inttab.defined members i then SOME i else NONE
         | NONE => NONE)))
     end;
@@ -4011,36 +4074,6 @@ fun without_unread run (a: taken) : taken =
       args = #args a, target = #target a}
   end;
 
-(*a hash of t that the terms equal to t up to the names of bound variables share.  It reads
-  t from the left and, unless that read all of it, from the right, no more than 64 nodes each
-  way: its cost does not grow with large arguments, and keys that differ near either end get
-  different hashes*)
-fun key_hash t =
-  let
-    fun name s =
-      let val n = size s in
-        if n = 0 then 0w0
-        else
-          Word.fromInt
-            (n + 64 * (Char.ord (String.sub (s, n - 1)) + 256 * Char.ord (String.sub (s, n div 2))))
-      end;
-    fun step h x = h * 0w1000003 + x;
-    fun walk left t (h, k) =
-      if k = 0 then (h, k)
-      else
-        (case t of
-          f $ u =>
-            if left then walk left u (walk left f (step h 0w6, k - 1))
-            else walk left f (walk left u (step h 0w6, k - 1))
-        | Abs (_, _, b) => walk left b (step h 0w5, k - 1)
-        | Const (c, _) => (step h (0w1 + name c), k - 1)
-        | Free (x, _) => (step h (0w2 + name x), k - 1)
-        | Var ((x, i), _) => (step h (0w3 + name x + Word.fromInt i), k - 1)
-        | Bound i => (step h (0w4 + Word.fromInt i), k - 1));
-    val (h1, k) = walk true t (0w0, 64);
-    val h2 = if k > 0 then h1 else #1 (walk false t (h1, 64));  (*k > 0: all of t was read*)
-  in Word.toInt (Word.andb (h2, 0wx3FFFFFFF)) end;
-
 (*the choice at t0, kept in the call's cache.  It does not read an argument that no rule of
   the position reads: there every left side has a variable that occurs once and in no
   relation and no condition (simplifier.ML).  The key: the set of assumed propositions here,
@@ -4061,7 +4094,7 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : taken option * rep
         the_list (Option.map rel_term rel));
     val key_term =
       Const ("extended_cong selection", dummyT) $ position $ Term.list_comb (h, read_args);
-    val key = ((set_here run ctxt, simp_depth ctxt), (key_hash key_term, key_term));
+    val key = ((set_here run ctxt, simp_depth ctxt), (key_hash (SOME 64) key_term, key_term));
     val kept = #kept (cache_of run);
     fun choose_here () : kept =
       let
