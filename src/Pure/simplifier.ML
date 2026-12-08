@@ -77,8 +77,7 @@ sig
   val add_extended_cong: thm -> Context.generic -> Context.generic option
   val del_extended_cong: thm -> Context.generic -> Context.generic
   (*covers_extended_cong ctxt general copy: general does at copy's left side what copy does,
-    so concept need not import copy (rule3/final.md 1.5); false unless both are extended
-    congruence rules*)
+    so concept need not import copy; false unless both are extended congruence rules*)
   val covers_extended_cong: Proof.context -> thm -> thm -> bool
 end;
 
@@ -420,7 +419,7 @@ val asm_full_rewrite = simp_cterm (true, true, true);
 
 
 
-(** extended congruence rules (extended_cong, F8.1, F8.2) **)
+(** extended congruence rules (extended_cong) **)
 
 datatype cong_reading =
     Ordinary
@@ -434,7 +433,7 @@ fun is_eq_relation (Const ("Pure.eq", _)) = true
   | is_eq_relation _ = false;
 
 
-(* printing (plan 3.7) *)
+(* printing *)
 
 (*A text names the variables of a rule as fixed variables: Variable.import fixes the variables
   of ts in the context, and the printer maps terms and theorems over them into it*)
@@ -450,7 +449,7 @@ fun rule_printer ctxt th = printer ctxt [Thm.full_prop_of th];
 
 fun string_of (pr: printer) t = Syntax.string_of_term (#ctxt pr) (#term pr t);
 
-(*a term in a sentence: a compound one quoted (the owner, 12-05)*)
+(*a term in a sentence: a compound one quoted*)
 fun term_text pr t =
   (case t of
     _ $ _ => quote (string_of pr t)
@@ -474,7 +473,7 @@ fun printed_bounds (pr: printer) strip_vars strip_body t =
   in map #1 (Syntax_Trans.variant_bounds (#ctxt pr) (strip_body t') (strip_vars t')) end;
 
 
-(* texts (plan 3.7, approved by the owner 12-05 and 12-06) *)
+(* texts *)
 
 fun var_text pr v = term_text pr (Var v);
 
@@ -559,7 +558,7 @@ fun frozen_warning pr ts =
   | ss =>
       "This congruence rule does not rewrite the arguments " ^ commas ss ^
         ", so the simplifier leaves them unchanged wherever it uses this rule:");
-(*the walk order (K1 rev3 A2) differs from the written order; the rule in effect follows*)
+(*the walk order differs from the written order; the rule in effect follows*)
 val reordered_warning =
   "The simplifier uses this congruence rule with its premises in another order:";
 
@@ -614,7 +613,7 @@ fun converse R =
   in Envir.beta_eta_contract (Abs ("x", T, Abs ("y", T, R $ Bound 0 $ Bound 1))) end;
 
 
-(* reading a congruence rule (F8.1) *)
+(* reading a congruence rule *)
 
 fun prepare_rule ctxt th =
   Thm.transfer' ctxt th
@@ -661,7 +660,7 @@ fun var_occurrences v t =
 (*a refusal of the rule thm: the text, then the rule, printed by the lazy printer pr*)
 fun refused pr thm text = Refused (with_thm (Lazy.force pr) thm text);
 
-(*the record of an extended rule (F2.4), after the checks of plan 3.2 with restriction 6;
+(*the record of an extended rule, after the checks of its shape;
   Ordinary when every relation in it is \<equiv>; pr prints the variables of thm*)
 fun read_extended ctxt pr thm kappa (l, r) concl_converted =
   let
@@ -698,7 +697,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
             z :: _ => z
           | [] => #1 (nth params k));
 
-        (*restriction 1: one premise per argument; restriction 6*)
+        (*one premise per argument, whose relation does not mention its own \<And>-variables*)
         fun check_args () =
           (case duplicates (op =) (map (#arg o #2) args) of
             k :: _ => SOME (two_rewritings (p ()) (nth ts k))
@@ -714,7 +713,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
               if has_premise k orelse nth us k aconv nth ts k then NONE
               else SOME (not_frozen (p ()) (nth us k) (nth ts k)))
             positions;
-        (*restriction 1: a new variable is not on the left-hand side, nowhere else on the
+        (*a new variable is not on the left-hand side, nowhere else on the
           right-hand side, not in the conclusion relation*)
         fun check_new () =
           get_first (fn (j, a) =>
@@ -724,7 +723,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
                 then SOME (not_new (p ()) v (nth prems j)) else NONE
               end)
             args;
-        (*restrictions 2 and 3: conditions and premise relations mention no new variable, and
+        (*conditions and premise relations mention no new variable, and
           their variables are fixed by the left-hand side or the conclusion relation*)
         fun check_determined () =
           let
@@ -739,8 +738,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
             |> (fn NONE => get_first (fn (j, a) => determined result_in_relation j (#rel a)) args
                  | some => some)
           end;
-        (*restriction 4: hypotheses mention the left-hand side and new variables of earlier
-          premises*)
+        (*hypotheses mention the left-hand side and new variables of earlier premises*)
         fun check_hyps () =
           get_first (fn (j, a) =>
               let
@@ -777,7 +775,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
                     | _ => true));
                 val all_hyps = maps (#hyps o #2) args;
                 val hyp_reads = positions |> filter (fn k => exists (meets (arg_vars k)) all_hyps);
-                (*the walk order (K1 rev3 A2), of the premises by their places j: first the
+                (*the walk order, of the premises by their places j: first the
                   premises of the read arguments with those whose new values their hypotheses
                   name, then the rest; in a part, p before q where a hypothesis of q names p's
                   new value, or the old value of p's argument unless q reaches p (a cycle);
@@ -823,7 +821,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
                       {arg = #arg a, index = j, params = #params a, hyps = #hyps a, rel = #rel a,
                         new = #new a}
                     end);
-                (*restart_reads (K1 rev3 A3): an argument with a premise whose old value a
+                (*restart_reads: an argument with a premise whose old value a
                   hypothesis or a premise relation names, but no hypothesis of its premise or of
                   a premise before it in the walk order*)
                 val restart_reads =
@@ -842,7 +840,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
                 val position_fixed =
                   exists (not o member (op =) lvars) kvars orelse
                   exists (not o member (op =) (Term.add_tvars l [])) (Term.add_tvars kappa []);
-                (*argument premises and the conclusion with \<equiv> (F8.1); conditions as written*)
+                (*argument premises and the conclusion with \<equiv>; conditions as written*)
                 fun meta_rewrite ctxt' = Local_Defs.meta_rewrite_conv ctxt';
                 fun prem_conv (Argument {converted = true, ...}) =
                       Conv.params_conv ~1 (fn ctxt' => Conv.concl_conv ~1 (meta_rewrite ctxt'))
@@ -863,7 +861,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
       end
   end;
 
-(*the text of a relation that cannot be registered (plan 3.7, text 4); NONE: R has the shape
+(*the text of a relation that cannot be registered; NONE: R has the shape
   of a relation.  Checked on R as read in ctxt, printed by the lazy printer pr*)
 fun relation_refusal ctxt pr R =
   let
@@ -981,7 +979,7 @@ fun read_cong ctxt opt_R =
     | SOME R => if is_equality ctxt R then Equality else Relation R);
 
 
-(* the relation solvers (F8.2): one pair shared by all relations *)
+(* the relation solvers: one pair shared by all relations *)
 
 (*the subgoal states a registered relation other than \<equiv> that does not mention its
   parameters; closed by the relation's reflexivity, its conditions proved by the slot*)
@@ -1013,7 +1011,7 @@ val relation_safe_solver = mk_solver "relation safe" (relation_solver_tac true);
 val _ = Theory.setup (set_judgment (try Object_Logic.judgment_name));
 
 
-(* registering a relation by its reflexivity theorem (F8.2, plan 3.1) *)
+(* registering a relation by its reflexivity theorem *)
 
 datatype 'a checked = Good of 'a | Bad of string;
 
@@ -1045,9 +1043,9 @@ fun transitivity_of ctxt R =
       end;
   in get_first instance (Calculation.get_trans_rules ctxt) end;
 
-(*the checks of plan 3.1 (and the converse, F8.2), each with its complete text: the
+(*the checks of a relation to be registered, each with its complete text: the
   transitivity rule.  The conditions of the reflexivity theorem and the transitivity rule
-  are not checked against the slot (the owner, 12-06)*)
+  are not checked against the slot, whose items may come later*)
 fun check_registration ctxt R thm =
   let
     val pr = Lazy.lazy (fn () => rule_printer ctxt thm);
@@ -1112,7 +1110,7 @@ fun register_relation R th0 context =
   end;
 
 
-(* declarations (F8.1) *)
+(* declarations *)
 
 (*[cong], [cong del]; [cong "R"], [cong del "R"]; the modifiers simp cong:, cong add:, cong del:*)
 datatype source = Plain | Named of term | Modifier;
@@ -1185,7 +1183,7 @@ fun entailment_attribute opt_R =
     Cong_Entailment.declare_rule rewrite
       (Option.map (kernel_relation (Context.proof_of context)) opt_R) th context);
 
-(*the relation of [cong "R"]: a binary relation on one type (interface_for_phase2 0.1); its
+(*the relation of [cong "R"]: a binary relation on one type; its
   result type, if undetermined, the object logic's truth values (Object_Logic.ensure_propT)*)
 fun read_relation ctxt s =
   let

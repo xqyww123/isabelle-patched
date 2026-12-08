@@ -140,8 +140,8 @@ sig
     position_fixed: bool}
   (*a declaration: the rule becomes the last declared of its head, also when it is present*)
   val add_ext_cong: ext_cong -> Proof.context -> Proof.context
-  (*ext_covers ctxt G C: the general rule G does at C's left side what C does (rule3/final.md
-    1.5), so that a copy C need not be imported*)
+  (*ext_covers ctxt G C: the general rule G does at C's left side what C does, so that a copy
+    C need not be imported*)
   val ext_covers: Proof.context -> ext_cong -> ext_cong -> bool
   val del_ext_cong: ext_cong -> Proof.context -> Proof.context
   (*extended_cong: the slot for the conditions of extended congruence rules, reflexivity and
@@ -209,8 +209,8 @@ sig
   (*extended_cong, for tests only: every choice of an extended congruence rule is also made
     with every answer asked, and every kept choice is made anew; a difference is an error.
     compared_choices: the number of choices so compared.  At every finish where the weakened
-    mark is not due, the choice at the final term is checked (K1 rev3 I3); checked_finishes:
-    their number*)
+    mark is not due, the choice at the final term is checked to give the rule applied last;
+    checked_finishes: their number*)
   val extended_cong_compare_choices: bool Config.T
   val compared_choices: unit -> int
   val checked_finishes: unit -> int
@@ -444,13 +444,13 @@ type ext_cong =
   lhs: term,                      (*f t1 ... tn*)
   concl: term,                    (*the conclusion relation pattern; Pure.eq for \<equiv>*)
   conds: int list,                (*the places of its conditions among the premises*)
-  premises: premise list,         (*in the walk order (A2); index is the place in the theorem*)
+  premises: premise list,         (*in the walk order; index is the place in the theorem*)
   frozen: int list,               (*arguments without a premise*)
   reads: int list,                (*its read arguments*)
   hyp_reads: int list,            (*arguments whose left-side variable occurs in a hypothesis*)
   restart_reads: int list,        (*arguments with a premise whose old value a hypothesis or a
                                     premise relation names, but no hypothesis of their premise
-                                    or of a premise before it in the walk order (A3)*)
+                                    or of a premise before it in the walk order*)
   position_fixed: bool};          (*its conclusion relation has a variable that lhs lacks*)
 
 fun is_eq_relation (Const ("Pure.eq", _)) = true
@@ -459,7 +459,7 @@ fun is_eq_relation (Const ("Pure.eq", _)) = true
 fun concludes_eq ({concl, ...}: ext_cong) = is_eq_relation concl;
 
 (*the extended cong rules of one head in one net, whose order is the order of declaration, the
-  last declared first (plan A2)*)
+  last declared first*)
 type ext_entry =
  {rules: ext_cong Item_Net.T,     (*indexed by lhs, one per proposition*)
   to_eq: bool,                    (*a rule concludes \<equiv>*)
@@ -610,7 +610,7 @@ fun map_mk_handlers f {mk, mk_handlers, mk_cong, mk_sym, mk_eq_True, reorient} =
   {mk = mk, mk_handlers = f mk_handlers, mk_cong = mk_cong, mk_sym = mk_sym,
     mk_eq_True = mk_eq_True, reorient = reorient};
 
-(*the rules of \<equiv> (extended_cong, F8.4: not the rules of relations)*)
+(*the rules of \<equiv> (extended_cong: not the rules of relations)*)
 fun dest_simps (Simpset ({rules, ...}, _)) =
   Net.entries rules
   |> filter (fn {relation, ...} => is_none relation)
@@ -948,13 +948,13 @@ fun rrule_eq_True ctxt thm name lhs elhs rhs thm2 =
     else [rrule]
   end;
 
-(*extended_cong (F7.2): the conclusion is \<equiv>; otherwise it may state a relation*)
+(*extended_cong: the conclusion is \<equiv>; otherwise it may state a relation*)
 fun concl_is_eq thm =
   (case Thm.concl_of thm of
     Const ("Pure.eq", _) $ _ $ _ => true
   | _ => false);
 
-(*extended_cong (F7.2): the rules of a relation U from  conds \<Longrightarrow> U l r;  orient: for
+(*extended_cong: the rules of a relation U from  conds \<Longrightarrow> U l r;  orient: for
   a premise (orient_rrule).  Without a registered relation reading it, today's error.  No rule
   when r has variables that l, conds and U lack, when l is a variable, and for a premise that
   reorient would turn round: the companion (l U r) \<equiv> True of the mksimps function remains*)
@@ -1024,7 +1024,7 @@ fun states_relation ctxt prop =
   | NONE => false);
 
 (*the first matching handler returning SOME gives the rules, otherwise the mksimps function;
-  extended_cong (F7.2): a statement of a registered relation is also a rule of that relation*)
+  extended_cong: a statement of a registered relation is also a rule of that relation*)
 fun mksimps_context thm ctxt =
   let
     val res =
@@ -1333,7 +1333,7 @@ in
 
 val get_mksimps_context = #mk o get_mk_rews;
 
-(*the rules of \<equiv> only (extended_cong, F7.2)*)
+(*the rules of \<equiv> only (extended_cong)*)
 fun mksimps ctxt thm =
   #1 (mksimps_context thm ctxt) |> Cong_Entailment.has_relations ctxt ? filter concl_is_eq;
 
@@ -1594,7 +1594,7 @@ and mark = Mark of term * ext (*a datatype, not a pair: a pair argument of Same,
                                 be packed into the constructor's cell and rebuilt by a match*)
 withtype node =
  {rels: term list,            (*the relations at which this very term is known to make no step
-                                here (MQ 2.8); [] when it was left at \<equiv>*)
+                                here; [] when it was left at \<equiv>*)
   eq_complete: bool,          (*simplifying the term at \<equiv> also makes no step*)
   descent: bool,              (*today's descent handled the node*)
   dep: int list,              (*the locally assumed propositions, by number, that the decisions
@@ -1639,7 +1639,7 @@ fun unkept (Mark (_, Kept m)) = m
       in if pointer_eq (f', f) andalso pointer_eq (a', a) then m else app f' a' end
   | unkept m = m;
 
-(*check_3: the predicate of 6.3 (e), along the spine*)
+(*the marks of the arguments along the spine hold at \<equiv>*)
 fun arg_holds_at_eq m =
   is_plain m orelse
   (case m of
@@ -1748,7 +1748,7 @@ fun eq_opt_then NONE r = r
   | eq_opt_then (SOME th) r = eq_then th r;
 
 
-(* what a choice gives (A1, A5) *)
+(* what a choice gives *)
 
 datatype target =
     To_Eq                                       (*the conclusion relation is \<equiv>*)
@@ -1780,7 +1780,7 @@ type taken =
 type report =
  {eq_matched: bool,      (*a rule concluding \<equiv> had its left side match the node*)
   rel_out: bool,         (*every candidate concluding a relation was found in this choice not to
-                           reach the position's relation, or not usable (B0 item 3)*)
+                           reach the position's relation, or not usable*)
   dep: int list};        (*the locally assumed propositions of the answers the choice read*)
 
 val no_report: report = {eq_matched = false, rel_out = true, dep = []};
@@ -1833,13 +1833,13 @@ structure Answertab =
   Table(type key = (int * int) * term
     val ord = prod_ord (prod_ord int_ord int_ord) Term_Ord.fast_term_ord);
 
-(*the records of one kind (F7.4, B0 item 14): theorems by key, valid where their locally
+(*the records of one kind: theorems by key, valid where their locally
   assumed propositions are assumed, the newest first; answers by set, depth and key*)
 type 'a store = {theorems: ('a * int list) list Termtab.table, answers: 'a Answertab.table};
 
 val empty_store = {theorems = Termtab.empty, answers = Answertab.empty};
 
-(*the sets of assumed propositions of a call (B2.3).  Those assumed where the call began hold
+(*the sets of assumed propositions of a call.  Those assumed where the call began hold
   throughout it: they are the root, the empty set 0.  Each proposition assumed inside the call
   has a number from 1, and each set one number, whatever the route*)
 type sets =
@@ -1853,7 +1853,7 @@ type sets =
   subsets: bool Intpairtab.table Unsynchronized.ref,    (*memo: s1 is a subset of s2*)
   last: (thm list * int) option Unsynchronized.ref};    (*memo: a premise list described*)
 
-(*the kept choices (A1.8): key the set, the depth, a hash and the node without what no rule
+(*the kept choices: key the set, the depth, a hash and the node without what no rule
   reads; the read arguments, the number of candidates, the choice*)
 structure Kept_Tab =
   Table(type key = (int * int) * (int * term)
@@ -1944,7 +1944,7 @@ fun apart (run: run) ctxt f =
         (Simp_Steps.uncounted ctxt);
   in restore (); x end;
 
-(*the slot of a context in a call (B2.3): the call, the premise list it describes (compared by
+(*the slot of a context in a call: the call, the premise list it describes (compared by
   pointer), the number of its set of assumed propositions in the call, and the table of the
   propositions that the premises assume, valid in any call*)
 structure Assumed_Set = Proof_Data
@@ -2011,7 +2011,7 @@ fun form_body _ _ _ (Body m) = m
   | form_body run ctxt u Parts_plain = plain_parts run ctxt u
   | form_body _ _ _ (App _) = fresh;
 
-(*a Var of today's skeleton is a plain mark, whose parts are those of 6.2; a Var of an Env is
+(*a Var of today's skeleton is a plain mark, whose parts plain_parts gives; a Var of an Env is
   read in its table*)
 fun know_part part skel_part run ctxt u skel ext =
   (case ext of
@@ -2075,7 +2075,7 @@ fun under_hyps (m as Mark (skel, ext)) =
   | Done _ => m
   | Kept m' => under_hyps m');
 
-(*the numbers of sets and propositions (B2.3)*)
+(*the numbers of sets and propositions*)
 
 fun set_entry (sets: sets) s = the (Inttab.lookup (! (#members sets)) s);
 fun set_members sets s = #1 (set_entry sets s);
@@ -2301,7 +2301,7 @@ fun convert_implication eA eB p =
   Thm.equal_elim (Drule.imp_cong_rule (Thm.symmetric eA) (Thm.symmetric eB))
     (fit (Drule.mk_implies (Thm.rhs_of eA, Thm.rhs_of eB)) p);
 
-(*a condition  \<And>x y. A x y \<Longrightarrow> B x y  (F7.3 item 3), A and B registered relations or \<equiv>
+(*a condition  \<And>x y. A x y \<Longrightarrow> B x y, A and B registered relations or \<equiv>
   not mentioning x, y: the focused context, x and y, the premise A x y, A and B*)
 fun entailment_condition ctxt ct =
   (case Thm.term_of ct of
@@ -2331,7 +2331,7 @@ fun entailment_condition ctxt ct =
   | _ => NONE);
 
 (*The engine found no path from the normal form A' to B'.  That rests on the registered rules
-  alone, so it is kept for the whole call, whatever is assumed (round 4, item 19); a path
+  alone, so it is kept for the whole call, whatever is assumed; a path
   whose conditions fail is kept per set of assumed propositions, by the callers*)
 fun no_path_key A' B' = Term.list_comb (Const ("extended_cong no path", dummyT), [A', B']);
 
@@ -2365,7 +2365,7 @@ fun discharge run ctxt n th = discharge_by (prove_condition run ctxt) n th
 (*the same for the conditions of a reflexivity theorem or transitivity rule*)
 and discharge_refl_trans run ctxt n th = discharge_by (refl_trans_condition run ctxt) n th
 
-(*the only constructor of a member (F2.1); NONE when a condition fails or the relation is
+(*the only constructor of a member; NONE when a condition fails or the relation is
   no instance of a registered pattern*)
 and member_of (run: run) ctxt cR =
   let
@@ -2424,7 +2424,7 @@ and member_of (run: run) ctxt cR =
   end
 
 (*the theorem of an entailment-shaped condition, at depth + 1: the route starts no
-  simplification (F7.3 item 3)*)
+  simplification*)
 and prove_entailment run ctxt (cprem, (cx, cy), A, B) =
   let
     val ctxt1 = inc_simp_depth ctxt;
@@ -2466,8 +2466,8 @@ and proved_path run ctxt {first, ties} (cx, cy) =
       discharge run ctxt (length conditions) (thm (cx, cy));
   in (case path first of SOME x => SOME x | NONE => get_first path (ties ())) end
 
-(*conditions of extended cong rules, reflexivity and transitivity instances, engine paths
-  (F7.3): the depth limit, the cache, an entailment by the engine, the slot, the prover; the
+(*conditions of extended cong rules, reflexivity and transitivity instances, engine paths:
+  the depth limit, the cache, an entailment by the engine, the slot, the prover; the
   theorem counts only if it states the condition asked*)
 and prove_condition (run: run) ctxt ct =
   if simp_depth ctxt > Config.get ctxt simp_depth_limit then NONE
@@ -2494,7 +2494,7 @@ and prove_condition (run: run) ctxt ct =
                   Option.map (Thm.implies_elim (goal Drule.protectD))
                     (#prover run ctxt (goal Drule.protectI))
                 end;
-            (*no item accepts it: first the closure step (opt1 2.1, signed 12-05)*)
+            (*no item accepts it: first the closure step*)
             fun slot_or_prover () =
               (case find_first (fn (_, {accepts, ...}: condition_solver) => accepts ctxt key)
                   (condition_solvers_of ctxt) of
@@ -2526,13 +2526,13 @@ and prove_condition (run: run) ctxt ct =
     end
 
 (*a condition of a reflexivity theorem or transitivity rule: one that no item of the slot
-  accepts is not proved, neither by the closure step nor by the prover (plan 5.1, 12-06)*)
+  accepts is not proved, neither by the closure step nor by the prover*)
 and refl_trans_condition run ctxt ct =
   if condition_accepted ctxt (Envir.beta_eta_contract (Thm.term_of ct))
   then prove_condition run ctxt ct else NONE;
 
 
-(* relations compared at a place (F5.1 step 3, F5.2, F7.5) *)
+(* relations compared at a place *)
 
 (*a relation instance, beta-eta normal as the engine keeps relations (a value matched in the
   term may be an eta-redex); the same term when it is normal already; applied to the
@@ -2544,9 +2544,9 @@ fun inst_relation (instT, insts) =
 fun incr_var inc ((x, i), T) = ((x, i + inc), Logic.incr_tvar inc T);
 
 (*an environment from matching a rule's relation against a position's: it may bind the rule's
-  own variables, which lie above maxidx; the term's variables are constants to every match
-  (F5.1 step 2, F7.1 step 2).  The match binds a variable of the term that stands under a
-  binder to its own eta-expansion: that is the variable itself*)
+  own variables, which lie above maxidx; the term's variables are constants to every match.
+  The match binds a variable of the term that stands under a binder to its own eta-expansion:
+  that is the variable itself*)
 fun own_env maxidx (tyenv, tenv) =
   Vartab.forall (fn (ai as (_, i), (S, T)) => i > maxidx orelse T = TVar (ai, S)) tyenv andalso
   Vartab.forall (fn (xi as (_, i), (T, u)) =>
@@ -2575,8 +2575,8 @@ fun related_frees ctxt Rs =
   in (Free (x, T), Free (y, T)) end;
 
 (*(f, dep) with f (t, u):  kappa t u \<Longrightarrow> N t u,  from the normal-form equation of
-  kappa, a way from kappa' x y to N' x y, and the normal-form equation eqN of N (F7.5 item 4:
-  made once about two variables, instantiated at each use); dep: the locally assumed
+  kappa, a way from kappa' x y to N' x y, and the normal-form equation eqN of N (made once
+  about two variables, instantiated at each use); dep: the locally assumed
   propositions used.  NONE: the way fails*)
 fun into_fn run ctxt kappa eqK (N, eqN) reach =
   let
@@ -2617,8 +2617,8 @@ fun pair_key name A B = Term.list_comb (Const (name, dummyT), [A, B]);
 fun eqs_dep run ctxt eqs = locally_assumed run ctxt (maps Thm.hyps_of (map_filter I eqs));
 
 (*A and B are the same relation here: as terms, else by their normal forms.  The answer comes
-  with the locally assumed propositions of the two normal-form equations, whatever it is
-  (A1.8); kept as a theorem when they are the same, else as an answer*)
+  with the locally assumed propositions of the two normal-form equations, whatever it is;
+  kept as a theorem when they are the same, else as an answer*)
 fun same_relation run ctxt A B : bool * int list =
   if A aconv B then (true, [])
   else if is_eq_relation A orelse is_eq_relation B then (false, [])
@@ -2640,15 +2640,15 @@ fun same_relation run ctxt A B : bool * int list =
           in answer end)
     end;
 
-(*a question about two relations in two stages (A1.5): the first proves nothing; Pending holds
+(*a question about two relations in two stages: the first proves nothing; Pending holds
   the second, which proves the conditions of the engine's path*)
 datatype 'a staged = Answered of 'a | Pending of unit -> 'a;
 
 fun force (Answered x) = x
   | force (Pending f) = f ();
 
-(*A entails B here (F5.2): the answer, with the locally assumed propositions of the two
-  normal-form equations and, when yes, of what was proved (A1.8).  The first stage: equal normal
+(*A entails B here: the answer, with the locally assumed propositions of the two
+  normal-form equations and, when yes, of what was proved.  The first stage: equal normal
   forms, else the engine's search; a path without condition is yes.  From \<equiv>, only the
   second stage (member_of).  Kept: a theorem when yes, else an answer; nothing when pending*)
 fun entails_staged run ctxt A B : (bool * int list) staged =
@@ -2695,9 +2695,9 @@ fun entails_staged run ctxt A B : (bool * int list) staged =
 
 fun entails_here run ctxt A B = force (entails_staged run ctxt A B);
 
-(*how U reaches the position's relation, the member n, here (F5.1 step 3): the target, with the
+(*how U reaches the position's relation, the member n, here: the target, with the
   locally assumed propositions of the two normal-form equations and, when it reaches, of what
-  was proved (A1.8).  The stages and the records as entails_staged*)
+  was proved.  The stages and the records as entails_staged*)
 fun reach_staged (run: run) ctxt U (n: member) : (target option * int list) staged =
   if is_eq_relation U then Answered (SOME To_Eq, [])
   else
@@ -2741,7 +2741,7 @@ fun reach_staged (run: run) ctxt U (n: member) : (target option * int list) stag
 fun reach run ctxt U n = force (reach_staged run ctxt U n);
 
 
-(* the candidates of the choice (A1.1) *)
+(* the candidates of the choice *)
 
 (*the rule above maxidx, the two sides of its conclusion, and whether its left side can be
   matched first-order (no applied variable and no abstraction: Thm.first_order_match expands
@@ -2786,7 +2786,7 @@ type candidate =
   kappa: term};                                 (*its conclusion relation, instantiated*)
 
 (*the match of a rule's left side, and of its conclusion relation against the position's
-  when the rule is position-fixed (F5.1 step 2); NONE when one fails*)
+  when the rule is position-fixed; NONE when one fails*)
 fun match_rule (run: run) ctxt (rel: rel) t0 (rule: ext_cong) : candidate option =
   let
     val (rthm, sides, fo) = rthm_of run ctxt rule;
@@ -2859,7 +2859,7 @@ fun env_frame_hyps env node (rule: ext_cong, offset) (p: premise) =
   in (map fix (Logic.strip_assums_hyp prem), map (normT o #2) params) end;
 
 
-(*the import test (rule3/final.md 1.5): C's left side and conclusion relation are an instance
+(*the import test: C's left side and conclusion relation are an instance
   of G's, and under that match G enters every argument C enters, with a premise that dominates
   C's at C's left side; conditions are not compared*)
 fun ext_covers ctxt (G: ext_cong) (C: ext_cong) =
@@ -2897,7 +2897,7 @@ fun map_until _ [] = SOME []
   | map_until f (x :: xs) =
       (case f x of NONE => NONE | SOME y => Option.map (cons y) (map_until f xs));
 
-(*a candidate examined (A1.3, F5.3): the members of its premise relations, its own
+(*a candidate examined: the members of its premise relations, its own
   conditions; NONE at the first failure*)
 fun examine (run: run) ctxt (rel: rel) (c: candidate) =
   let
@@ -2924,7 +2924,7 @@ fun examine (run: run) ctxt (rel: rel) (c: candidate) =
               dep = maps #2 prels @ locally_assumed run ctxt (maps Thm.hyps_of conds)}))
   end;
 
-(* specificity (A1.2) *)
+(* specificity *)
 
 (* pattern order:
    p1 GREATER p2: p1 is more general than p2, p1 matches p2 but not vice versa
@@ -2963,7 +2963,7 @@ fun more_specific (run: run) thy (c: candidate) (d: candidate) =
   end;
 
 
-(* the choice (A1.3, A1.5) *)
+(* the choice *)
 
 (*an answer of the choice: yes, no, or open (not known)*)
 datatype tv = Yes | No | Open_Answer;
@@ -2984,7 +2984,7 @@ fun tv_not Yes = No
 
 fun tv_of b = if b then Yes else No;
 
-(*A1.3, written once over three values (A1.5).  k candidates, the newest first; m relations, 0
+(*the choice, written once over three values.  k candidates, the newest first; m relations, 0
   the position's; rel_of c: the relation c concludes; reach i, exam c, ent (i, j): the answers
   (ent is not read into 0: a step into the position's relation is Yes, and a relation other
   than 0 lies inside a path only with its reach); specific (c, d): c's left side is more
@@ -3008,7 +3008,7 @@ fun winner {k, m, rel_of, reach, exam, ent, specific} =
     val cs = 0 upto k - 1;
     fun any p f = fold (fn d => fn v => if p d then tv_or v (f d) else v) cs No;
     val usable = Vector.tabulate (k, fn c => tv_and (reach (rel_of c)) (exam c));
-    (*strictly covered by a usable candidate (assumption one)*)
+    (*strictly covered by a usable candidate*)
     fun covered c =
       any (fn d => rel_of d <> rel_of c) (fn d =>
         tv_and (Vector.sub (usable, d))
@@ -3031,9 +3031,9 @@ fun winner {k, m, rel_of, reach, exam, ent, specific} =
   the relations (i, j), (i, 0) being the reach of i*)
 datatype question = Exam of int | First of int * int | Second of int * int;
 
-(*the choice at t0 (A1.3, evaluated as A1.5): the number of candidates, and the chosen rule, or
+(*the choice at t0: the number of candidates, and the chosen rule, or
   NONE, with the report.  The answers are asked one at a time until the three-valued winner
-  shows the result; every answer depends on the context only through note (A1.8)*)
+  shows the result; every answer depends on the context only through note*)
 fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken option * report) =
   let
     val thy = Proof_Context.theory_of ctxt;
@@ -3134,7 +3134,7 @@ fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken optio
         fun tried (i, 0) = Array.sub (reach_tried, i)
           | tried (i, j) = Array.sub (ent_tried, i * m + j);
         fun exam_open c = Array.sub (exam, c) = Open_Answer;
-        (*what winner can read (A1.5, the test): not the examination of a candidate known not
+        (*what winner can read: not the examination of a candidate known not
           to reach, not an entailment into or out of a relation known not to reach, no
           entailment while the candidates not known not to reach conclude one relation*)
         fun live i = i = 0 orelse Array.sub (reach, i) <> No;
@@ -3156,7 +3156,7 @@ fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken optio
           result_of (fn i => (case Array.sub (reach, i) of Open_Answer => Yes | v => v))
             (fn c => (case Array.sub (exam, c) of Open_Answer => Yes | v => v))
             (fn (i, j) => (case Array.sub (ent, i * m + j) of Open_Answer => No | v => v));
-        (*the next question (A1.5): the first open answer in the list that winner can read*)
+        (*the next question: the first open answer in the list that winner can read*)
         fun next () =
           let
             val bet = (case optimistic () of SOME x => x | NONE => raise Fail "choose");
@@ -3252,7 +3252,7 @@ fun done run ctxt (rel: rel) descent eq_complete own_dep form =
       descent = descent, dep = assumed_part run ctxt own_dep form, made = set_here run ctxt,
       form = form});
 
-(*the weakened mark (A5.5): valid only under exactly the propositions assumed here, and not
+(*the weakened mark: valid only under exactly the propositions assumed here, and not
   complete at \<equiv>*)
 fun weakened run ctxt (rel: rel) descent form =
   if kept_arg form then Mark (skel0, Open form)
@@ -3260,7 +3260,7 @@ fun weakened run ctxt (rel: rel) descent form =
     Mark (skel0, Done {rels = the_list (Option.map rel_term rel), eq_complete = is_none rel,
       descent = descent, dep = assumed_numbers run ctxt, made = set_here run ctxt, form = form});
 
-(*MQ 2.8: a difference from the valid record old found no step: the record grows*)
+(*a difference from the valid record old found no step: the record grows*)
 fun grow (old: node) (Mark (s, Done new)) =
       Mark (s, Done {rels = merge (op aconv) (#rels new, #rels old),
         eq_complete = #eq_complete new orelse #eq_complete old,
@@ -3268,10 +3268,9 @@ fun grow (old: node) (Mark (s, Done new)) =
         dep = merge (op =) (#dep new, #dep old), made = #made new, form = #form new})
   | grow _ m = m;
 
-(*today's descent can make no step at t, whose parts are known as form (F6.3 with check_4
-  and MQ 2.11; round 4, step 7.7): no rule concluding \<equiv> matched and no congproc matches,
-  the head's ordinary cong rule has only full premises without hypotheses, the form rests on
-  what is assumed here and holds at \<equiv>*)
+(*today's descent can make no step at t, whose parts are known as form: no rule concluding
+  \<equiv> matched and no congproc matches, the head's ordinary cong rule has only full premises
+  without hypotheses, the form rests on what is assumed here and holds at \<equiv>*)
 fun descent_idle run ctxt (report: report) form t =
   let
     val Simpset (_, {congs = (congs, _), procs = (_, congprocs), ...}) = simpset_of ctxt;
@@ -3290,7 +3289,7 @@ fun descent_idle run ctxt (report: report) form t =
     holds_at_eq (Mark (skel0, Open form))
   end;
 
-(*the mark that the chosen rule a leaves at t, made at rel, also holds at \<equiv> (B0 item 3): a
+(*the mark that the chosen rule a leaves at t, made at rel, also holds at \<equiv>: a
   rule concluding a relation freezes no argument and today's descent could make no step; a
   rule concluding \<equiv> was chosen where no candidate concluding a relation was left*)
 fun eq_complete_of run ctxt (rel: rel) (a: taken) (report: report) form t =
@@ -3320,7 +3319,7 @@ fun stamp run ctxt (rel: rel) r =
       in if pointer_eq (m', m) then r else with_mark r m' end
   end;
 
-(*check_3: the knowledge of a re-run after today's descent at t0*)
+(*the knowledge of a re-run after today's descent at t0*)
 fun form_of ctxt t0 (m as Mark (_, e)) =
   if is_plain m then
     if weak_node ctxt (Thm.term_of t0) then app_fresh else app_plain
@@ -3335,7 +3334,7 @@ datatype view =
   | As_is                     (*no claim at the root: work on the given knowledge*)
   | Visit of {know: mark, tried: term list option, prior: node option, descent_done: bool};
     (*the difference (tried = SOME rels), or a mark not valid here; prior: the valid record a
-      difference starts from (MQ 2.8)*)
+      difference starts from*)
 
 fun plain_at run ctxt (rel: rel) t =
   if is_none rel then Skip_plain
@@ -3344,8 +3343,7 @@ fun plain_at run ctxt (rel: rel) t =
       descent_done = not (eq_node run ctxt (Thm.term_of t))};
 
 (*a Done mark is skipped where (i) the position's relation is among its relations, (ii) the
-  set assumed here is a subset of the set where it was made, (iii) its dep is assumed here
-  (B1)*)
+  set assumed here is a subset of the set where it was made, (iii) its dep is assumed here*)
 fun consult run ctxt (rel: rel) skel ext t =
   (case ext of
     Today => if is_Var skel then plain_at run ctxt rel t else As_is
@@ -3366,7 +3364,7 @@ fun consult run ctxt (rel: rel) skel ext t =
           descent_done = descent});
 
 
-(* a new choice after a change of what the choice reads (A5.3) *)
+(* a new choice after a change of what the choice reads *)
 
 fun head_and_arity t = let val (h, ts) = strip_comb t in (h, length ts) end;
 
@@ -3410,7 +3408,7 @@ fun norm_mark (m as Mark (s, e)) =
 
 fun resolve m = (case norm_mark m of Mark (_, Kept m') => resolve m' | m' => m');
 
-(*the walk of F6.2 (with check_6 (b)): the left side, the term and its mark in parallel; the mark
+(*the walk through a rewrite step: the left side, the term and its mark in parallel; the mark
   at the first recorded place of each variable of the left side; whether the guard fired at a
   plain node*)
 fun walk_rhs run ctxt (rrule: rrule) eta_t m today_skel plain_eq : mark =
@@ -3570,7 +3568,7 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
           SOME (Eq (thm, plain),
             produce run ctxt eq_heads rrule from_simproc t eta_t m today_skel)));
 
-    (*a rule of a relation, at the position's relation n (F7.1): a position-fixed rule's
+    (*a rule of a relation, at the position's relation n: a position-fixed rule's
       relation matched against n's, then reaching n*)
     fun rel_rew_at n (rrule as {thm = thm0, name, lhs, elhs = elhs0, extra, fo, perm, relation,
         ...}: rrule) =
@@ -3613,7 +3611,7 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
             val trace_args = {unconditional = unconditional, cterm = eta_t', thm = thm',
               rrule = rrule};
             val rhs_ref = Unsynchronized.ref R;
-            (*the proved statement counts only as U L R2 (F7.1 step 6): the prover may have
+            (*the proved statement counts only as U L R2: the prover may have
               instantiated the right side, but no variable of the term*)
             fun checked ctxt' thm2 =
               if Thm.prop_of thm2 aconv Thm.concl_of thm' then SOME (thm2, Thm.term_of R)
@@ -3753,7 +3751,7 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
   end;
 
 (*a condition ct (key: its beta-eta contraction) that no slot item accepts, by one rewrite at
-  the root of its statement with the simpset's rules at \<equiv>, then the safe solvers (opt1 2.1).
+  the root of its statement with the simpset's rules at \<equiv>, then the safe solvers.
   The rewrite's conditions go to prove_condition when each is smaller than key: so the
   recursion ends whatever the rules*)
 fun closure_step (run: run) ctxt key ct =
@@ -3823,7 +3821,7 @@ fun apply_congprocs ctxt congprocs ct =
     |> proc_congs
   end;
 
-(*the guard (extended_cong, check_5): no eta-conversion and no Net walk without congprocs*)
+(*the guard (extended_cong): no eta-conversion and no Net walk without congprocs*)
 fun app_congprocs ctxt ct =
   let val Simpset (_, {procs = (_, congprocs), ...}) = simpset_of ctxt in
     if congproc_guard andalso Net.is_empty congprocs then NONE  (*optimization*)
@@ -3875,7 +3873,7 @@ fun spine_knowledge run ctxt u skel ext n =
       | go _ _ _ _ _ = raise Fail "spine_knowledge";
   in go n u skel ext [] end;
 
-(*the marks of the arguments after congc or a congproc's rule (F6.8): NONE under Today (every
+(*the marks of the arguments after congc or a congproc's rule: NONE under Today (every
   mark plain, no list built); else SOME (the marks of a1 ... an-1, the mark of an)*)
 fun after_prover run ctxt skel ext cong t0 t : (mark list * mark) option =
   (case ext of
@@ -3914,7 +3912,7 @@ fun last_of NONE = plain
   | last_of (SOME (_, last)) = last;
 
 
-(* a taken rule at a term: its instantiation, premises, fills (F5.4, MQ 2.6, F5.6) *)
+(* a taken rule at a term: its instantiation, premises, fills *)
 
 (*the function part and the n arguments of ct*)
 fun strip_args n ct =
@@ -4037,10 +4035,10 @@ fun rule_instance (run: run) ctxt (a: taken) ct inst proof =
     from_term ct L (target_result (#target a) (L, R) th)
   end;
 
-(* the choice kept in the call's cache (A1.8) *)
+(* the choice kept in the call's cache *)
 
 (*the choice c, made at the current term after a change of a read argument, decides as the
-  taken rule a (A5.3): the same rule, with the same target and the same premise relations,
+  taken rule a: the same rule, with the same target and the same premise relations,
   relations compared as same_relation does; with the locally assumed propositions read*)
 fun same_choice run ctxt (a: taken) (c: taken) =
   let
@@ -4079,7 +4077,7 @@ fun without_unread run (a: taken) : taken =
   relation and no condition (simplifier.ML).  The key: the set of assumed propositions here,
   the depth, the position's relation, and t0 with Term.dummy at the arguments no rule reads;
   found by its hash first.  A kept choice holds under exactly that set at that depth, where the
-  read arguments are equal with their bound names (A1.8).  Else the choice is made at t0 with
+  read arguments are equal with their bound names.  Else the choice is made at t0 with
   a placeholder at each argument no rule reads, and kept without the left-side variables of
   the arguments its rule does not read*)
 fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : taken option * report =
@@ -4145,7 +4143,7 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : taken option * rep
     choice
   end;
 
-(*K1 rev3 I3, under the debug flag, at a finish where the weakened mark is not due: the choice
+(*under the debug flag, at a finish where the weakened mark is not due: the choice
   at the final term t1 is the rule a applied last, with the same premise relation terms, and
   its application, started at cur, changed no argument in its hyp_reads*)
 fun check_finish (run: run) rel entry ctxt (a: taken) cur t1 =
@@ -4173,7 +4171,7 @@ fun check_finish (run: run) rel entry ctxt (a: taken) cur t1 =
           Syntax.string_of_term ctxt (Thm.term_of t1))
     end;
 
-(*what an application of the chosen rule ended with (K1 rev3 A4)*)
+(*what an application of the chosen rule ended with*)
 datatype application =
     Finished of result * mark list * bool * report
       (*it entered its last premise: the result, the arguments' marks, whether the weakened
@@ -4296,7 +4294,7 @@ and app_node run rel skel ext dd congs (ext_tab, _) t ctxt t0 =
       end
   end
 
-(*the node application (K1 rev3 A4): the chosen rule applied in its walk order; after a
+(*the node application: the chosen rule applied in its walk order; after a
   premise whose walk changed an argument the choice reads, a new choice at once; after
   a change of an argument in restart_reads, the same rule anew from the last choice; the
   existing descent where nothing is chosen, and a new choice after it changed what the
@@ -4338,7 +4336,7 @@ and node run rel skel ext entry h ctxt t0 choice =
                     descent run skel0 (Open (form_of_spine spine1)) congs f ts ctxt cur';
                 in after_descent (SOME e) h (#dep report1) r' cur' rD end)
           end)
-    (*the walk and the node's mark, decided by the last application (A6): the weakened
+    (*the walk and the node's mark, decided by the last application: the weakened
       mark when it became due there, else the ordinary mark*)
     and finish e h (a: taken) report r spine due cur =
       let
@@ -4416,7 +4414,7 @@ and node run rel skel ext entry h ctxt t0 choice =
               (descent run skel ext congs f ts ctxt t0)
           end);
   in
-    (*an application that came back to t0 changed nothing (A5.2)*)
+    (*an application that came back to t0 changed nothing*)
     if ! went_on andalso not (is_same r) andalso
       Thm.term_of (rhs_of t0 r) aconv Thm.term_of t0
     then same (mark_of r) else r
@@ -4437,7 +4435,7 @@ and enter_premise run (p: premise) r prem v (m as Mark (s0, e0)) ctxt =
     val Mark (s, e) = if null hyps then m1 else under_hyps m1;
   in (botc run r s e ctxt3 lt, lt, hyps, zs) end
 
-(*one application of the taken rule a at the node's current term ct (K1 rev3 A4): the
+(*one application of the taken rule a at the node's current term ct: the
   premises in the walk order; after one whose walk changed argument i, a new choice when
   the choice reads i, which ends the application when it gives another rule or none;
   then, when i is in restart_reads and the weakened mark is not due, the same rule anew
@@ -4512,9 +4510,8 @@ and apply_one run rel entry (a: taken, report: report) spine ctxt ct start =
                       fun stop next =
                         let val (insts'', outs'') = rest ps insts' outs'
                         in (insts'', outs'', lc, due, SOME next) end;
-                      (*the same rule, last chosen as lc': anew from lc' (A4 (ii)), or
-                        the application goes on (A4 (iii), (iv)); a refused start makes
-                        the weakened mark due*)
+                      (*the same rule, last chosen as lc': anew from lc', or the application
+                        goes on; a refused start makes the weakened mark due*)
                       fun same_rule lc' =
                         if member (op =) (#restart_reads rule) i andalso not due then
                           if start (current outs') then
@@ -4699,7 +4696,7 @@ and rules_of_prem prem ctxt =
 
 
 (*the one place where the traversal adds premises: the slot of the context describes
-  its set of assumed propositions (B2.3)*)
+  its set of assumed propositions*)
 and add_rrules run (rrss, asms) ctxt =
   let
     val asms' = map_filter I asms;
@@ -4920,7 +4917,7 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
     |> Thm.solve_constraints
   end;
 
-(*extended_cong: a run of its own for the conditions (the relation solvers, F8.2)*)
+(*extended_cong: a run of its own for the conditions (the relation solvers)*)
 fun gen_prove_conditions discharge prover ctxt th =
   let
     val cache = new_cache ();
