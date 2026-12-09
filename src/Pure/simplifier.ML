@@ -98,7 +98,6 @@ fun attrib f = Thm.declaration_attribute (map_simpset o f);
 
 val simp_add = attrib add_simp;
 val simp_del = attrib del_simp;
-val simp_flip = attrib flip_simp;
 val cong_add = attrib add_cong;
 val cong_del = attrib del_cong;
 
@@ -561,6 +560,11 @@ fun frozen_warning pr ts =
 (*the walk order differs from the written order; the rule in effect follows*)
 val reordered_warning =
   "The simplifier uses this congruence rule with its premises in another order:";
+(*simp flip: on a rule of a relation that has no symmetry rule*)
+fun cannot_flip pr R =
+  "This rule of the relation " ^ relation_text pr R ^ " cannot be flipped, since the relation \
+  \was registered without a symmetry rule: declare the symmetry rule with [sym], then register \
+  \the relation again:";
 
 
 (* relations *)
@@ -1024,28 +1028,46 @@ fun transitivity_props R =
     fun st a b = Envir.beta_norm (R $ a $ b);
   in (st x y, st y z, st x z) end;
 
-(*conds \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z, an instance of a rule declared [trans]*)
-fun transitivity_of ctxt R =
+(*the latest of the rules that has premises, in this order but at any places, which with its
+  conclusion match props and concl: its instance, and the places of these premises; its other
+  premises are conditions*)
+fun fitting_rule ctxt rules (props, concl) =
   let
-    val (xy, yz, xz) = transitivity_props R;
-    val target = Logic.mk_conjunction_list [xy, yz, xz];
+    val target = Logic.mk_conjunction_list (props @ [concl]);
     val ctarget = Thm.cterm_of ctxt target;
     fun instance th0 =
-      let val th = Thm.incr_indexes (Term.maxidx_of_term target + 1) (Thm.transfer' ctxt th0) in
-        (case rev (Thm.prems_of th) of
-          p2 :: p1 :: _ =>
-            let val pattern = Logic.mk_conjunction_list [p1, p2, Thm.concl_of th] in
-              (case try Thm.match (Thm.cterm_of ctxt pattern, ctarget) of
-                SOME insts => SOME (Thm.instantiate_beta insts th)
-              | NONE => NONE)
-            end
-        | _ => NONE)
-      end;
-  in get_first instance (Calculation.get_trans_rules ctxt) end;
+      let
+        val th = Thm.incr_indexes (Term.maxidx_of_term target + 1) (Thm.transfer' ctxt th0);
+        val prems = Thm.prems_of th;
+        (*n increasing places from i on*)
+        fun places 0 _ = [[]]
+          | places n i =
+              if i >= length prems then []
+              else map (cons i) (places (n - 1) (i + 1)) @ places n (i + 1);
+        fun fits js =
+          let val pattern = Logic.mk_conjunction_list (map (nth prems) js @ [Thm.concl_of th]) in
+            try Thm.match (Thm.cterm_of ctxt pattern, ctarget)
+            |> Option.map (fn insts => (Thm.instantiate_beta insts th, js))
+          end;
+      in get_first fits (places (length props) 0) end;
+  in get_first instance rules end;
 
-(*the checks of a relation to be registered, each with its complete text: the
-  transitivity rule.  The conditions of the reflexivity theorem and the transitivity rule
-  are not checked against the slot, whose items may come later*)
+(*a rule declared [trans] as a transitivity rule of R, and the places of R x y and R y z*)
+fun transitivity_of ctxt R =
+  let val (xy, yz, xz) = transitivity_props R
+  in fitting_rule ctxt (Calculation.get_trans_rules ctxt) ([xy, yz], xz) end;
+
+(*R x y \<Longrightarrow> conds \<Longrightarrow> R y x, from a rule declared [sym]*)
+fun symmetry_of ctxt R =
+  let val (xy, (x, y)) = statement R in
+    fitting_rule ctxt (Calculation.get_sym_rules ctxt) ([xy], Envir.beta_norm (R $ y $ x))
+    |> Option.map (fn (sym, js) => Drule.rearrange_prems js sym)
+  end;
+
+(*the checks of a relation to be registered, each with its complete text; then its
+  transitivity rule as conds \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z, and its symmetry rule if there is
+  one, whose conditions are not checked.  The conditions of the reflexivity theorem and the
+  transitivity rule are not checked against the slot, whose items may come later*)
 fun check_registration ctxt R thm =
   let
     val pr = Lazy.lazy (fn () => rule_printer ctxt thm);
@@ -1077,15 +1099,18 @@ fun check_registration ctxt R thm =
                   val (xy, yz, xz) = transitivity_props R;
                   val statement = Logic.list_implies ([xy, yz], xz);
                 in Bad (no_transitivity (printer ctxt [statement]) R statement) end
-            | SOME trans =>
+            | SOME (trans, js) =>
                 (case outside p thm (Thm.prems_of thm) of
                   SOME text => Bad text
                 | NONE =>
                     (case
                       outside (fn () => rule_printer ctxt trans) trans
-                        (take (Thm.nprems_of trans - 2) (Thm.prems_of trans)) of
+                        (fold nth_drop (rev js) (Thm.prems_of trans)) of
                       SOME text => Bad text
-                    | NONE => Good trans)))))
+                    | NONE =>
+                        Good
+                         (Thm.permute_prems 0 2 (Drule.rearrange_prems js trans),
+                          symmetry_of ctxt R))))))
   end;
 
 (*the relation with the engine, the reflexivity theorem a simp rule, the relation solvers*)
@@ -1096,10 +1121,10 @@ fun register_relation R th0 context =
   in
     (case check_registration ctxt R thm of
       Bad text => if Cong_Entailment.written_by_user context then error text else context
-    | Good trans =>
+    | Good (trans, sym) =>
         context
         |> Cong_Entailment.register_relation rewrite
-            {relation = R, reflexivity = thm, transitivity = trans}
+            {relation = R, reflexivity = thm, transitivity = trans, symmetry = sym}
         |> map_simpset (fn ctxt' =>
             ctxt'
             |> Context_Position.set_visible false
@@ -1242,6 +1267,15 @@ fun covers_extended_cong ctxt general copy =
   (case (read_cong ctxt NONE general, read_cong ctxt NONE copy) of
     (Extended G, Extended C) => ext_covers ctxt G C
   | _ => false);
+
+
+(* simp flip: *)
+
+val simp_flip =
+  attrib (fn th => fn ctxt =>
+    flip_simp th ctxt handle NO_SYMMETRY (R, rule) =>
+      let val pr = rule_printer ctxt rule
+      in error (with_thm pr rule (cannot_flip pr R)) end);
 
 end;
 

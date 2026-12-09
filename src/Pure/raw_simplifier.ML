@@ -124,6 +124,9 @@ sig
   val del_simp: thm -> Proof.context -> Proof.context
   val flip_simps: thm list -> Proof.context -> Proof.context
   val flip_simp: thm -> Proof.context -> Proof.context
+  (*extended_cong: flip_simps on a statement of a relation that has no symmetry rule: the
+    relation, the statement*)
+  exception NO_SYMMETRY of term * thm
   val mk_cong: Proof.context -> thm -> thm
   val set_mkcong: (Proof.context -> thm -> thm) -> Proof.context -> Proof.context
   val add_eqcong: thm -> Proof.context -> Proof.context
@@ -810,6 +813,7 @@ fun reset_simp_depth ctxt =
 (* diagnostics *)
 
 exception SIMPLIFIER of string * thm list;
+exception NO_SYMMETRY of term * thm;
 
 val simp_debug = Config.declare_bool ("simp_debug", \<^here>) (K false);
 val simp_trace = Config.declare_bool ("simp_trace", \<^here>) (K false);
@@ -954,32 +958,63 @@ fun concl_is_eq thm =
     Const ("Pure.eq", _) $ _ $ _ => true
   | _ => false);
 
-(*extended_cong: the rules of a relation U from  conds \<Longrightarrow> U l r;  orient: for
-  a premise (orient_rrule).  Without a registered relation reading it, today's error.  No rule
-  when r has variables that l, conds and U lack, when l is a variable, and for a premise that
-  reorient would turn round: the companion (l U r) \<equiv> True of the mksimps function remains*)
+(*extended_cong: conds \<Longrightarrow> U l r  turned round by the symmetry rule of U:
+  conds \<Longrightarrow> C \<Longrightarrow> U r l,  C the conditions of that rule; NONE: U has no symmetry rule.  The
+  rule is instantiated by matching its first premise: nothing is unified*)
+fun turn_round ctxt U thm =
+  Cong_Entailment.symmetry ctxt (Thm.maxidx_of thm) U
+  |> Option.map (fn sym =>
+      Thm.instantiate (Thm.match (Thm.cprem_of sym 1, Thm.cconcl_of thm)) sym
+      |> Thm.bicompose (SOME ctxt) {flatten = false, match = false, incremented = true}
+          (false, thm, Thm.nprems_of thm) 1
+      |> Seq.hd);
+
+(*extended_cong: the rules of a relation U from  conds \<Longrightarrow> U l r.  Without a registered
+  relation reading it, today's error.  No rule when r has variables that l, conds and U lack,
+  or when l is a variable.  orient: for a premise, as orient_rrule; where reorient would turn
+  it round, the symmetry rule of U turns it, and without one there is no rule.  The companion
+  (l U r) \<equiv> True of the mksimps function always remains*)
 fun rel_rrules {orient} ctxt (thm, name) =
-  (case
-    if Cong_Entailment.has_relations ctxt
-    then Cong_Entailment.read_statement ctxt (Thm.concl_of thm) else NONE
-   of
-    NONE => raise SIMPLIFIER ("Rewrite rule not a meta-equality", [thm])
-  | SOME (U, (l, r)) =>
-      let
-        val prems = Logic.strip_imp_prems (Thm.prop_of thm);
-        val elhs = Thm.dest_arg (Thm.cprop_of (Thm.eta_conversion (Thm.cterm_of ctxt l)));
-        val perm = is_perm (Thm.term_of elhs) (Envir.eta_contract r);
-        val lvars = Term.add_vars l [];
-        val position_fixed = exists (fn v => not (member (op =) lvars v)) (Term.add_vars U []);
-        val rrule =
-          {thm = thm, name = name, lhs = l, elhs = elhs, perm = perm,
-            relation = SOME {rel = U, rhs = r, position_fixed = position_fixed}};
-      in
-        if perm then [rrule]
-        else if rewrite_rule_extra_vars (U :: prems) l r orelse is_Var (Thm.term_of elhs) then []
-        else if orient andalso #reorient (get_mk_rews ctxt) ctxt prems l r then []
-        else [rrule]
-      end);
+  let
+    fun rule th =
+      (case
+        if Cong_Entailment.has_relations ctxt
+        then Cong_Entailment.read_statement ctxt (Thm.concl_of th) else NONE
+       of
+        NONE => raise SIMPLIFIER ("Rewrite rule not a meta-equality", [th])
+      | SOME (U, (l, r)) =>
+          let
+            val prems = Logic.strip_imp_prems (Thm.prop_of th);
+            val elhs = Thm.dest_arg (Thm.cprop_of (Thm.eta_conversion (Thm.cterm_of ctxt l)));
+            val perm = is_perm (Thm.term_of elhs) (Envir.eta_contract r);
+            val lvars = Term.add_vars l [];
+            val position_fixed =
+              exists (fn v => not (member (op =) lvars v)) (Term.add_vars U []);
+            val rrule =
+              {thm = th, name = name, lhs = l, elhs = elhs, perm = perm,
+                relation = SOME {rel = U, rhs = r, position_fixed = position_fixed}};
+            val rrules =
+              if perm then [rrule]
+              else if
+                rewrite_rule_extra_vars (U :: prems) l r orelse is_Var (Thm.term_of elhs)
+              then []
+              else [rrule];
+          in {rel = U, lhs = l, rhs = r, prems = prems, perm = perm, rrules = rrules} end);
+    val {rel = U, lhs = l, rhs = r, prems, perm, rrules} = rule thm;
+  in
+    if perm orelse not orient then rrules
+    else
+      let val reorient = #reorient (get_mk_rews ctxt) ctxt in
+        if not (reorient prems l r) then rrules
+        else
+          (case turn_round ctxt U thm of
+            NONE => []
+          | SOME thm' =>
+              (*the turned theorem is tested with its own premises*)
+              let val {lhs = l', rhs = r', prems = prems', rrules = rrules', ...} = rule thm'
+              in if reorient prems' l' r' then [] else rrules' end)
+      end
+  end;
 
 fun mk_rrule ctxt (thm, name) =
   (if not (concl_is_eq thm) then rel_rrules {orient = false} ctxt (thm, name)
@@ -1063,10 +1098,33 @@ fun mksimps_context thm ctxt =
       end
   end;
 
+(*extended_cong: the rules of a theorem turned round.  Each statement of a relation among
+  them gives, in place of its own rules, the rules of the statement turned round by the
+  symmetry rule of its relation; the other rules are turned as in stock*)
+fun flipped_rews ctxt rews =
+  let
+    fun statement th =
+      if concl_is_eq th then NONE
+      else
+        Cong_Entailment.read_statement ctxt (Thm.concl_of th)
+        |> Option.map (fn (U, _) => (U, th));
+    fun rules th = #1 (mksimps_context th ctxt);
+    fun turned (U, th) =
+      (case turn_round ctxt U th of
+        SOME th' => rules th'
+      | NONE => raise NO_SYMMETRY (U, th));
+  in
+    (case map_filter statement rews of
+      [] => rews RL [Drule.symmetric_thm]
+    | stmts =>
+        (subtract Thm.eq_thm_prop (maps (rules o #2) stmts) rews RL [Drule.symmetric_thm]) @
+        maps turned stmts)
+  end;
+
 fun extract_rews {sym} thm ctxt =
   let
     val (rews, ctxt') = mksimps_context thm ctxt;
-    val rews' = if sym then rews RL [Drule.symmetric_thm] else rews;
+    val rews' = if sym then flipped_rews ctxt rews else rews;
   in (map (rpair (Thm.get_name_hint thm)) rews', ctxt') end;
 
 fun extract_safe_rrules thm ctxt =
