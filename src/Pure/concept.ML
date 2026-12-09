@@ -1,9 +1,9 @@
 (*  Title:      Pure/concept.ML
 
 Concepts as Pure sees them: the table from the predicate constant of each concept to the
-concept, the hook that rewrites a theorem after its concept premises are instantiated, and
-what the cache of the searches for concept facts needs from outside session Concept: the
-simpset of a call, and the calls that share one table.
+concept, the hooks by which the attribute xOF fills concept premises, and what the cache of
+the searches for concept facts needs from outside session Concept: the simpset of a call, and
+the calls that share one table.
 Loaded before ML_Antiquotations: no antiquotations.
 *)
 
@@ -13,8 +13,14 @@ sig
   val concept_of_predicate: theory -> string -> string option
   val concept_of_prop: Proof.context -> term -> string option
   val is_concept_prop: Proof.context -> term -> bool
-  structure Instantiation_Rewrite: HOOKS where type arg = Proof.context and type state = thm
-  val rewrite_instantiated: Proof.context -> thm -> thm
+  type fill = {context: Proof.context, fact: thm, i: int, pos: Position.T}
+  structure Fill_Premise: HOOKS where type arg = fill and type state = thm
+  structure Copy_Rule: HOOKS where type arg = fill and type state = thm
+  structure Iff_Premise_Count: HOOKS
+    where type arg = Proof.context * thm and type state = int option
+  val fill_premise: fill -> (fill -> thm -> thm) -> thm -> thm
+  val copy_rule: fill -> (fill -> thm -> thm) -> thm -> thm
+  val iff_premise_count: Proof.context -> thm -> int option
   val call_simpset: Proof.context -> Raw_Simplifier.simpset option
   val note_call_simpset: Raw_Simplifier.simpset -> Proof.context -> Proof.context
   datatype cache_slot = New_Table | Table_If_None | No_Table
@@ -54,12 +60,31 @@ fun concept_of_prop ctxt t =
 val is_concept_prop = is_some oo concept_of_prop;
 
 
-(* rewriting after instantiation *)
+(* filling premises by xOF *)
 
-(*identity without hooks; session Concept rewrites selectors applied to instances*)
-structure Instantiation_Rewrite = Hooks(type arg = Proof.context type state = thm);
+(*premise number i of a rule, to be filled by a fact written at pos; the rule is the state of
+  the hooks*)
+type fill = {context: Proof.context, fact: thm, i: int, pos: Position.T};
 
-fun rewrite_instantiated ctxt = Instantiation_Rewrite.invoke (Context.Proof ctxt) ctxt;
+(*a concept premise filled by a concept fact: session Concept fills it along parent edges*)
+structure Fill_Premise = Hooks(type arg = fill type state = thm);
+
+(*the same, where the result is the copy of the rule at the fact: session Concept rewrites the
+  filled rule by its selector Simpset*)
+structure Copy_Rule = Hooks(type arg = fill type state = thm);
+
+(*the number of premises of the rule that an iff or a definition is read as; none: one for each
+  conjunct on the right spine*)
+structure Iff_Premise_Count = Hooks(type arg = Proof.context * thm type state = int option);
+
+(*the rule filled by the hooks, else by the fallback*)
+fun fill_premise (arg as {context, ...}: fill) fallback =
+  Fill_Premise.invoke_until_success (Context.Proof context) fallback arg;
+
+fun copy_rule (arg as {context, ...}: fill) fallback =
+  Copy_Rule.invoke_until_success (Context.Proof context) fallback arg;
+
+fun iff_premise_count ctxt th = Iff_Premise_Count.invoke (Context.Proof ctxt) (ctxt, th) NONE;
 
 
 (* the cache of the searches for concept facts *)
