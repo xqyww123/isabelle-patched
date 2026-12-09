@@ -68,6 +68,7 @@ sig
   val audit_tried: Proof.context -> int list * term -> unit
   val audit_nodes: Proof.context -> nodes -> unit
   val dest_constraint: term -> (typ * term) option
+  val dest_spine: term -> term * term list
   val strip_head: term -> term
   val node_of: Proof.context -> (string * node_kind) list -> term ->
     (string * term * term list) option

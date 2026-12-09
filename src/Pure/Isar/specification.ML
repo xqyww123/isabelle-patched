@@ -7,6 +7,7 @@ toplevel polymorphism.
 
 signature SPECIFICATION =
 sig
+  val specified_vars: Proof.context -> string list
   val read_props: string list -> (binding * string option * mixfix) list -> Proof.context ->
     term list * Proof.context
   val check_spec_open: (binding * typ option * mixfix) list ->
@@ -24,6 +25,9 @@ sig
   val check_multi_specs: (binding * typ option * mixfix) list -> multi_specs -> Proof.context ->
     (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
   val read_multi_specs: (binding * string option * mixfix) list -> multi_specs_cmd -> Proof.context ->
+    (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
+  val read_multi_specs_for: (binding * string option * mixfix) list ->
+    (binding * string option * mixfix) list -> multi_specs_cmd -> Proof.context ->
     (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
   val axiomatization: (binding * typ option * mixfix) list ->
     (binding * typ option * mixfix) list -> term list ->
@@ -74,6 +78,13 @@ end;
 
 structure Specification: SPECIFICATION =
 struct
+
+(* the variables a specification defines, while its propositions are checked *)
+
+structure Specified_Vars = Proof_Data (type T = string list; fun init _ = []);
+
+val specified_vars = Specified_Vars.get;
+
 
 (* prepare propositions *)
 
@@ -144,16 +155,17 @@ fun prep_spec_open prep_var parse_prop raw_vars raw_params raw_prems raw_concl c
       map (parse_prop params_ctxt) (raw_concl :: raw_prems)
       |> singleton (dummy_frees params_ctxt (xs @ ys));
 
-    val concl :: prems = Syntax.check_props params_ctxt props;
+    val concl :: prems = Syntax.check_props (Specified_Vars.put xs params_ctxt) props;
     val spec = Logic.list_implies (prems, concl);
     val spec_ctxt = Variable.declare_term spec params_ctxt;
 
     fun get_pos x = maps (get_positions spec_ctxt x) props;
   in ((vars, xs, get_pos, spec), spec_ctxt) end;
 
-fun prep_specs prep_var parse_prop prep_att raw_vars raw_specss ctxt =
+(*raw_params: fixed with the variables raw_vars that the specifications define*)
+fun prep_specs prep_var parse_prop prep_att raw_vars raw_params raw_specss ctxt =
   let
-    val ((vars, xs), vars_ctxt) = prep_decls prep_var raw_vars ctxt;
+    val ((vars, xs), vars_ctxt) = prep_decls prep_var (raw_vars @ raw_params) ctxt;
 
     val propss0 =
       raw_specss |> map (fn ((_, raw_concl), raw_prems, raw_params) =>
@@ -164,7 +176,7 @@ fun prep_specs prep_var parse_prop prep_att raw_vars raw_specss ctxt =
       |> dummy_frees vars_ctxt xs
       |> map2 (fn (ys, _) => fn concl :: prems => close_form vars_ctxt ys prems concl) propss0;
 
-    val specs = Syntax.check_props vars_ctxt props;
+    val specs = Syntax.check_props (Specified_Vars.put (take (length raw_vars) xs) vars_ctxt) props;
     val specs_ctxt = vars_ctxt |> fold Variable.declare_term specs;
 
     val ps = specs_ctxt |> fold_map Proof_Context.inferred_param xs |> fst;
@@ -184,10 +196,13 @@ type multi_specs_cmd =
   ((Attrib.binding * string) * string list * (binding * string option * mixfix) list) list;
 
 fun check_multi_specs xs specs =
-  prep_specs Proof_Context.cert_var (K I) (K I) xs specs;
+  prep_specs Proof_Context.cert_var (K I) (K I) xs [] specs;
 
 fun read_multi_specs xs specs =
-  prep_specs Proof_Context.read_var Syntax.parse_prop Attrib.check_src xs specs;
+  prep_specs Proof_Context.read_var Syntax.parse_prop Attrib.check_src xs [] specs;
+
+fun read_multi_specs_for xs params specs =
+  prep_specs Proof_Context.read_var Syntax.parse_prop Attrib.check_src xs params specs;
 
 end;
 
