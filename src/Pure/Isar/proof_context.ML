@@ -47,6 +47,9 @@ sig
   structure Printable_Const: HOOKS
     where type arg = Proof.context * string and type state = bool
   val printable_const: Proof.context -> string -> bool
+  structure Printable_Type: HOOKS
+    where type arg = Proof.context * string and type state = bool
+  val printable_type: Proof.context -> string -> bool
   val exclude_consts: Symset.T -> Proof.context -> Proof.context
   val defs_context: Proof.context -> Defs.context
   val intern_class: Proof.context -> xstring -> string
@@ -439,6 +442,12 @@ fun printable_const ctxt x =
 fun exclude_consts names2 =
   map_consts (fn (names1, consts, thy_consts) => (Symset.union names1 names2, consts, thy_consts));
 
+(*whether a type may print by the name x: a package that reads some type names in its own way
+  refuses those that would not read back*)
+structure Printable_Type = Hooks(type arg = Proof.context * string type state = bool);
+
+fun printable_type ctxt x = Printable_Type.invoke (Context.Proof ctxt) (ctxt, x) true;
+
 
 (* name spaces *)
 
@@ -452,7 +461,7 @@ val intern_type = Name_Space.intern o type_space;
 val intern_const = Name_Space.intern o const_space;
 
 fun extern_class ctxt = Name_Space.extern ctxt (class_space ctxt);
-fun extern_type ctxt = Name_Space.extern ctxt (type_space ctxt);
+fun extern_type ctxt = Name_Space.extern_if (printable_type ctxt) ctxt (type_space ctxt);
 fun extern_const ctxt = Name_Space.extern_if (printable_const ctxt) ctxt (const_space ctxt);
 fun extern_fixed ctxt x = if Name.is_skolem x then Variable.revert_fixed ctxt x else x;
 
