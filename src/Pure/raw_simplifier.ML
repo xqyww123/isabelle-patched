@@ -1861,14 +1861,19 @@ structure Kept_Tab =
 
 type kept = {args: term list, candidates: int, choice: taken option * report};
 
+(*how a relation A entails a relation B at a place*)
+datatype entailment =
+    Entailed of cterm * cterm -> thm   (*(t, u) gives  A t u \<Longrightarrow> B t u, no condition left*)
+  | Unproved                           (*the engine has paths; the conditions of none are proved*)
+  | No_Path;                           (*the engine has none; nothing but \<equiv> entails \<equiv>;
+                                         \<equiv> entails only a relation with a member*)
+
 (*one per call, never in a context*)
 type cache =
  {conditions: thm option store Unsynchronized.ref,     (*key: the condition, beta-eta contracted*)
   normal_forms: thm option store Unsynchronized.ref,   (*key: the relation; answers only*)
   members: member option store Unsynchronized.ref,     (*key: the relation term*)
-  reaches: ((cterm * cterm -> thm) option * int list) store Unsynchronized.ref,
-    (*key: kappa and the position's relation*)
-  entails: (bool * int list) store Unsynchronized.ref,   (*key: the two relations*)
+  entails: (entailment * int list) store Unsynchronized.ref,   (*key: the two relations*)
   same: (bool * int list) store Unsynchronized.ref,      (*same_relation; key: the relations*)
   no_paths: unit Termtab.table Unsynchronized.ref,       (*the engine's "no path", for the call*)
   rthms: (thm * (cterm * cterm) * bool) Inttab.table Unsynchronized.ref,
@@ -1879,8 +1884,8 @@ type cache =
 
 fun new_cache () : cache =
   {conditions = Unsynchronized.ref empty_store, normal_forms = Unsynchronized.ref empty_store,
-   members = Unsynchronized.ref empty_store, reaches = Unsynchronized.ref empty_store,
-   entails = Unsynchronized.ref empty_store, same = Unsynchronized.ref empty_store,
+   members = Unsynchronized.ref empty_store, entails = Unsynchronized.ref empty_store,
+   same = Unsynchronized.ref empty_store,
    no_paths = Unsynchronized.ref Termtab.empty, rthms = Unsynchronized.ref Inttab.empty,
    specific = Unsynchronized.ref Intpairtab.empty, kept = Unsynchronized.ref Kept_Tab.empty,
    sets =
@@ -1894,12 +1899,12 @@ fun new_cache () : cache =
 (*the cache as it is now, and a function that puts it back (the debug comparison of choose)*)
 fun snapshot (cache: cache) =
   let
-    val {conditions, normal_forms, members, reaches, entails, same, no_paths, rthms, specific,
+    val {conditions, normal_forms, members, entails, same, no_paths, rthms, specific,
       kept, sets = {root, props, next_prop, members = set_members, numbers, next_set, steps,
       subsets, last}} = cache;
     fun keep r = let val x = ! r in fn () => r := x end;
     val restores =
-      [keep conditions, keep normal_forms, keep members, keep reaches, keep entails, keep same,
+      [keep conditions, keep normal_forms, keep members, keep entails, keep same,
        keep no_paths, keep rthms, keep specific, keep kept, keep root, keep props, keep next_prop,
        keep set_members, keep numbers, keep next_set, keep steps, keep subsets, keep last];
   in fn () => List.app (fn restore => restore ()) restores end;
@@ -1995,63 +2000,6 @@ fun eq_head_below_root [] _ = false
         (fn Const (a, _) => member (op =) heads (true, a)
           | Free (a, _) => member (op =) heads (false, a)
           | _ => false)) (snd (strip_comb lhs));
-
-
-(* the knowledge of the parts of a node u, given its knowledge *)
-
-fun form_fun _ _ _ (App (f, _)) = f
-  | form_fun run ctxt u Parts_plain = plain_parts run ctxt u
-  | form_fun _ _ _ (Body _) = fresh;
-
-fun form_arg _ _ _ (App (_, a)) = a
-  | form_arg run ctxt u Parts_plain = plain_parts run ctxt u
-  | form_arg _ _ _ (Body _) = fresh;
-
-fun form_body _ _ _ (Body m) = m
-  | form_body run ctxt u Parts_plain = plain_parts run ctxt u
-  | form_body _ _ _ (App _) = fresh;
-
-(*a Var of today's skeleton is a plain mark, whose parts plain_parts gives; a Var of an Env is
-  read in its table*)
-fun know_part part skel_part run ctxt u skel ext =
-  (case ext of
-    Today =>
-      if is_Var skel then part run ctxt u Parts_plain else Mark (skel_part skel, ext)
-  | Env tab =>
-      if is_Var skel then
-        (case Vars.lookup tab (dest_Var skel) of
-          SOME (Mark (s, e)) => know_part part skel_part run ctxt u s e
-        | NONE => part run ctxt u Parts_plain)
-      else Mark (skel_part skel, ext)
-  | Open form => part run ctxt u form
-  | Done {form, ...} => part run ctxt u form
-  | Kept _ => fresh);
-
-val know_fun = know_part form_fun skel_fun;
-val know_arg = know_part form_arg skel_arg;
-val know_body = know_part form_body skel_body;
-
-(*the beta-redex a higher-order pattern variable leaves keeps the mark of the body*)
-fun know_beta (Var v $ _) (Env tab) =
-      (case Vars.lookup tab v of
-        SOME (Mark (_, Open (Body m))) => m
-      | SOME (Mark (_, Done {form = Body m, ...})) => m
-      | _ => fresh)
-  | know_beta _ _ = fresh;
-
-(*the knowledge of the n premises and of the conclusion of an implication u*)
-fun imp_parts run ctxt u n skel ext =
-  if n = 0 then ([], Mark (skel, ext))
-  else
-    (case u of
-      (f as Const ("Pure.imp", _) $ _) $ b =>
-        let
-          val Mark (fs, fe) = know_fun run ctxt u skel ext;
-          val prem = know_arg run ctxt f fs fe;
-          val Mark (rs, re) = know_arg run ctxt u skel ext;
-          val (prems, concl) = imp_parts run ctxt b (n - 1) rs re;
-        in (prem :: prems, concl) end
-    | _ => raise Fail "imp_parts");
 
 
 (* hypotheses: entering, and the validity of a recorded mark *)
@@ -2240,6 +2188,83 @@ fun locally_assumed run ctxt hyps =
     end;
 
 
+(*a recorded mark holds where no more is assumed than where it was made*)
+fun holds_here run ctxt ({made, ...}: node) = subset_of run (set_here run ctxt) made;
+
+(*the parts of a recorded mark as they are known in ctxt: where the mark does not hold, as
+  under_hyps leaves them.  Whatever reads the parts of a recorded mark reads them here*)
+fun parts_here run ctxt (node as {form, ...}: node) =
+  if holds_here run ctxt node then form
+  else
+    (case under_hyps (Mark (skel0, Open form)) of
+      Mark (_, Open form') => form'
+    | _ => app_fresh);
+
+(*a recorded mark as it is known in ctxt: where it does not hold, no claim at the root and the
+  parts as under_hyps leaves them*)
+fun mark_here run ctxt (m as Mark (_, Done (node as {form, ...}))) =
+      if holds_here run ctxt node then m else under_hyps (Mark (skel0, Open form))
+  | mark_here _ _ m = m;
+
+
+(* the knowledge of the parts of a node u, given its knowledge *)
+
+fun form_fun _ _ _ (App (f, _)) = f
+  | form_fun run ctxt u Parts_plain = plain_parts run ctxt u
+  | form_fun _ _ _ (Body _) = fresh;
+
+fun form_arg _ _ _ (App (_, a)) = a
+  | form_arg run ctxt u Parts_plain = plain_parts run ctxt u
+  | form_arg _ _ _ (Body _) = fresh;
+
+fun form_body _ _ _ (Body m) = m
+  | form_body run ctxt u Parts_plain = plain_parts run ctxt u
+  | form_body _ _ _ (App _) = fresh;
+
+(*a Var of today's skeleton is a plain mark, whose parts plain_parts gives; a Var of an Env is
+  read in its table*)
+fun know_part part skel_part run ctxt u skel ext =
+  (case ext of
+    Today =>
+      if is_Var skel then part run ctxt u Parts_plain else Mark (skel_part skel, ext)
+  | Env tab =>
+      if is_Var skel then
+        (case Vars.lookup tab (dest_Var skel) of
+          SOME (Mark (s, e)) => know_part part skel_part run ctxt u s e
+        | NONE => part run ctxt u Parts_plain)
+      else Mark (skel_part skel, ext)
+  | Open form => part run ctxt u form
+  | Done node => part run ctxt u (parts_here run ctxt node)
+  | Kept _ => fresh);
+
+val know_fun = know_part form_fun skel_fun;
+val know_arg = know_part form_arg skel_arg;
+val know_body = know_part form_body skel_body;
+
+(*the beta-redex that a variable applied to a bound variable leaves keeps the mark of the
+  body; applied to any other term, the body with that term put in is a term not seen before*)
+fun know_beta run ctxt (Var v $ Bound _) (Env tab) =
+      (case Vars.lookup tab v of
+        SOME (Mark (_, Open (Body m))) => m
+      | SOME (Mark (_, Done node)) => (case parts_here run ctxt node of Body m => m | _ => fresh)
+      | _ => fresh)
+  | know_beta _ _ _ _ = fresh;
+
+(*the knowledge of the n premises and of the conclusion of an implication u*)
+fun imp_parts run ctxt u n skel ext =
+  if n = 0 then ([], Mark (skel, ext))
+  else
+    (case u of
+      (f as Const ("Pure.imp", _) $ _) $ b =>
+        let
+          val Mark (fs, fe) = know_fun run ctxt u skel ext;
+          val prem = know_arg run ctxt f fs fe;
+          val Mark (rs, re) = know_arg run ctxt u skel ext;
+          val (prems, concl) = imp_parts run ctxt b (n - 1) rs re;
+        in (prem :: prems, concl) end
+    | _ => raise Fail "imp_parts");
+
+
 (* records *)
 
 fun answer_key run ctxt key = ((set_here run ctxt, simp_depth ctxt), key);
@@ -2301,8 +2326,65 @@ fun convert_implication eA eB p =
   Thm.equal_elim (Drule.imp_cong_rule (Thm.symmetric eA) (Thm.symmetric eB))
     (fit (Drule.mk_implies (Thm.rhs_of eA, Thm.rhs_of eB)) p);
 
-(*a condition  \<And>x y. A x y \<Longrightarrow> B x y, A and B registered relations or \<equiv>
-  not mentioning x, y: the focused context, x and y, the premise A x y, A and B*)
+(*two new free variables of the type the relations relate*)
+fun related_frees ctxt Rs =
+  let
+    val T = Term.domain_type (Term.fastype_of (hd Rs));
+    val [x, y] = Name.invent (fold Term.declare_free_names Rs (Variable.names_of ctxt)) "x" 2;
+  in (Free (x, T), Free (y, T)) end;
+
+(*(f, dep) with f (t, u):  kappa t u \<Longrightarrow> N t u,  from the normal-form equation of
+  kappa, a way from kappa' x y to N' x y, and the normal-form equation eqN of N (made once
+  about two variables, instantiated at each use); dep: the locally assumed
+  propositions used.  NONE: the way fails*)
+fun into_fn run ctxt kappa eqK (N, eqN) reach =
+  let
+    val (fx, fy) = related_frees ctxt [kappa, N];
+    val (cx, cy) = (Thm.cterm_of ctxt fx, Thm.cterm_of ctxt fy);
+    val eK =
+      (case eqK of
+        SOME eq => statement_eq eq (cx, cy)
+      | NONE => Thm.reflexive (Thm.cterm_of ctxt (Envir.beta_eta_contract (kappa $ fx $ fy))));
+  in
+    reach (cx, cy) (Thm.rhs_of eK) |> Option.map (fn p =>
+      let
+        val eN =
+          (case eqN of
+            SOME eq => statement_eq eq (cx, cy)
+          | NONE => Thm.reflexive (Thm.dest_arg (Thm.cprop_of p)));
+        val th = convert_implication eK eN p;
+        val idx = Thm.maxidx_of th + 1;
+        val (x, T) = dest_Free fx and (y, _) = dest_Free fy;
+        val th' = Thm.generalize (Names.empty, Names.make2_set x y) idx th;
+      in
+        (fn (ct, cu) =>
+          Thm.instantiate (TVars.empty, Vars.make2 (((x, idx), T), ct) (((y, idx), T), cu)) th',
+         locally_assumed run ctxt (Thm.hyps_of th))
+      end)
+  end;
+
+(*the way of into_fn where kappa' and N' are the same relation*)
+fun reach_same _ ck = SOME (Thm.trivial ck);
+
+(*the key of a question about two relations*)
+fun pair_key name A B = Term.list_comb (Const (name, dummyT), [A, B]);
+
+(*the locally assumed propositions of normal-form equations*)
+fun eqs_dep run ctxt eqs = locally_assumed run ctxt (maps Thm.hyps_of (map_filter I eqs));
+
+(*a question about two relations in two stages: the first proves nothing; Pending holds
+  the second, which proves the conditions of the engine's path*)
+datatype 'a staged = Answered of 'a | Pending of unit -> 'a;
+
+fun force (Answered x) = x
+  | force (Pending f) = f ();
+
+fun map_staged f (Answered x) = Answered (f x)
+  | map_staged f (Pending g) = Pending (f o g);
+
+(*a condition  \<And>x y. A x y \<Longrightarrow> B x y  or  \<And>x y. A y x \<Longrightarrow> B y x,  A and B registered
+  relations or \<equiv> not mentioning x, y: its premise, x and y, the two in the order in which
+  A and B relate them, A and B*)
 fun entailment_condition ctxt ct =
   (case Thm.term_of ct of
     Const ("Pure.all", _) $ Abs (_, T, Const ("Pure.all", _) $ Abs (_, U,
@@ -2317,13 +2399,19 @@ fun entailment_condition ctxt ct =
                 fun related t = t aconv x orelse t aconv y;
                 fun read prop =
                   (case Cong_Entailment.read_statement ctxt' prop of
-                    SOME (R, (a, b)) =>
-                      if a aconv x andalso b aconv y andalso not (Term.exists_subterm related R)
-                      then SOME R else NONE
+                    SOME (R, ab) => if Term.exists_subterm related R then NONE else SOME (R, ab)
                   | NONE => NONE);
+                fun certified (a, b) =
+                  if a aconv x andalso b aconv y then SOME (cx, cy)
+                  else if a aconv y andalso b aconv x then SOME (cy, cx)
+                  else NONE;
               in
                 (case (read prem, read concl) of
-                  (SOME A, SOME B) => SOME (Thm.dest_arg1 body, (cx, cy), A, B)
+                  (SOME (A, ab), SOME (B, ab')) =>
+                    if eq_pair (op aconv) (op aconv) (ab, ab') then
+                      certified ab
+                      |> Option.map (fn cab => (Thm.dest_arg1 body, (cx, cy), cab, A, B))
+                    else NONE
                 | _ => NONE)
               end
           | _ => NONE)
@@ -2332,7 +2420,7 @@ fun entailment_condition ctxt ct =
 
 (*The engine found no path from the normal form A' to B'.  That rests on the registered rules
   alone, so it is kept for the whole call, whatever is assumed; a path
-  whose conditions fail is kept per set of assumed propositions, by the callers*)
+  whose conditions fail is kept per set of assumed propositions, by entailment_staged*)
 fun no_path_key A' B' = Term.list_comb (Const ("extended_cong no path", dummyT), [A', B']);
 
 fun no_path (run: run) A' B' =
@@ -2423,42 +2511,6 @@ and member_of (run: run) ctxt cR =
         in result end)
   end
 
-(*the theorem of an entailment-shaped condition, at depth + 1: the route starts no
-  simplification*)
-and prove_entailment run ctxt (cprem, (cx, cy), A, B) =
-  let
-    val ctxt1 = inc_simp_depth ctxt;
-    (*A x y \<Longrightarrow> B x y from the normal-form equations and a theorem of A' x y \<Longrightarrow> B' x y,
-      NONE when A' and B' are the same*)
-    fun lift eqA eqB opt_th =
-      let
-        val eA = (case eqA of SOME eq => statement_eq eq (cx, cy) | NONE => Thm.reflexive cprem);
-        val p = (case opt_th of SOME th => th | NONE => Thm.trivial (Thm.rhs_of eA));
-        val eB =
-          (case eqB of
-            SOME eq => statement_eq eq (cx, cy)
-          | NONE => Thm.reflexive (Thm.dest_arg (Thm.cprop_of p)));
-      in convert_implication eA eB p end;
-    val normal = normal_term;
-    val result =
-      if A aconv B then SOME (Thm.trivial cprem)
-      else if is_eq_relation A then
-        Option.map (fn {of_eq, ...}: member => of_eq (cx, cy))
-          (member_of run ctxt1 (Thm.cterm_of ctxt B))
-      else if is_eq_relation B then NONE
-      else
-        let
-          val eqA = normal_form run ctxt A and eqB = normal_form run ctxt B;
-          val A' = normal A eqA and B' = normal B eqB;
-        in
-          if A' aconv B' then SOME (lift eqA eqB NONE)
-          else
-            (case engine_paths run ctxt A' B' of
-              SOME e => proved_path run ctxt1 e (cx, cy) |> Option.map (lift eqA eqB o SOME)
-            | NONE => NONE)
-        end;
-  in Option.map (Thm.forall_intr cx o Thm.forall_intr cy) result end
-
 (*an engine path with its conditions proved (first, then each of the ties), at (cx, cy)*)
 and proved_path run ctxt {first, ties} (cx, cy) =
   let
@@ -2466,8 +2518,53 @@ and proved_path run ctxt {first, ties} (cx, cy) =
       discharge run ctxt (length conditions) (thm (cx, cy));
   in (case path first of SOME x => SOME x | NONE => get_first path (ties ())) end
 
+(*how A entails B here, with the locally assumed propositions of the two normal-form equations
+  and of what was proved.  From \<equiv>: by the member of B, in the second stage.  Else the first
+  stage: equal normal forms, else the engine's search; a path without condition is proved in
+  it.  Kept: a theorem when entailed, else an answer; nothing when pending*)
+and entailment_staged (run: run) ctxt A B : (entailment * int list) staged =
+  if is_eq_relation A then
+    Pending (fn () =>
+      (case member_of run ctxt (Thm.cterm_of ctxt B) of
+        SOME (m: member) => (Entailed (#of_eq m), #dep m)
+      | NONE => (No_Path, [])))
+  else if is_eq_relation B then Answered (No_Path, [])
+  else
+    let
+      val entails = #entails (cache_of run);
+      val key = pair_key "extended_cong entails" A B;
+      fun record (answer as (e, dep)) =
+       (entails :=
+          (case e of
+            Entailed _ => add_theorem key (answer, dep)
+          | _ => add_answer run ctxt key answer) (! entails);
+        answer);
+    in
+      (case lookup_record run ctxt (! entails) key of
+        SOME answer => Answered answer
+      | NONE =>
+          let
+            val eqA = normal_form run ctxt A and eqB = normal_form run ctxt B;
+            val A' = normal_term A eqA and B' = normal_term B eqB;
+            val dep = eqs_dep run ctxt [eqA, eqB];
+            fun into way =
+              (case into_fn run ctxt A eqA (B, eqB) way of
+                SOME (f, d) => (Entailed f, distinct (op =) (dep @ d))
+              | NONE => (Unproved, dep));
+            fun path e xy _ = proved_path run ctxt e xy;
+          in
+            if A' aconv B' then Answered (record (into reach_same))
+            else
+              (case engine_paths run ctxt A' B' of
+                NONE => Answered (record (No_Path, dep))
+              | SOME e =>
+                  if null (#conditions (#first e)) then Answered (record (into (path e)))
+                  else Pending (fn () => record (into (path e))))
+          end)
+    end
+
 (*conditions of extended cong rules, reflexivity and transitivity instances, engine paths:
-  the depth limit, the cache, an entailment by the engine, the slot, the prover; the
+  the depth limit, the cache, an entailment between two relations, the slot, the prover; the
   theorem counts only if it states the condition asked*)
 and prove_condition (run: run) ctxt ct =
   if simp_depth ctxt > Config.get ctxt simp_depth_limit then NONE
@@ -2506,12 +2603,21 @@ and prove_condition (run: run) ctxt ct =
                   (case #root_step (ext_of run) ctxt key ct of
                     SOME th => SOME th
                   | NONE => by_prover ()));
+            (*an entailment between two relations is asked at depth + 1: the route starts no
+              simplification.  After paths whose conditions are not proved the prover is not
+              tried: its simplification asks for the same paths again*)
+            fun by_entailment (cprem, (cx, cy), related, A, B) =
+              let val close = Thm.forall_intr cx o Thm.forall_intr cy in
+                if A aconv B then SOME (close (Thm.trivial cprem))
+                else
+                  (case force (entailment_staged run (inc_simp_depth ctxt) A B) of
+                    (Entailed f, _) => SOME (close (f related))
+                  | (Unproved, _) => NONE
+                  | (No_Path, _) => slot_or_prover ())
+              end;
             fun prove () =
-              (case
-                (case entailment_condition ctxt ct of
-                  SOME e => prove_entailment run ctxt e
-                | NONE => NONE) of
-                SOME th => SOME th
+              (case entailment_condition ctxt ct of
+                SOME e => by_entailment e
               | NONE => slot_or_prover ())
               |> Option.mapPartial (check_proposition ctxt ct);
             val result = Simp_Stats.timed (#stats run) Simp_Stats.Condition_Time prove;
@@ -2567,55 +2673,6 @@ fun extend_inst ctxt (tyenv, tenv) (instT, insts) =
       Vars.update ((xi, normT T), Thm.cterm_of ctxt u)) tenv insts')
   end;
 
-(*two new free variables of the type the relations relate*)
-fun related_frees ctxt Rs =
-  let
-    val T = Term.domain_type (Term.fastype_of (hd Rs));
-    val [x, y] = Name.invent (fold Term.declare_free_names Rs (Variable.names_of ctxt)) "x" 2;
-  in (Free (x, T), Free (y, T)) end;
-
-(*(f, dep) with f (t, u):  kappa t u \<Longrightarrow> N t u,  from the normal-form equation of
-  kappa, a way from kappa' x y to N' x y, and the normal-form equation eqN of N (made once
-  about two variables, instantiated at each use); dep: the locally assumed
-  propositions used.  NONE: the way fails*)
-fun into_fn run ctxt kappa eqK (N, eqN) reach =
-  let
-    val (fx, fy) = related_frees ctxt [kappa, N];
-    val (cx, cy) = (Thm.cterm_of ctxt fx, Thm.cterm_of ctxt fy);
-    val eK =
-      (case eqK of
-        SOME eq => statement_eq eq (cx, cy)
-      | NONE => Thm.reflexive (Thm.cterm_of ctxt (Envir.beta_eta_contract (kappa $ fx $ fy))));
-  in
-    reach (cx, cy) (Thm.rhs_of eK) |> Option.map (fn p =>
-      let
-        val eN =
-          (case eqN of
-            SOME eq => statement_eq eq (cx, cy)
-          | NONE => Thm.reflexive (Thm.dest_arg (Thm.cprop_of p)));
-        val th = convert_implication eK eN p;
-        val idx = Thm.maxidx_of th + 1;
-        val (x, T) = dest_Free fx and (y, _) = dest_Free fy;
-        val th' = Thm.generalize (Names.empty, Names.make2_set x y) idx th;
-      in
-        (fn (ct, cu) =>
-          Thm.instantiate (TVars.empty, Vars.make2 (((x, idx), T), ct) (((y, idx), T), cu)) th',
-         locally_assumed run ctxt (Thm.hyps_of th))
-      end)
-  end;
-
-(*the ways of into_fn, from kappa' x y to N' x y: the same relation; an engine path with its
-  conditions proved*)
-fun reach_same _ ck = SOME (Thm.trivial ck);
-
-fun reach_path run ctxt e xy _ = proved_path run ctxt e xy;
-
-(*the key of a question about two relations*)
-fun pair_key name A B = Term.list_comb (Const (name, dummyT), [A, B]);
-
-(*the locally assumed propositions of normal-form equations*)
-fun eqs_dep run ctxt eqs = locally_assumed run ctxt (maps Thm.hyps_of (map_filter I eqs));
-
 (*A and B are the same relation here: as terms, else by their normal forms.  The answer comes
   with the locally assumed propositions of the two normal-form equations, whatever it is;
   kept as a theorem when they are the same, else as an answer*)
@@ -2640,103 +2697,24 @@ fun same_relation run ctxt A B : bool * int list =
           in answer end)
     end;
 
-(*a question about two relations in two stages: the first proves nothing; Pending holds
-  the second, which proves the conditions of the engine's path*)
-datatype 'a staged = Answered of 'a | Pending of unit -> 'a;
-
-fun force (Answered x) = x
-  | force (Pending f) = f ();
-
-(*A entails B here: the answer, with the locally assumed propositions of the two
-  normal-form equations and, when yes, of what was proved.  The first stage: equal normal
-  forms, else the engine's search; a path without condition is yes.  From \<equiv>, only the
-  second stage (member_of).  Kept: a theorem when yes, else an answer; nothing when pending*)
+(*A entails B here, in the stages and with the locally assumed propositions of
+  entailment_staged*)
 fun entails_staged run ctxt A B : (bool * int list) staged =
   if A aconv B then Answered (true, [])
-  else if is_eq_relation B then Answered (false, [])
-  else if is_eq_relation A then
-    Pending (fn () =>
-      (case member_of run ctxt (Thm.cterm_of ctxt B) of
-        SOME m => (true, #dep m)
-      | NONE => (false, [])))
   else
-    let
-      val entails = #entails (cache_of run);
-      val key = pair_key "extended_cong entails" A B;
-      fun record (answer as (b, dep)) =
-       (entails :=
-          (if b then add_theorem key (answer, dep) else add_answer run ctxt key answer)
-            (! entails);
-        answer);
-    in
-      (case lookup_record run ctxt (! entails) key of
-        SOME answer => Answered answer
-      | NONE =>
-          (case same_relation run ctxt A B of
-            (true, dep) => Answered (record (true, dep))
-          | (false, dep) =>
-              let
-                val A' = normal_term A (normal_form run ctxt A);
-                val B' = normal_term B (normal_form run ctxt B);
-                fun prove e =
-                  let val (fx, fy) = related_frees ctxt [A', B'] in
-                    (case proved_path run ctxt e (Thm.cterm_of ctxt fx, Thm.cterm_of ctxt fy) of
-                      SOME th => (true, dep @ locally_assumed run ctxt (Thm.hyps_of th))
-                    | NONE => (false, dep))
-                  end;
-              in
-                (case engine_paths run ctxt A' B' of
-                  NONE => Answered (record (false, dep))
-                | SOME e =>
-                    if null (#conditions (#first e)) then Answered (record (prove e))
-                    else Pending (fn () => record (prove e)))
-              end))
-    end;
+    entailment_staged run ctxt A B
+    |> map_staged (apfst (fn Entailed _ => true | _ => false));
 
 fun entails_here run ctxt A B = force (entails_staged run ctxt A B);
 
-(*how U reaches the position's relation, the member n, here: the target, with the
-  locally assumed propositions of the two normal-form equations and, when it reaches, of what
-  was proved.  The stages and the records as entails_staged*)
+(*how U reaches the position's relation, the member n, here: the target, in the stages and
+  with the locally assumed propositions of entailment_staged*)
 fun reach_staged (run: run) ctxt U (n: member) : (target option * int list) staged =
   if is_eq_relation U then Answered (SOME To_Eq, [])
+  else if U aconv rel_term n then Answered (SOME (Into (n, NONE)), [])
   else
-    let val N = rel_term n in
-      if U aconv N then Answered (SOME (Into (n, NONE)), [])
-      else
-        let
-          val reaches = #reaches (cache_of run);
-          val key = pair_key "extended_cong reaches" U N;
-          fun record (answer as (f, dep)) =
-           (reaches :=
-              (if is_some f then add_theorem key (answer, dep) else add_answer run ctxt key answer)
-                (! reaches);
-            answer);
-          fun target (f, dep) = (Option.map (fn f => Into (n, SOME f)) f, dep);
-        in
-          (case lookup_record run ctxt (! reaches) key of
-            SOME answer => Answered (target answer)
-          | NONE =>
-              let
-                val eqU = normal_form run ctxt U and eqN = normal_form run ctxt N;
-                val U' = normal_term U eqU and N' = normal_term N eqN;
-                val dep = eqs_dep run ctxt [eqU, eqN];
-                fun into way =
-                  (case into_fn run ctxt U eqU (N, eqN) way of
-                    SOME (f, d) => (SOME f, distinct (op =) (dep @ d))
-                  | NONE => (NONE, dep));
-              in
-                if U' aconv N' then Answered (target (record (into reach_same)))
-                else
-                  (case engine_paths run ctxt U' N' of
-                    NONE => Answered (target (record (NONE, dep)))
-                  | SOME e =>
-                      if null (#conditions (#first e))
-                      then Answered (target (record (into (reach_path run ctxt e))))
-                      else Pending (fn () => target (record (into (reach_path run ctxt e)))))
-              end)
-        end
-    end;
+    entailment_staged run ctxt U (rel_term n)
+    |> map_staged (apfst (fn Entailed f => SOME (Into (n, SOME f)) | _ => NONE));
 
 fun reach run ctxt U n = force (reach_staged run ctxt U n);
 
@@ -2985,11 +2963,12 @@ fun tv_not Yes = No
 fun tv_of b = if b then Yes else No;
 
 (*the choice, written once over three values.  k candidates, the newest first; m relations, 0
-  the position's; rel_of c: the relation c concludes; reach i, exam c, ent (i, j): the answers
-  (ent is not read into 0: a step into the position's relation is Yes, and a relation other
-  than 0 lies inside a path only with its reach); specific (c, d): c's left side is more
-  specific than d's.  SOME (SOME c): c is chosen; SOME NONE: none is; NONE: the answers do not
-  show the result*)
+  the position's; rel_of c: the relation c concludes; reach i, exam c, ent (i, j): the answers;
+  specific (c, d): c's left side is more specific than d's.  The answers are not transitive
+  (a path's conditions are proved here or not), so strength is compared on their closure:
+  column 0 is Yes, as whoever reads row i conjoins reach i; a relation lies inside a path only
+  with its reach, as answers about one that does not reach are not asked.  SOME (SOME c): c is
+  chosen; SOME NONE: none is; NONE: the answers do not show the result*)
 fun winner {k, m, rel_of, reach, exam, ent, specific} =
   let
     val clo = Array.array (m * m, Yes);
@@ -3004,7 +2983,7 @@ fun winner {k, m, rel_of, reach, exam, ent, specific} =
         else
           Array.update (clo, i * m + j,
             tv_or (get i j)
-              (tv_and (get i l) (tv_and (if l = 0 then Yes else reach l) (get l j)))))));
+              (tv_and (get i l) (tv_and (reach l) (get l j)))))));
     val cs = 0 upto k - 1;
     fun any p f = fold (fn d => fn v => if p d then tv_or v (f d) else v) cs No;
     val usable = Vector.tabulate (k, fn c => tv_and (reach (rel_of c)) (exam c));
@@ -3350,8 +3329,8 @@ fun consult run ctxt (rel: rel) skel ext t =
   | Env _ => As_is
   | Open _ => As_is
   | Kept _ => Skip (Mark (skel, ext))
-  | Done (node as {rels, eq_complete, descent, dep, made, form}) =>
-      if not (subset_of run (set_here run ctxt) made) then
+  | Done (node as {rels, eq_complete, descent, dep, form, ...}) =>
+      if not (holds_here run ctxt node) then
         Visit {know = under_hyps (Mark (skel0, Open form)), tried = NONE, prior = NONE,
           descent_done = false}
       else if not (dep_assumed run ctxt dep) then
@@ -3423,7 +3402,10 @@ fun walk_rhs run ctxt (rrule: rrule) eta_t m today_skel plain_eq : mark =
     (*the knowledge of the function part, argument and body of u*)
     fun parts u (m' as Mark (s, e)) (places, g) =
       if is_plain m' orelse
-        (case e of Open Parts_plain => true | Done {form = Parts_plain, ...} => true | _ => false)
+        (case e of
+          Open Parts_plain => true
+        | Done (node as {form = Parts_plain, ...}) => holds_here run ctxt node
+        | _ => false)
       then
         if weak_node ctxt u then ((fresh, fresh, fresh), (places, g))
         else if eq_node run ctxt u then ((fresh, fresh, fresh), (places, true))
@@ -3897,10 +3879,13 @@ fun after_prover run ctxt skel ext cong t0 t : (mark list * mark) option =
                     fn i => i < length ls andalso i < length rs andalso nth ls i aconv nth rs i
                   end
               | NONE => K false);
+            (*no visit consults the mark of an unchanged argument: it is taken as it holds here*)
             fun mark_at i =
               if not (nth args0 i aconv nth args1 i) then plain
-              else if frozen i then nth ms i
-              else (case nth ms i of m as Mark (_, Done _) => m | _ => plain);
+              else
+                (case mark_here run ctxt (nth ms i) of
+                  m as Mark (_, Done _) => m
+                | m => if frozen i then m else plain);
             val marks = map mark_at (0 upto n - 1);
           in SOME (take (n - 1) marks, List.last marks) end
       end);
@@ -4167,7 +4152,7 @@ fun check_finish (run: run) rel entry ctxt (a: taken) cur t1 =
       if ok then Synchronized.change checked (fn n => n + 1)
       else
         raise Fail ("extended_cong: at a finish without the weakened mark, the choice at the \
-          \final term is not the rule applied last (K1 rev3 I3), at " ^
+          \final term is not the rule applied last, at " ^
           Syntax.string_of_term ctxt (Thm.term_of t1))
     end;
 
@@ -4257,7 +4242,7 @@ and subc run rel skel ext dd ctxt t0 =
       | Abs _ =>
           let
             val thm = Thm.beta_conversion false t0;
-            val Mark (s, e) = know_beta skel ext;
+            val Mark (s, e) = know_beta run ctxt skel ext;
           in eq_then thm (subc run rel s e false ctxt (Thm.rhs_of thm)) end
       | _ => app_node run rel skel ext dd congs ext_congs t ctxt t0)
     | _ => same_plain)
