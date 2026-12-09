@@ -20,6 +20,7 @@ sig
   structure Read_Stand_Ins: HOOKS
     where type arg = Proof.context and type state = Position.report list * typ
   val check_stand_ins: Proof.context -> Position.report list * typ -> Position.report list * typ
+  val read_stand_ins: Proof.context -> typ -> Position.report list * typ
   val decode_term: Proof.context ->
     Position.report_text list * term Exn.result -> Position.report_text list * term Exn.result
   val term_of_typ: Proof.context -> typ -> term
