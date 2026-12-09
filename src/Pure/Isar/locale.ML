@@ -459,7 +459,8 @@ fun activate_err msg kind (name, morph) context =
 
 fun init_element elem context =
   context
-  |> Context.mapping I (Thm.unchecked_hyps #> Context_Position.not_really)
+  |> Context.mapping I
+      (Thm.unchecked_hyps #> Context_Position.set_application Context_Position.Activation)
   |> Element.init elem
   |> Context.mapping I (fn ctxt =>
       let val ctxt0 = Context.proof_of context
@@ -566,6 +567,7 @@ fun activate_facts export dep context =
 fun activate_declarations dep = Context.proof_map (fn context =>
   context
   |> Context_Position.set_visible_generic false
+  |> Context.mapping I (Context_Position.set_application Context_Position.Activation)
   |> pair (Idents.get context)
   |> roundup (Context.theory_of context) activate_syntax_decls Morphism.identity dep
   |-> Idents.put

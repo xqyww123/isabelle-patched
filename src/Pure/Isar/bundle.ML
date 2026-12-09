@@ -134,6 +134,7 @@ fun apply_bundle loc (add, bundle) ctxt =
   in
     ctxt
     |> Context_Position.set_visible false
+    |> not loc ? Context_Position.set_application Context_Position.Inclusion
     |> notes [(Binding.empty_atts, polarity_decls add1 @ bundle' @ polarity_decls add0)] |> snd
     |> Context_Position.restore_visible ctxt
   end;

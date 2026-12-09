@@ -12,6 +12,9 @@ sig
   val set_visible_generic: bool -> Context.generic -> Context.generic
   val set_visible: bool -> Proof.context -> Proof.context
   val set_visible_global: bool -> theory -> theory
+  datatype application = Command | Inclusion | Activation | Evaluation
+  val application_of: Proof.context -> application
+  val set_application: application -> Proof.context -> Proof.context
   val is_really_visible: Proof.context -> bool
   val not_really: Proof.context -> Proof.context
   val restore_visible_generic: Context.generic -> Context.generic -> Context.generic
@@ -39,7 +42,6 @@ struct
 
 (* visible context *)
 
-val really = Config.declare_bool ("really", Position.none) (K true);
 val visible = Config.declare_bool ("visible", Position.none) (K true);
 
 val is_visible_generic = Config.apply_generic visible;
@@ -50,12 +52,26 @@ val set_visible_generic = Config.put_generic visible;
 val set_visible = Config.put visible;
 val set_visible_global = Config.put_global visible;
 
-val is_really = Config.apply really;
+(*on whose behalf a declaration is applied to a context: its caller itself (the default), a
+  bundle applied to this context alone, stored declarations activated again, or an evaluation
+  whose context is dropped*)
+datatype application = Command | Inclusion | Activation | Evaluation;
+
+structure Application = Proof_Data(type T = application fun init _ = Command);
+val application_of = Application.get;
+val set_application = Application.put;
+
+fun is_really ctxt =
+  (case application_of ctxt of Command => true | Inclusion => true | _ => false);
 fun is_really_visible ctxt = is_really ctxt andalso is_visible ctxt;
-val not_really = Config.put really false;
+val not_really = set_application Evaluation;
+
+fun restore_application (Context.Proof ctxt) =
+      Context.mapping I (set_application (application_of ctxt))
+  | restore_application (Context.Theory _) = I;
 
 fun restore_visible_generic context =
-  Config.restore_generic really context #>
+  restore_application context #>
   Config.restore_generic visible context;
 
 val restore_visible = Context.proof_map o restore_visible_generic o Context.Proof;
