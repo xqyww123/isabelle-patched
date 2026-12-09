@@ -116,9 +116,14 @@ end;
 
 (* tactics *)
 
-fun clarsimp_tac ctxt =
-  Simplifier.safe_asm_full_simp_tac ctxt THEN_ALL_NEW
-  Classical.clarify_tac (addSss ctxt);
+(*Each tactic below calls simp more than once; its calls share one table of the cache of the
+  searches for concept facts (Concept.tactic_entry)*)
+
+fun clarsimp_tac ctxt0 =
+  let val ctxt = Concept.tactic_entry ctxt0 in
+    Simplifier.safe_asm_full_simp_tac ctxt THEN_ALL_NEW
+    Classical.clarify_tac (addSss ctxt)
+  end;
 
 
 (* auto_tac *)
@@ -144,8 +149,9 @@ end;
 
 (*Designed to be idempotent, except if Blast.depth_tac instantiates variables
   in some of the subgoals*)
-fun mk_auto_tac ctxt m n =
+fun mk_auto_tac ctxt0 m n =
   let
+    val ctxt = Concept.tactic_entry ctxt0;
     val main_tac =
       Blast.depth_tac ctxt m  (* fast but can't use wrappers *)
       ORELSE'
@@ -164,8 +170,11 @@ fun auto_tac ctxt = mk_auto_tac ctxt 4 2;
 (* force_tac *)
 
 (* aimed to solve the given subgoal totally, using whatever tools possible *)
-fun force_tac ctxt =
-  let val ctxt' = addss ctxt in
+fun force_tac ctxt0 =
+  let
+    val ctxt = Concept.tactic_entry ctxt0;
+    val ctxt' = addss ctxt;
+  in
     SELECT_GOAL
      (Classical.clarify_tac ctxt' 1 THEN
       IF_UNSOLVED (Simplifier.asm_full_simp_tac ctxt 1) THEN
@@ -175,9 +184,9 @@ fun force_tac ctxt =
 
 (* basic combinations *)
 
-val fast_force_tac = Classical.fast_tac o addss;
-val slow_simp_tac = Classical.slow_tac o addss;
-val best_simp_tac = Classical.best_tac o addss;
+val fast_force_tac = Classical.fast_tac o addss o Concept.tactic_entry;
+val slow_simp_tac = Classical.slow_tac o addss o Concept.tactic_entry;
+val best_simp_tac = Classical.best_tac o addss o Concept.tactic_entry;
 
 
 

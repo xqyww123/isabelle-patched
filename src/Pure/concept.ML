@@ -25,6 +25,7 @@ sig
     Proof.context -> 'a -> 'b * Proof.context
   val without_concept_cache: (Proof.context -> 'a -> 'b * Proof.context) ->
     Proof.context -> 'a -> 'b * Proof.context
+  val tactic_entry: Proof.context -> Proof.context
   val simp_entry: Proof.context -> Proof.context
 end;
 
@@ -98,13 +99,17 @@ fun with_concept_cache f = slot New_Table f;
 (*f without a table: every outermost search and every call of simp in it has one of its own*)
 fun without_concept_cache f = slot No_Table f;
 
+(*at an entry of a tactic that calls simp more than once (those of clasimp): its calls of simp
+  share a table, the one open or else a new one.  No simpset is noted: each call of simp notes
+  its own.  Nothing where session Concept is not loaded*)
+fun tactic_entry ctxt =
+  if Cache_Slot.is_empty (Context.Proof ctxt) then ctxt
+  else #1 (Cache_Slot.invoke (Context.Proof ctxt) Table_If_None (ctxt, I));
+
 (*at an entry of simp: its simpset is noted as that of the call, and its searches share a
   table.  Nothing where session Concept is not loaded*)
 fun simp_entry ctxt =
   if Cache_Slot.is_empty (Context.Proof ctxt) then ctxt
-  else
-    ctxt
-    |> note_call_simpset (Raw_Simplifier.simpset_of ctxt)
-    |> (fn ctxt' => #1 (Cache_Slot.invoke (Context.Proof ctxt') Table_If_None (ctxt', I)));
+  else tactic_entry (note_call_simpset (Raw_Simplifier.simpset_of ctxt) ctxt);
 
 end;
