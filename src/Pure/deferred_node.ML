@@ -12,14 +12,13 @@ sig
   | Refine of typ
   | Wait
   type node = {head: term, typ: typ, args: unit -> term list, inst: typ -> typ}
-  datatype reason = Undecided | Legacy
   type node_kind =
    {active: Proof.context -> bool,
     recognize: Proof.context -> term -> bool,
     examine: Proof.context -> {rigid: indexname -> bool} -> node -> decision,
     examine_final: Proof.context -> {rigid: indexname -> bool, batch: unit -> term list} ->
       node list -> decision list,
-    report: Proof.context -> reason -> node list -> unit,
+    report: Proof.context -> node list -> unit,
     decided: Proof.context -> (node * term) list -> Position.report_text list}
   val add_node_kind: string -> node_kind -> Context.generic -> Context.generic
   val active_kinds: Proof.context -> (string * node_kind) list
@@ -27,7 +26,6 @@ sig
   val infer_types: Proof.context -> term list -> term list
   val infer_types_reports: Proof.context -> term list ->
     term list * (unit -> Position.report_text list) option
-  val reject_under_legacy: Proof.context -> term list -> unit
   val explicit: Proof.context -> (int list * term) list -> term list -> term list option
 
   (*for the coercion inference (Tools/coercion_inference.ML)*)
@@ -131,15 +129,13 @@ datatype decision =
 
 type node = {head: term, typ: typ, args: unit -> term list, inst: typ -> typ};
 
-datatype reason = Undecided | Legacy;
-
 type node_kind =
  {active: Proof.context -> bool,
   recognize: Proof.context -> term -> bool,
   examine: Proof.context -> {rigid: indexname -> bool} -> node -> decision,
   examine_final: Proof.context -> {rigid: indexname -> bool, batch: unit -> term list} ->
     node list -> decision list,
-  report: Proof.context -> reason -> node list -> unit,
+  report: Proof.context -> node list -> unit,
   decided: Proof.context -> (node * term) list -> Position.report_text list};
 
 structure Kinds = Generic_Data
@@ -774,7 +770,7 @@ fun final_round_by (env as {ctxt, kinds, counts, ...}: env) markers reporting ty
       (if reporting then
         let val reader = Unsynchronized.ref tables_idx' in
           calls |> List.app (fn ((_, kind), ids') =>
-            #report kind ctxt Undecided (map (node_view markers counts tye nodes reader) ids'))
+            #report kind ctxt (map (node_view markers counts tye nodes reader) ids'))
         end
        else ();
        clash 7 (K "deferred nodes are not decided"))
@@ -1091,31 +1087,6 @@ fun explicit ctxt decided ts =
 
 
 (** the checks **)
-
-(*11.7: under the original inference (coercion_legacy, coercions on) a batch with a node of an
-  active kind is an error, whose text the kind's report gives*)
-fun reject_under_legacy ctxt ts =
-  (case active_kinds ctxt of
-    [] => ()
-  | kinds =>
-      let
-        fun collect t =
-          (case node_of ctxt kinds t of
-            SOME (name, h, args) => cons (name, (strip_head h, args)) #> fold collect args
-          | NONE =>
-              (case t of
-                u $ v => collect u #> collect v
-              | Abs (_, _, b) => collect b
-              | _ => I));
-        val found = rev (fold collect ts []);
-        fun report (name, kind: node_kind) =
-          (case filter (fn (name', _) => name' = name) found of
-            [] => ()
-          | ns =>
-              #report kind ctxt Legacy
-                (map (fn (_, (h, args)) => {head = h, typ = fastype_of h, args = K args, inst = I})
-                  ns));
-      in List.app report kinds end);
 
 (*11.3, the standard check at stage 0, with the reports of decided (11.6): without an active kind
   or a node in the batch, plain type inference*)

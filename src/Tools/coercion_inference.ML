@@ -3436,10 +3436,13 @@ val _ =
 
 (* both inferences *)
 
-(*the original inference under the switch: a batch with a node of an active kind is rejected
-  (11.7)*)
-fun infer_original ctxt ts =
-  (Deferred_Node.reject_under_legacy ctxt ts; Subtyping.coercion_infer_types ctxt ts);
+val infer_original = Subtyping.coercion_infer_types;
+
+(*a batch with a node of an active kind: the original has no reading for it, so the engine reads it
+  under either setting (11.7)*)
+fun has_nodes ctxt ts =
+  let val kinds = Deferred_Node.active_kinds ctxt
+  in exists (Deferred_Node.has_node ctxt kinds) ts end;
 
 (*a result without the types of the positions, which the check of a batch appends to it
   (Syntax_Phases.check_terms): they differ only where the terms differ*)
@@ -3449,7 +3452,11 @@ val proper_terms = Exn.map_res (filter_out (can Logic.dest_type));
   the engine's reports of decided (11.6) when the engine's reading is the one returned*)
 fun census_reading dir legacy ctxt ts =
   let
-    val original = Timing.timing (Exn.result (infer_original ctxt)) ts;
+    val with_nodes = has_nodes ctxt ts;
+    val original =
+      if with_nodes then
+        (Timing.zero, Exn.Exn (ERROR "a batch with deferred nodes: the original has no reading"))
+      else Timing.timing (Exn.result (infer_original ctxt)) ts;
     val audit: Deferred_Node.audit =
      {inference = Unsynchronized.ref "", nodes = Unsynchronized.ref (K Nodetab.empty),
       tried = Unsynchronized.ref []};
@@ -3472,7 +3479,10 @@ fun census_reading dir legacy ctxt ts =
     val _ =
       census_category ctxt (#2 original') (#2 engine') |> Option.app (fn category =>
         census_append dir thy (census_record ctxt category original' engine'));
-  in if legacy then (Exn.release (#2 original), NONE) else Exn.release engine_result end;
+  in
+    if legacy andalso not with_nodes then (Exn.release (#2 original), NONE)
+    else Exn.release engine_result
+  end;
 
 
 (** the check at stage -100 (10.2) **)
@@ -3482,30 +3492,25 @@ structure Own_Output = Proof_Data (type T = term list option; fun init _ = NONE)
 
 fun check ts ctxt =
   if not (Config.get ctxt Subtyping.coercion_enabled) then NONE
+  else if (case Own_Output.get ctxt of SOME us => eq_list pointer_eq (ts, us) | NONE => false)
+  then NONE
   else
     let
-      val legacy = Config.get ctxt coercion_legacy;
+      val legacy = Config.get ctxt coercion_legacy andalso not (has_nodes ctxt ts);
       val dir = Config.get ctxt census;
       (*the original reads its own output again*)
       val marked = not legacy orelse dir <> "";
+      val (ts', reports) =
+        if dir <> "" then census_reading dir legacy ctxt ts
+        else if legacy then (infer_original ctxt ts, NONE)
+        else infer_reports ctxt ts;
     in
-      if marked andalso
-        (case Own_Output.get ctxt of SOME us => eq_list pointer_eq (ts, us) | NONE => false)
-      then NONE
+      if eq_list (op aconv) (ts, ts') then NONE
       else
-        let
-          val (ts', reports) =
-            if dir <> "" then census_reading dir legacy ctxt ts
-            else if legacy then (infer_original ctxt ts, NONE)
-            else infer_reports ctxt ts;
-        in
-          if eq_list (op aconv) (ts, ts') then NONE
-          else
-            SOME (ts',
-              ctxt
-              |> marked ? Own_Output.put (SOME ts')
-              |> fold Syntax_Phases.add_term_check_reports (the_list reports))
-        end
+        SOME (ts',
+          ctxt
+          |> marked ? Own_Output.put (SOME ts')
+          |> fold Syntax_Phases.add_term_check_reports (the_list reports))
     end;
 
 val _ =
