@@ -19,11 +19,14 @@ sig
     examine: Proof.context -> {rigid: indexname -> bool} -> node -> decision,
     examine_final: Proof.context -> {rigid: indexname -> bool, batch: unit -> term list} ->
       node list -> decision list,
-    report: Proof.context -> reason -> node list -> unit}
+    report: Proof.context -> reason -> node list -> unit,
+    decided: Proof.context -> (node * term) list -> Position.report_text list}
   val add_node_kind: string -> node_kind -> Context.generic -> Context.generic
   val active_kinds: Proof.context -> (string * node_kind) list
   val set_permission: (Proof.context -> bool -> term -> bool) -> Context.generic -> Context.generic
   val infer_types: Proof.context -> term list -> term list
+  val infer_types_reports: Proof.context -> term list ->
+    term list * (unit -> Position.report_text list) option
   val reject_under_legacy: Proof.context -> term list -> unit
   val explicit: Proof.context -> (int list * term) list -> term list -> term list option
 
@@ -105,8 +108,11 @@ sig
     'a -> 'a
   val update_coerce_arg: Proof.context -> bool -> term -> bool
   val check_permission: int list -> bool -> bool -> string -> unit
+  val decided_reports: env -> markers -> typ Vartab.table -> nodes -> tables * int ->
+    (unit -> Position.report_text list) option
   val infer_nodes: env -> bool -> tables -> term list * int ->
-    typ Vartab.table * term list * (int list * term) list
+    typ Vartab.table * term list * (int list * term) list *
+      (unit -> Position.report_text list) option
   val write_out: Proof.context -> (int list -> term option) ->
     (int list -> int -> term -> int -> 'a -> term * 'a) -> term list -> 'a ->
     term list * int list list * 'a
@@ -133,7 +139,8 @@ type node_kind =
   examine: Proof.context -> {rigid: indexname -> bool} -> node -> decision,
   examine_final: Proof.context -> {rigid: indexname -> bool, batch: unit -> term list} ->
     node list -> decision list,
-  report: Proof.context -> reason -> node list -> unit};
+  report: Proof.context -> reason -> node list -> unit,
+  decided: Proof.context -> (node * term) list -> Position.report_text list};
 
 structure Kinds = Generic_Data
 (
@@ -725,6 +732,24 @@ fun by_kind kinds (nodes: nodes) ids =
       ((name, the (AList.lookup (op =) kinds name)), filter (fn i => kind_of i = name) ids);
   in map group (distinct (op =) (map kind_of ids)) end;
 
+(*11.6: the reports of decided on the decided nodes of an inference's final state (substitution,
+  nodes, tables and index), their views as at the last check; NONE without a decided node*)
+fun decided_reports ({ctxt, kinds, ...}: env) markers tye (nodes: nodes) tables_idx =
+  (case decisions nodes of
+    [] => NONE
+  | decided =>
+      SOME (fn () =>
+        let
+          val reader = Unsynchronized.ref tables_idx;
+          val counts = new_counts ();
+          fun item i =
+            (node_view markers counts tye nodes reader i,
+             the (AList.lookup (op =) decided i));
+        in
+          by_kind kinds nodes (map #1 decided)
+          |> maps (fn ((_, kind), ids) => #decided kind ctxt (map item ids))
+        end));
+
 (*a final round on the undecided nodes ids (11.5) on the state the kinds see (tye, nodes,
   tables_idx, batch for the nodes asked about): its Decide answers are applied to st by apply,
   which is given what inst entered and raises CLASH at a conflict; without one, the nodes are not
@@ -791,7 +816,7 @@ fun check_permission i coerce c x =
 
 (*reporting: the kinds' report gives the text of an error (else the inference fails with CLASH
   only: the attempt of 7.1); tables0: the tables of the preparation.  Result: the substitution, the
-  batch written out, the decided terms by number*)
+  batch written out, the decided terms by number, the reports of decided (11.6)*)
 fun infer_nodes
     (env as {ctxt, kinds, counts = {node_looks, final_rounds = rounds, ...}, ...}: env)
     reporting tables0 (ts, idx) =
@@ -1006,7 +1031,8 @@ fun infer_nodes
     val _ = final_rounds ();
   in
     (tye (), write_batch (! nodes) no_markers (K false) (fn _ => raise Fail "infer_nodes") ts',
-     decisions (! nodes))
+     decisions (! nodes),
+     decided_reports env no_markers (tye ()) (! nodes) (! tables, #2 (! tye_idx)))
   end;
 
 
@@ -1091,20 +1117,22 @@ fun reject_under_legacy ctxt ts =
                   ns));
       in List.app report kinds end);
 
-(*11.3, the standard check at stage 0: without an active kind or a node in the batch, plain type
-  inference*)
-fun infer_types ctxt ts =
+(*11.3, the standard check at stage 0, with the reports of decided (11.6): without an active kind
+  or a node in the batch, plain type inference*)
+fun infer_types_reports ctxt ts =
   let val kinds = active_kinds ctxt in
-    if not (exists (has_node ctxt kinds) ts) then Type_Infer_Context.infer_types ctxt ts
+    if not (exists (has_node ctxt kinds) ts) then (Type_Infer_Context.infer_types ctxt ts, NONE)
     else
       let
         val ((idx, ts1), tables) = Type_Infer_Context.prepare_tables ctxt ts;
         val env =
           {ctxt = ctxt, kinds = kinds, memo = Unsynchronized.ref [], counts = new_counts ()};
-        val (tye, ts2, _) =
+        val (tye, ts2, _, reports) =
           infer_nodes env true tables (ts1, idx)
             handle CLASH (_, msg) => error ("Type unification failed: " ^ msg ());
-      in #2 (Type_Infer.finish ctxt tye ([], ts2)) end
+      in (#2 (Type_Infer.finish ctxt tye ([], ts2)), reports) end
   end;
+
+fun infer_types ctxt = #1 o infer_types_reports ctxt;
 
 end;

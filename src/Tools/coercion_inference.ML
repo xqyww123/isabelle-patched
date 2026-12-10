@@ -2952,7 +2952,8 @@ fun make_env ctxt kinds memo counts expected ts : env =
 (*report: what to do with the operation counts of the solver, when it ran: those of both versions
   (with the counts of the deferred nodes when the batch has some), and those of the incremental
   one; they are made when report asks for them.  Result: the reading, the decided terms of the
-  nodes by number.  tables: those of the preparation; expected: expected_params*)
+  nodes by number, the reports of decided (11.6).  tables: those of the preparation; expected:
+  expected_params*)
 fun infer_prepared report ctxt expected tables (idx, ts) =
   let
     fun finish tye us = #2 (Type_Infer.finish ctxt tye ([], us));
@@ -2967,10 +2968,10 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
         SOME (Deferred_Node.infer_nodes (node_env ctxt kinds memo counts) false tables (ts, idx))
           handle CLASH _ => NONE
       else
-        SOME (#1 (plain_infer ctxt ts idx), ts, []) handle PLAIN_FAILED => NONE;
+        SOME (#1 (plain_infer ctxt ts idx), ts, [], NONE) handle PLAIN_FAILED => NONE;
   in
     (case attempt of
-      SOME (tye, us, decisions) =>
+      SOME (tye, us, decisions, reports) =>
         (if with_nodes then
           report (fn () =>
             let
@@ -2980,7 +2981,7 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
                  ("deferred nodes looked at", ! node_looks)];
             in (cs, cs) end)
          else ();
-         (finish tye us, decisions))
+         (finish tye us, decisions, reports))
     | NONE =>
         let
           val env = make_env ctxt (if with_nodes then kinds else []) memo counts expected ts;
@@ -3069,7 +3070,11 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
             handle exn as CLASH _ => (counts NONE; Exn.reraise exn);
           val ts'' = insert_coercions env st3 ts';
           val _ = counts (SOME (#created st3));
-        in (finish (#tye st3) ts'', Deferred_Node.decisions (#nodes st3)) end)
+        in
+          (finish (#tye st3) ts'', Deferred_Node.decisions (#nodes st3),
+           Deferred_Node.decided_reports (#node_env env) (write_markers NONE) (#tye st3)
+            (#nodes st3) (#tables st3, #idx st3))
+        end)
   end;
 
 fun infer_decisions report ctxt raw_ts =
@@ -3078,16 +3083,21 @@ fun infer_decisions report ctxt raw_ts =
 
 fun infer_report report ctxt = #1 o infer_decisions report ctxt;
 
-fun infer_clash ctxt =
-  infer_report (fn counts =>
-    if Config.get ctxt trace then
-      tracing ("coercion inference: " ^
-        commas (map (fn (name, n) => string_of_int n ^ " " ^ name) (#1 (counts ()))))
-    else ()) ctxt;
+fun trace_counts ctxt counts =
+  if Config.get ctxt trace then
+    tracing ("coercion inference: " ^
+      commas (map (fn (name, n) => string_of_int n ^ " " ^ name) (#1 (counts ()))))
+  else ();
 
-fun infer ctxt ts =
-  infer_clash ctxt ts
-    handle CLASH (_, msg) => error ("Type unification failed: " ^ msg ());
+fun infer_clash ctxt = infer_report (trace_counts ctxt) ctxt;
+
+(*the reading, and the reports of decided (11.6)*)
+fun infer_reports ctxt ts =
+  let val (us, _, reports) = infer_decisions (trace_counts ctxt) ctxt ts
+  in (us, reports) end
+  handle CLASH (_, msg) => error ("Type unification failed: " ^ msg ());
+
+fun infer ctxt = #1 o infer_reports ctxt;
 
 (*empty when plain type inference reads the batch; the attempt's counts on the nodes when it reads
   a batch with nodes*)
@@ -3435,19 +3445,21 @@ fun infer_original ctxt ts =
   (Syntax_Phases.check_terms): they differ only where the terms differ*)
 val proper_terms = Exn.map_res (filter_out (can Logic.dest_type));
 
-(*the reading under the current setting, from both inferences: a record when they differ*)
+(*the reading under the current setting, from both inferences: a record when they differ; with
+  the engine's reports of decided (11.6) when the engine's reading is the one returned*)
 fun census_reading dir legacy ctxt ts =
   let
     val original = Timing.timing (Exn.result (infer_original ctxt)) ts;
     val audit: Deferred_Node.audit =
      {inference = Unsynchronized.ref "", nodes = Unsynchronized.ref (K Nodetab.empty),
       tried = Unsynchronized.ref []};
-    val engine as (engine_timing, engine_result) =
-      Timing.timing (Exn.result (infer (Deferred_Node.put_audit (SOME audit) ctxt))) ts;
+    val (engine_timing, engine_result) =
+      Timing.timing (Exn.result (infer_reports (Deferred_Node.put_audit (SOME audit) ctxt))) ts;
+    val engine = (engine_timing, Exn.map_res #1 engine_result);
     val solver = ! (#inference audit) = "solver";
     val written =
       (case (solver, engine_result) of
-        (true, Exn.Res us) => written_timing ctxt us
+        (true, Exn.Res (us, _)) => written_timing ctxt us
       | _ => NONE);
     val thy = Proof_Context.theory_of ctxt;
     val _ =
@@ -3460,7 +3472,7 @@ fun census_reading dir legacy ctxt ts =
     val _ =
       census_category ctxt (#2 original') (#2 engine') |> Option.app (fn category =>
         census_append dir thy (census_record ctxt category original' engine'));
-  in Exn.release (#2 (if legacy then original else engine)) end;
+  in if legacy then (Exn.release (#2 original), NONE) else Exn.release engine_result end;
 
 
 (** the check at stage -100 (10.2) **)
@@ -3482,13 +3494,17 @@ fun check ts ctxt =
       then NONE
       else
         let
-          val ts' =
+          val (ts', reports) =
             if dir <> "" then census_reading dir legacy ctxt ts
-            else if legacy then infer_original ctxt ts
-            else infer ctxt ts;
+            else if legacy then (infer_original ctxt ts, NONE)
+            else infer_reports ctxt ts;
         in
           if eq_list (op aconv) (ts, ts') then NONE
-          else SOME (ts', if marked then Own_Output.put (SOME ts') ctxt else ctxt)
+          else
+            SOME (ts',
+              ctxt
+              |> marked ? Own_Output.put (SOME ts')
+              |> fold Syntax_Phases.add_term_check_reports (the_list reports))
         end
     end;
 
