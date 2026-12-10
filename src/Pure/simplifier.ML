@@ -636,6 +636,42 @@ fun converse R =
   let val T = Term.domain_type (Term.fastype_of R)
   in Envir.beta_eta_contract (Abs ("x", T, Abs ("y", T, R $ Bound 0 $ Bound 1))) end;
 
+fun occurrences v t = Term.fold_aterms (fn u => fn n => if u = Var v then n + 1 else n) t 0;
+
+(*the relation of a reflexivity theorem: as read where it is registered; otherwise by the shape
+  of the conclusion, one variable at exactly two places, both arguments of a head that is a
+  constant or a fixed variable, the first place on the left; never an equality*)
+fun reflexivity_relation ctxt concl =
+  (case read_prop ctxt concl of
+    SOME (U, (l, r), _) =>
+      if not (is_eq_relation U) andalso l aconv r andalso is_Var l then SOME U else NONE
+  | NONE =>
+      let
+        val body = Object_Logic.drop_judgment ctxt concl;
+        val (head, args) = Term.strip_comb body;
+        val head_ok =
+          (case head of Const _ => true | Free (x, _) => Variable.is_fixed ctxt x | _ => false);
+        fun places v =
+          map_filter I (map_index (fn (k, t) => if t = Var v then SOME k else NONE) args);
+        val twice =
+          distinct (op =) (map_filter (fn Var v => SOME v | _ => NONE) args)
+          |> filter (fn v => occurrences v body = 2 andalso length (places v) = 2);
+      in
+        (case (head_ok, twice) of
+          (true, [v as (_, T)]) =>
+            (case places v of
+              [i, j] =>
+                let
+                  val idx = Term.maxidx_of_term concl + 1;
+                  val x = Var (("x", idx), T) and y = Var (("y", idx), T);
+                  val args' =
+                    map_index (fn (k, t) => if k = i then x else if k = j then y else t) args;
+                  val concl' = Object_Logic.ensure_propT ctxt (Term.list_comb (head, args'));
+                in SOME (Envir.beta_eta_contract (Term.lambda x (Term.lambda y concl'))) end
+            | _ => NONE)
+        | _ => NONE)
+      end);
+
 
 (* reading a congruence rule *)
 
@@ -684,9 +720,10 @@ fun var_occurrences v t =
 (*a refusal of the rule thm: the text, then the rule, printed by the lazy printer pr*)
 fun refused pr thm text = Refused (with_thm (Lazy.force pr) thm text);
 
-(*the record of an extended rule, after the checks of its shape;
-  Ordinary when every relation in it is \<equiv>; pr prints the variables of thm*)
-fun read_extended ctxt pr thm kappa (l, r) concl_converted =
+(*the record of an extended rule, after the checks of its shape; Ordinary when every relation
+  in it is \<equiv>, with strict (rule_kind) only if it passes those checks too; pr prints the
+  variables of thm*)
+fun read_extended strict ctxt pr thm kappa (l, r) concl_converted =
   let
     fun p () = Lazy.force pr;
     val fail = refused pr thm;
@@ -699,7 +736,7 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
     val positions = 0 upto length ts - 1;
   in
     if not (is_Const f orelse is_Free f) orelse not (f aconv g) orelse length us <> length ts
-    then if is_eq_relation kappa then Ordinary else fail bad_shape
+    then if is_eq_relation kappa andalso not strict then Ordinary else fail bad_shape
     else
       let
         val readings = map (read_premise (Variable.declare_thm thm ctxt) ts us) prems;
@@ -780,108 +817,114 @@ fun read_extended ctxt pr thm kappa (l, r) concl_converted =
                 | SOME v => SOME (hypothesis_mentions (p ()) (nth prems j) v (which v)))
               end)
             args;
+        val ordinary = is_eq_relation kappa andalso forall (is_eq_relation o #rel o #2) args;
       in
-        if is_eq_relation kappa andalso forall (is_eq_relation o #rel o #2) args then Ordinary
+        if ordinary andalso not strict then Ordinary
         else
           (case get_first (fn check => check ())
               [check_args, check_frozen, check_new, check_determined, check_hyps] of
             SOME text => fail text
           | NONE =>
-              let
-                fun meets vs t = exists (member (op =) vs) (Term.add_vars t []);
-                fun arg_vars k = Term.add_vars (nth ts k) [];
-                val reads =
-                  positions |> filter (fn k =>
-                    (case nth ts k of
-                      Var v =>
-                        var_occurrences v l <> 1 orelse
-                        exists (occurs v) (kappa :: cond_props @ map (#rel o #2) args)
-                    | _ => true));
-                val all_hyps = maps (#hyps o #2) args;
-                val hyp_reads = positions |> filter (fn k => exists (meets (arg_vars k)) all_hyps);
-                (*the walk order, of the premises by their places j: first the
-                  premises of the read arguments with those whose new values their hypotheses
-                  name, then the rest; in a part, p before q where a hypothesis of q names p's
-                  new value, or the old value of p's argument unless q reaches p (a cycle);
-                  else the theorem's order*)
-                val prem = the o AList.lookup (op =) args;
-                fun first p q = exists (occurs (#new (prem p))) (#hyps (prem q));
-                fun second p q =
-                  p <> q andalso exists (meets (arg_vars (#arg (prem p)))) (#hyps (prem q));
-                val part1 =
-                  let
-                    fun close ps =
-                      (case filter (fn p => not (member (op =) ps p) andalso exists (first p) ps)
-                          (map #1 args) of
-                        [] => ps
-                      | ps' => close (ps @ ps'));
-                  in close (map #1 (filter (fn (_, a) => member (op =) reads (#arg a)) args)) end;
-                val part2 = filter_out (member (op =) part1) (map #1 args);
-                fun order part =
-                  let
-                    fun edge p q = first p q orelse second p q;
-                    fun reaches a b =
-                      let
-                        fun go _ [] = false
-                          | go seen (x :: xs) =
-                              let
-                                val next =
-                                  filter (fn y => edge x y andalso not (member (op =) seen y)) part;
-                              in member (op =) next b orelse go (next @ seen) (next @ xs) end;
-                      in go [a] [a] end;
-                    fun required p q = first p q orelse (second p q andalso not (reaches q p));
-                    fun walk taken [] = rev taken
-                      | walk taken rest =
-                          let
-                            fun ready q =
-                              forall (fn p => member (op =) taken p orelse not (required p q)) part;
-                            val j = the (find_first ready rest);
-                          in walk (j :: taken) (remove (op =) j rest) end;
-                  in walk [] (sort int_ord part) end;
-                val walk_order = order part1 @ order part2;
-                val premises =
-                  walk_order |> map (fn j =>
-                    let val a = prem j in
-                      {arg = #arg a, index = j, params = #params a, hyps = #hyps a, rel = #rel a,
-                        new = #new a}
-                    end);
-                (*restart_reads: an argument with a premise whose old value a
-                  hypothesis or a premise relation names, but no hypothesis of its premise or of
-                  a premise before it in the walk order*)
-                val restart_reads =
-                  walk_order |> map_index I |> map_filter (fn (n, j) =>
+              if ordinary then Ordinary
+              else
+                let
+                  fun meets vs t = exists (member (op =) vs) (Term.add_vars t []);
+                  fun arg_vars k = Term.add_vars (nth ts k) [];
+                  val reads =
+                    positions |> filter (fn k =>
+                      (case nth ts k of
+                        Var v =>
+                          var_occurrences v l <> 1 orelse
+                          exists (occurs v) (kappa :: cond_props @ map (#rel o #2) args)
+                      | _ => true));
+                  val all_hyps = maps (#hyps o #2) args;
+                  val hyp_reads =
+                    positions |> filter (fn k => exists (meets (arg_vars k)) all_hyps);
+                  (*the walk order, of the premises by their places j: first the
+                    premises of the read arguments with those whose new values their hypotheses
+                    name, then the rest; in a part, p before q where a hypothesis of q names p's
+                    new value, or the old value of p's argument unless q reaches p (a cycle);
+                    else the theorem's order*)
+                  val prem = the o AList.lookup (op =) args;
+                  fun first p q = exists (occurs (#new (prem p))) (#hyps (prem q));
+                  fun second p q =
+                    p <> q andalso exists (meets (arg_vars (#arg (prem p)))) (#hyps (prem q));
+                  val part1 =
                     let
-                      val k = #arg (prem j);
-                      val named =
-                        member (op =) hyp_reads k orelse
-                          exists (fn (_, a) => meets (arg_vars k) (#rel a)) args;
-                      val earlier_hyps = maps (#hyps o prem) (take (n + 1) walk_order);
-                    in
-                      if named andalso not (exists (meets (arg_vars k)) earlier_hyps)
-                      then SOME k else NONE
-                    end)
-                  |> sort int_ord;
-                val position_fixed =
-                  exists (not o member (op =) lvars) kvars orelse
-                  exists (not o member (op =) (Term.add_tvars l [])) (Term.add_tvars kappa []);
-                (*argument premises and the conclusion with \<equiv>; conditions as written*)
-                fun meta_rewrite ctxt' = Local_Defs.meta_rewrite_conv ctxt';
-                fun prem_conv (Argument {converted = true, ...}) =
-                      Conv.params_conv ~1 (fn ctxt' => Conv.concl_conv ~1 (meta_rewrite ctxt'))
-                        ctxt
-                  | prem_conv _ = Conv.all_conv;
-                val concl_conv = if concl_converted then meta_rewrite ctxt else Conv.all_conv;
-                val thm' =
-                  Conv.fconv_rule (fold_rev (Conv.implies_conv o prem_conv) readings concl_conv)
-                    thm;
-              in
-                Extended
-                 {thm = Thm.trim_context thm', id = serial (), lhs = Envir.eta_contract l,
-                  concl = kappa, conds = conds,
-                  premises = premises, frozen = filter_out has_premise positions, reads = reads,
-                  hyp_reads = hyp_reads, restart_reads = restart_reads,
-                  position_fixed = position_fixed}
-              end)
+                      fun close ps =
+                        (case filter (fn p => not (member (op =) ps p) andalso exists (first p) ps)
+                            (map #1 args) of
+                          [] => ps
+                        | ps' => close (ps @ ps'));
+                    in close (map #1 (filter (fn (_, a) => member (op =) reads (#arg a)) args)) end;
+                  val part2 = filter_out (member (op =) part1) (map #1 args);
+                  fun order part =
+                    let
+                      fun edge p q = first p q orelse second p q;
+                      fun reaches a b =
+                        let
+                          fun go _ [] = false
+                            | go seen (x :: xs) =
+                                let
+                                  val next =
+                                    filter (fn y => edge x y andalso not (member (op =) seen y))
+                                      part;
+                                in member (op =) next b orelse go (next @ seen) (next @ xs) end;
+                        in go [a] [a] end;
+                      fun required p q = first p q orelse (second p q andalso not (reaches q p));
+                      fun walk taken [] = rev taken
+                        | walk taken rest =
+                            let
+                              fun ready q =
+                                forall (fn p => member (op =) taken p orelse not (required p q))
+                                  part;
+                              val j = the (find_first ready rest);
+                            in walk (j :: taken) (remove (op =) j rest) end;
+                    in walk [] (sort int_ord part) end;
+                  val walk_order = order part1 @ order part2;
+                  val premises =
+                    walk_order |> map (fn j =>
+                      let val a = prem j in
+                        {arg = #arg a, index = j, params = #params a, hyps = #hyps a, rel = #rel a,
+                          new = #new a}
+                      end);
+                  (*restart_reads: an argument with a premise whose old value a
+                    hypothesis or a premise relation names, but no hypothesis of its premise or of
+                    a premise before it in the walk order*)
+                  val restart_reads =
+                    walk_order |> map_index I |> map_filter (fn (n, j) =>
+                      let
+                        val k = #arg (prem j);
+                        val named =
+                          member (op =) hyp_reads k orelse
+                            exists (fn (_, a) => meets (arg_vars k) (#rel a)) args;
+                        val earlier_hyps = maps (#hyps o prem) (take (n + 1) walk_order);
+                      in
+                        if named andalso not (exists (meets (arg_vars k)) earlier_hyps)
+                        then SOME k else NONE
+                      end)
+                    |> sort int_ord;
+                  val position_fixed =
+                    exists (not o member (op =) lvars) kvars orelse
+                    exists (not o member (op =) (Term.add_tvars l [])) (Term.add_tvars kappa []);
+                  (*argument premises and the conclusion with \<equiv>; conditions as written*)
+                  fun meta_rewrite ctxt' = Local_Defs.meta_rewrite_conv ctxt';
+                  fun prem_conv (Argument {converted = true, ...}) =
+                        Conv.params_conv ~1 (fn ctxt' => Conv.concl_conv ~1 (meta_rewrite ctxt'))
+                          ctxt
+                    | prem_conv _ = Conv.all_conv;
+                  val concl_conv = if concl_converted then meta_rewrite ctxt else Conv.all_conv;
+                  val thm' =
+                    Conv.fconv_rule (fold_rev (Conv.implies_conv o prem_conv) readings concl_conv)
+                      thm;
+                in
+                  Extended
+                   {thm = Thm.trim_context thm', id = serial (), lhs = Envir.eta_contract l,
+                    concl = kappa, conds = conds,
+                    premises = premises, frozen = filter_out has_premise positions, reads = reads,
+                    hyp_reads = hyp_reads, restart_reads = restart_reads,
+                    position_fixed = position_fixed}
+                end)
       end
   end;
 
@@ -923,8 +966,8 @@ fun first_relation (rule: ext_cong) =
   #rel (the (find_first (not o is_eq_relation o #rel)
     (sort (int_ord o apply2 #index) (#premises rule))));
 
-(*the reading of th0 under a declaration (add) or a deletion*)
-fun read_rule add ctxt named th0 =
+(*the reading of th0 under a declaration (add) or a deletion; strict as read_extended*)
+fun read_rule strict add ctxt named th0 =
   let
     val thy = Proof_Context.theory_of ctxt;
     val thm = prepare_rule ctxt th0;
@@ -936,7 +979,7 @@ fun read_rule add ctxt named th0 =
     fun p () = Lazy.force pr;
     val fail = refused pr thm;
     fun reading kappa lr converted =
-      read_extended ctxt pr thm kappa lr converted;
+      read_extended strict ctxt pr thm kappa lr converted;
     fun from_theorem equality =
       (case read_prop ctxt concl of
         SOME (kappa, (l, r), converted) =>
@@ -945,7 +988,11 @@ fun read_rule add ctxt named th0 =
           else if equality andalso not (is_eq_relation kappa)
           then fail (concludes add (p ()) kappa)
           else reading kappa (l, r) converted
-      | NONE => Ordinary);
+      | NONE =>
+          (*a reflexivity theorem of a relation not registered*)
+          (case (add, reflexivity_relation ctxt concl) of
+            (true, SOME R) => fail (reflexivity_declared true (p ()) R)
+          | _ => Ordinary));
   in
     (case named of
       From_Theorem => from_theorem false
@@ -997,7 +1044,7 @@ fun read_rule add ctxt named th0 =
 in
 
 fun read_cong ctxt opt_R =
-  read_rule true ctxt
+  read_rule false true ctxt
     (case opt_R of
       NONE => From_Theorem
     | SOME R => if is_equality ctxt R then Equality else Relation R);
@@ -1211,7 +1258,7 @@ fun cong_declaration add source th context =
       equality is skipped*)
     val written = (case source of Named R => is_written_equality R | _ => true);
     fun declare named =
-      (case read_rule add ctxt named th of
+      (case read_rule false add ctxt named th of
         Ordinary => if written orelse user then today () else context
       | Reflexivity kappa => register_relation kappa th context
       | Extended rule => extended rule
@@ -1300,8 +1347,6 @@ fun covers_extended_cong ctxt general copy =
 
 local
 
-fun occurrences v t = Term.fold_aterms (fn u => fn n => if u = Var v then n + 1 else n) t 0;
-
 (*the relations \<lambda>x y. P of a conclusion P: x and y distinct variables of one type that are
   arguments of its head and occur nowhere else in P, the place of x first*)
 fun candidate_relations ctxt concl =
@@ -1316,51 +1361,10 @@ fun candidate_relations ctxt concl =
       (pairs vs)
   end;
 
-(*the relation of a reflexivity theorem: as read where it is registered; otherwise by the shape
-  of the conclusion, one variable at exactly two places, both arguments of a head that is a
-  constant or a fixed variable, the first place on the left; never an equality*)
-fun reflexivity_relation ctxt concl =
-  (case read_prop ctxt concl of
-    SOME (U, (l, r), _) =>
-      if not (is_eq_relation U) andalso l aconv r andalso is_Var l then SOME U else NONE
-  | NONE =>
-      let
-        val body = Object_Logic.drop_judgment ctxt concl;
-        val (head, args) = Term.strip_comb body;
-        val head_ok =
-          (case head of Const _ => true | Free (x, _) => Variable.is_fixed ctxt x | _ => false);
-        fun places v =
-          map_filter I (map_index (fn (k, t) => if t = Var v then SOME k else NONE) args);
-        val twice =
-          distinct (op =) (map_filter (fn Var v => SOME v | _ => NONE) args)
-          |> filter (fn v => occurrences v body = 2 andalso length (places v) = 2);
-      in
-        (case (head_ok, twice) of
-          (true, [v as (_, T)]) =>
-            (case places v of
-              [i, j] =>
-                let
-                  val idx = Term.maxidx_of_term concl + 1;
-                  val x = Var (("x", idx), T) and y = Var (("y", idx), T);
-                  val args' =
-                    map_index (fn (k, t) => if k = i then x else if k = j then y else t) args;
-                  val concl' = Object_Logic.ensure_propT ctxt (Term.list_comb (head, args'));
-                in SOME (Envir.beta_eta_contract (Term.lambda x (Term.lambda y concl'))) end
-            | _ => NONE)
-        | _ => NONE)
-      end);
-
 (*the relation to write for an extended rule: that of its conclusion, or of its first rewriting
   where the conclusion is \<equiv>*)
 fun extended_relation (rule: ext_cong) =
   if is_eq_relation (#concl rule) then first_relation rule else #concl rule;
-
-(*a congruence rule as stock takes it, with one head on both sides*)
-fun ordinary_cong ctxt thm =
-  can (Raw_Simplifier.add_cong thm) ctxt andalso
-    (case try (Logic.dest_equals o Thm.concl_of o Raw_Simplifier.mk_cong ctxt) thm of
-      SOME (l, r) => Term.head_of l aconv Term.head_of r
-    | NONE => false);
 
 in
 
@@ -1382,11 +1386,14 @@ fun rule_kind ctxt th =
       (case reflexivity_relation ctxt concl of
         SOME R => Reflexivity_Rule (relation_term ctxt R)
       | NONE =>
-          (case read_cong ctxt NONE thm of
+          (*an ordinary rule: one that stock takes and that has the shape of an extended rule*)
+          (case read_rule true true ctxt From_Theorem thm of
             Extended rule => Extended_Rule (relation_term ctxt (extended_relation rule))
-          | _ =>
+          | reading =>
               if Cong_Entailment.reads_as_rule ctxt thm then Entailment_Rule
-              else if ordinary_cong ctxt thm then Ordinary_Rule
+              else if
+                (case reading of Ordinary => can (Raw_Simplifier.add_cong thm) ctxt | _ => false)
+              then Ordinary_Rule
               else Other_Theorem))
   end;
 
