@@ -3,93 +3,112 @@
 
 Entailment between relations, for the congruence rules of the simplifier.
 
-A relation is a closed term of type 'a => 'a => prop, kept in beta-eta normal form.  An
-entailment rule is a theorem  C_1 ==> ... ==> C_k ==> A ?x ?y ==> B ?x ?y:  the relation A
-entails the relation B under the conditions C_i.  Given the members of the relation of a
-position and relations T_1 ... T_n, the engine says which T_i entail a member: by a path of
-rules, found by walking from the members and from T_i until the walks meet.  It looks at
-the relations only and proves no condition; the theorem of a path is made on demand.
-Answers are kept in a cache that is a part of the table of rules.
+A relation is a closed term of type 'a => 'a => prop, kept in beta-eta normal
+form.  An entailment rule is a theorem
+
+  C_1 ==> ... ==> C_k ==> A ?x ?y ==> B ?x ?y:
+
+the relation A entails the relation B under the conditions C_i.  Given the
+relation S of a position and a relation T, the engine says whether T entails S:
+by a path of rules, found by walking from S and from T until the walks meet.  It
+looks at the relations only and proves no condition; the theorem of a path is
+made on demand.  Answers are kept in a cache that is a part of the table of
+rules.
 *)
 
 signature CONG_ENTAILMENT =
 sig
   (*registered relations*)
   val register_relation: (Proof.context -> conv) ->
-    {relation: term, reflexivity: thm, transitivity: thm, symmetry: thm option} ->
+    {relation: term, reflexivity: thm, transitivity: thm,
+      symmetry: thm option} ->
     Context.generic -> Context.generic
-  val has_relations: Proof.context -> bool   (*a relation other than == is registered*)
+  val has_relations: Proof.context -> bool
+    (*a relation other than == is registered*)
   val read_statement: Proof.context -> term -> (term * (term * term)) option
-    (*a proposition: the instance of the registered relation it states, and the two related
-      terms; one lookup in the registry, then a match for each form tried (a pattern as it
-      was registered, then with its parameters in normal form), the latest registration
-      first; no simplification, no proof*)
-  val normal_form: Proof.context -> (Proof.context -> conv) -> term -> thm option
-    (*R == R', each parameter normalised alone; NONE: R is in normal form; the conversion
-      gets the context given, extended by Conv.abs_conv under an abstraction of the body*)
+    (*a proposition: the instance of the registered relation it states, and the
+      two related terms; one lookup in the registry, then a match for each form
+      tried (a pattern as it was registered, then with its parameters in normal
+      form), the latest registration first; no simplification, no proof*)
+  val normal_form:
+    Proof.context -> (Proof.context -> conv) -> term -> thm option
+    (*R == R', each parameter normalised alone; NONE: R is in normal form; the
+      conversion gets the context given, extended by Conv.abs_conv under an
+      abstraction of the body*)
   val reflexivity: Proof.context -> int -> term -> thm option
-    (*maxidx of the term being simplified; C_1 ==> ... ==> C_k ==> V ?x ?x, its conditions
-      as premises*)
+    (*maxidx of the term being simplified; C_1 ==> ... ==> C_k ==> V ?x ?x, its
+      conditions as premises*)
   val transitivity: Proof.context -> int -> term -> thm option
     (*maxidx; C_1 ==> ... ==> C_k ==> V ?x ?y ==> V ?y ?z ==> V ?x ?z*)
   val symmetry: Proof.context -> int -> term -> thm option
-    (*maxidx of the theorem to be turned; V ?x ?y ==> C_1 ==> ... ==> C_k ==> V ?y ?x, the
-      premise of V first; NONE also where the registration that answers has none.
-      All three: the theorem's own variables lie above maxidx; V, in beta-eta normal form, is
-      matched by a registered pattern, as it was registered or with its parameters in normal
-      form; the latest such registration answers, and the theorem is about V as given; NONE:
-      V is neither == nor an instance of such a pattern*)
+    (*maxidx of the theorem to be turned;
+      V ?x ?y ==> C_1 ==> ... ==> C_k ==> V ?y ?x, the premise of V first; NONE
+      also where the registration that answers has none.  All three: the
+      theorem's own variables lie above maxidx; V, in beta-eta normal form, is
+      matched by a registered pattern, as it was registered or with its
+      parameters in normal form; the latest such registration answers, and the
+      theorem is about V as given; NONE: V is neither == nor an instance of such
+      a pattern*)
   val entailment_of_reflexivity: cterm -> thm -> cterm * cterm -> thm
-    (*R and  conds ==> R ?a ?a  (?a in neither R nor conds, as reflexivity returns it; conds
-      may be discharged already) build the theorem once; the function returned gives
-      conds ==> t == u ==> R t u  for t, u exactly of the type that R relates, with R,
-      conds, t and u left as they are*)
+    (*R and  conds ==> R ?a ?a  (?a in neither R nor conds, as reflexivity
+      returns it; conds may be discharged already) build the theorem once; the
+      function returned gives  conds ==> t == u ==> R t u  for t, u exactly of
+      the type that R relates, with R, conds, t and u left as they are*)
   val written_by_user: Context.generic -> bool
-    (*a visible proof context: there a bad declaration is an error, elsewhere it is skipped
-      silently; also for the caller's own declarations*)
+    (*a visible proof context: there a bad declaration is an error, elsewhere it
+      is skipped silently; also for the caller's own declarations*)
 
   (*rules: called by the attribute "cong entailment" with Simplifier.rewrite*)
   val declare_rule: (Proof.context -> conv) -> term option -> thm ->
     Context.generic -> Context.generic
-    (*the term: a relation 'a => 'a => prop naming the conclusion relation; ERROR where
-      written_by_user holds, silent elsewhere; a rule that passes both passes of the checks
-      is stored and walked, never refused afterwards*)
+    (*the term: a relation 'a => 'a => prop naming the conclusion relation;
+      ERROR where written_by_user holds, silent elsewhere; a rule that passes
+      both passes of the checks is stored and walked, never refused afterwards*)
+  val reads_as_rule: Proof.context -> thm -> bool
+    (*th passes the first pass of the checks of declare_rule with no term, the
+      pass whose failure is the ERROR; the answer depends neither on visibility
+      nor on the rules declared; the second pass, after the normal form, may
+      still skip th silently.  A symmetry theorem R ?x ?y ==> R ?y ?x reads: the
+      converse of R entails R*)
   val delete_rule: thm -> Context.generic -> Context.generic
-  val dest_rules: Context.generic -> thm list   (*the declared rules, as written, oldest first*)
+  val dest_rules: Context.generic -> thm list
+    (*the declared rules, as written, oldest first*)
 
-  (*questions: the members S_0 ... S_m-1 of the relation of a position (at least one), then
-    T_1 ... T_n; every relation in normal form; no maxidx.  The engine proves nothing and
-    does not consult the registry.  An answer depends only on the relations, the table and
-    the class algebra of the context's theory; it is kept in the cache of the context's
-    table value and handed back for the same question*)
+  (*questions: whether a relation T entails the relation S of a position; T
+    and S in normal form.  No maxidx is passed: the engine raises the variables
+    of its rules above those of T and S.  The engine proves nothing and does not
+    consult the registry.  An answer depends only on T, S, the table and the
+    class algebra of the context's theory; it is kept in the cache of the
+    context's table value and handed back for the same question*)
   type entailment =
-   {member: int,             (*the member the path ends at, from 0, in the list of members
-                               passed*)
-    conditions: term list,   (*exactly the premises of the theorem before the last, in order
-                               from the member; no variable of a rule, variables of the
-                               question may occur*)
-    hyps: term list,         (*the hypotheses of the theorems of the path's rules*)
-    thm: cterm * cterm -> thm}
-                             (*the two related terms t, u, exactly of the type that T
-                               relates, give  C_1 ==> ... ==> C_k ==> T t u ==> S_member t u,
-                               about T and S_member as passed, t and u left as they are; made
-                               in the context passed to entailed, from a kept general
-                               theorem when there is one; calling it cannot fail*)
+   {conditions: term list,
+      (*exactly the premises of the theorem before the last, in order from S;
+        no variable of a rule, variables of the question may occur*)
+    hyps: term list,
+      (*the hypotheses of the theorems of the path's rules*)
+    thm: cterm * cterm -> thm
+      (*the two related terms t, u, exactly of the type that T relates, give
+          C_1 ==> ... ==> C_k ==> T t u ==> S t u,
+        about T and S as passed, t and u left as they are; made in the context
+        passed to entailed, from a kept general theorem when there is one;
+        calling it cannot fail*)}
   datatype answer =
-    No_Rule                  (*no path from T to a member*)
+    No_Rule   (*no path from T to S*)
   | Entails of
-     {first: entailment,              (*the least path: fewest conditional rules, then fewest
-                                        steps, then the later stored rules from the member,
-                                        then the member of smaller index*)
-      ties: unit -> entailment list}  (*the other paths of the same cost, in the same order;
-                                        searched at the first call, kept in the cache*)
-  val entailed: Proof.context -> term list -> term list -> answer list
-    (*the members, then T_1 ... T_n; the answers are aligned with the T_i: one answer per
-      position, equal T_i get the same answer*)
+     {first: entailment,
+        (*the least path: fewest conditional rules, then fewest steps, then the
+          later stored rules from S*)
+      ties: unit -> entailment list
+        (*the other paths of the same cost, in the same order; searched at the
+          first call, kept in the cache*)}
+  val entailed: Proof.context -> term -> term -> answer
+    (*T, then S; where T aconv S, the path of no rule: no condition, no ties,
+      not kept in the cache*)
   val trace: bool Config.T
-    (*"cong_entailment_trace": stores, silent refusals; for a question the lookup at the
-      members, what each walk takes, arrivals, the stop, the answer, and "kept in the cache";
-      for a hit the question, the answer and "answered from the cache"*)
+    (*"cong_entailment_trace": stores, silent refusals; for a question the
+      lookup at S, what each walk takes, arrivals, the stop, the answer, and
+      "kept in the cache"; for a hit the question, the answer and
+      "answered from the cache"*)
 end;
 
 structure Cong_Entailment: CONG_ENTAILMENT =
@@ -116,16 +135,19 @@ fun is_equality (Const ("Pure.eq", _)) = true
 type size = int * int;
 
 fun size_of R : size =
-  let val b = body_of R
-  in (Term.size_of_term b, Term.fold_types (fn T => fn n => n + Term.size_of_typ T) b 0) end;
+  let val b = body_of R in
+    (Term.size_of_term b,
+     Term.fold_types (fn T => fn n => n + Term.size_of_typ T) b 0)
+  end;
 
-fun larger (size1: size, size2: size) = prod_ord int_ord int_ord (size1, size2) = GREATER;
+fun larger (size1: size, size2: size) =
+  prod_ord int_ord int_ord (size1, size2) = GREATER;
 
 
 (* heads and parameters *)
 
-(*A body is a head applied to arguments.  An argument without loose bound variables is a
-  parameter; any other argument is taken apart in the same way.*)
+(*A body is a head applied to arguments.  An argument without loose bound
+  variables is a parameter; any other argument is taken apart in the same way.*)
 
 fun head_vars R =
   let
@@ -136,10 +158,10 @@ fun head_vars R =
     and arg t = if Term.is_open t then walk t else I;
   in rev (walk (body_of R) []) end;
 
-(*the statement of the shape of R about two new variables: every parameter is replaced by
-  a new variable and every type variable is made schematic, since only the shape of a named
-  relation is used: what is written for its parameters and types is not checked against
-  the theorem*)
+(*the statement of the shape of R about two new variables: every parameter is
+  replaced by a new variable and every type variable is made schematic, since
+  only the shape of a named relation is used: what is written for its parameters
+  and types is not checked against the theorem*)
 fun shape_statement R =
   let
     val idx = Term.maxidx_of_term R + 1;
@@ -160,15 +182,17 @@ fun shape_statement R =
     val (body, _) = walk (body_of R') 0;
   in (Term.subst_bounds ([Var r, Var l], body), (l, r)) end;
 
-(*variables renamed in the order of their occurrence: the same term for patterns that
-  differ in the names of their variables only*)
+(*variables renamed in the order of their occurrence: the same term for patterns
+  that differ in the names of their variables only*)
 fun canonical t =
   let
     val t' = t |> Term.subst_TVars
-      (map_index (fn (i, (ai, S)) => (ai, TVar (("'a", i), S))) (rev (Term.add_tvars t [])));
+      (map_index (fn (i, (ai, S)) => (ai, TVar (("'a", i), S)))
+        (rev (Term.add_tvars t [])));
   in
     t' |> Term.subst_Vars
-      (map_index (fn (i, (xi, T)) => (xi, Var (("a", i), T))) (rev (Term.add_vars t' [])))
+      (map_index (fn (i, (xi, T)) => (xi, Var (("a", i), T)))
+        (rev (Term.add_vars t' [])))
   end;
 
 
@@ -184,9 +208,11 @@ fun instance ((tyenv, tenv): env) t =
   if Vartab.is_empty tyenv andalso Vartab.is_empty tenv then t
   else Envir.beta_eta_contract (Envir.subst_term (tyenv, tenv) t);
 
-(*the instantiation of a theorem by a match of a pattern with the theorem's variables*)
+(*the instantiation of a theorem by a match of a pattern with the
+  theorem's variables*)
 fun instantiation ctxt ((tyenv, tenv): env) =
-  (TVars.build (Vartab.fold (fn (ai, (S, T)) => TVars.add ((ai, S), Thm.ctyp_of ctxt T)) tyenv),
+  (TVars.build (Vartab.fold (fn (ai, (S, T)) =>
+     TVars.add ((ai, S), Thm.ctyp_of ctxt T)) tyenv),
    Vars.build (Vartab.fold (fn (xi, (T, t)) =>
      Vars.add ((xi, Envir.subst_type tyenv T), Thm.cterm_of ctxt t)) tenv));
 
@@ -199,9 +225,10 @@ fun beta_eta_rule th =
     else Thm.equal_elim (Drule.beta_eta_conversion (Thm.cprop_of th)) th
   end;
 
-(*A theorem instantiated by a match or by a stored instantiation.  Thm.instantiate_beta
-  reduces one level where a value is put in; a value can be an eta redex and a redex can be
-  nested, so the proposition is put into beta-eta normal form afterwards.*)
+(*A theorem instantiated by a match or by a stored instantiation.
+  Thm.instantiate_beta reduces one level where a value is put in; a value can be
+  an eta redex and a redex can be nested, so the proposition is put into
+  beta-eta normal form afterwards.*)
 fun instantiate insts th = beta_eta_rule (Thm.instantiate_beta insts th);
 
 (*R t u == R' t u with both sides normal, from R == R'*)
@@ -209,8 +236,8 @@ fun apply_eq eq (ct, cu) =
   Drule.fun_cong_rule (Drule.fun_cong_rule eq ct) cu
   |> Conv.fconv_rule (Conv.binop_conv Drule.beta_eta_conversion);
 
-(*a proposition against a statement about the two variables l and r: the match, and the
-  two related terms*)
+(*a proposition against a statement about the two variables l and r: the match,
+  and the two related terms*)
 fun match_statement thy (statement, ((l, _), (r, _))) prop =
   (case match_from thy statement prop empty_env of
     SOME (env as (_, tenv)) =>
@@ -226,7 +253,8 @@ fun dest_statement thy R prop =
     val aT = related_type R;
     val l = (("l", idx), aT) and r = (("r", idx), aT);
   in
-    match_statement thy (Envir.beta_eta_contract (R $ Var l $ Var r), (l, r)) prop
+    match_statement thy (Envir.beta_eta_contract (R $ Var l $ Var r), (l, r))
+      prop
     |> Option.map #2
   end;
 
@@ -237,30 +265,34 @@ fun dest_statement thy R prop =
 (* records: the rules of the table *)
 
 type record =
- {written: thm,                 (*as declared, trimmed*)
-  rule: thm,                    (*conds ==> A ?x ?y ==> B ?x ?y with both ends normal, trimmed*)
-  prem: term,                   (*A*)
-  concl: term,                  (*B*)
+ {written: thm,   (*as declared, trimmed*)
+  rule: thm,   (*conds ==> A ?x ?y ==> B ?x ?y with both ends normal, trimmed*)
+  prem: term,   (*A*)
+  concl: term,   (*B*)
   conds: term list,
   conditional: bool,
   hyps: term list,
   related: (indexname * typ) * (indexname * typ),
-  stamp: int,                   (*the order of storing: the later the larger*)
-  prem_entry: int,              (*the entry of that end; ~1: it has a schematic variable*)
+  stamp: int,   (*the order of storing: the later the larger*)
+  prem_entry: int,   (*the entry of that end; ~1: it has a schematic variable*)
   concl_entry: int};
 
-fun eq_record (record1: record, record2: record) = #stamp record1 = #stamp record2;
+fun eq_record (record1: record, record2: record) =
+  #stamp record1 = #stamp record2;
 fun eq_written (record1: record, record2: record) =
   Thm.eq_thm_prop (#written record1, #written record2);
 
-(*an end without schematic variables and the rules that leave and enter it, the later first*)
-type entry = {relation: term, size: size, leaving: record list, entering: record list};
+(*an end without schematic variables and the rules that leave and enter it, the
+  later first*)
+type entry =
+ {relation: term, size: size, leaving: record list, entering: record list};
 
 
 (* paths: entailments as they are kept *)
 
-(*the instantiation of the record's rule for this edge, on the record's own variables; the
-  two related variables get their values when the theorem is made*)
+(*the instantiation of the record's rule for this edge, on the record's
+  own variables; the two related variables get their values when the
+  theorem is made*)
 type edge =
  {record: record,
   instT: ((indexname * sort) * typ) list,
@@ -268,16 +300,17 @@ type edge =
   related: (indexname * typ) * (indexname * typ)};
 
 type path =
- {member: int,
-  edges: edge list,                           (*from the member*)
+ {edges: edge list,
+    (*from S*)
   conditions: term list,
   hyps: term list,
-  general: thm option Unsynchronized.ref};    (*the general theorem made last, trimmed*)
+  general: thm option Unsynchronized.ref
+    (*the general theorem made last, trimmed*)};
 
 datatype cached =
   No_Path
 | Paths of
-   {maxidx: int,                              (*the largest index of the question*)
+   {maxidx: int,   (*the largest index of the question*)
     first: path,
     ties: path list option Unsynchronized.ref};
 
@@ -296,13 +329,21 @@ fun relation_ord (t, u) =
   else
     (case (t, u) of
       (t1 $ t2, u1 $ u2) =>
-        (case relation_ord (t1, u1) of EQUAL => relation_ord (t2, u2) | ord => ord)
+        (case relation_ord (t1, u1) of
+          EQUAL => relation_ord (t2, u2)
+        | ord => ord)
     | (Abs (_, T, t'), Abs (_, U, u')) =>
-        (case relation_ord (t', u') of EQUAL => Term_Ord.typ_ord (T, U) | ord => ord)
+        (case relation_ord (t', u') of
+          EQUAL => Term_Ord.typ_ord (T, U)
+        | ord => ord)
     | (Const (a, T), Const (b, U)) =>
-        (case fast_string_ord (a, b) of EQUAL => Term_Ord.typ_ord (T, U) | ord => ord)
+        (case fast_string_ord (a, b) of
+          EQUAL => Term_Ord.typ_ord (T, U)
+        | ord => ord)
     | (Free (a, T), Free (b, U)) =>
-        (case fast_string_ord (a, b) of EQUAL => Term_Ord.typ_ord (T, U) | ord => ord)
+        (case fast_string_ord (a, b) of
+          EQUAL => Term_Ord.typ_ord (T, U)
+        | ord => ord)
     | (Var (xi, T), Var (yj, U)) =>
         (case Term_Ord.fast_indexname_ord (xi, yj) of
           EQUAL => Term_Ord.typ_ord (T, U)
@@ -318,8 +359,8 @@ structure Answers = Generation_Cache
 (
   structure Key =
   struct
-    type key = term list * term;
-    val ord = prod_ord (dict_ord relation_ord) relation_ord;
+    type key = term * term;
+    val ord = prod_ord relation_ord relation_ord;
   end;
   type dep = Sorts.algebra;
   val eq_dep = pointer_eq;
@@ -332,12 +373,15 @@ val limit = 4096;
 (** The table **)
 
 abstype table = Table of
- {declared: record Item_Net.T,       (*by the written theorems*)
-  ids: int Termtab.table,            (*the ends without schematic variables*)
+ {declared: record Item_Net.T,
+    (*by the written theorems*)
+  ids: int Termtab.table,
+    (*the ends without schematic variables*)
   entries: entry Inttab.table,
   next_entry: int,
   next_stamp: int,
-  var_prems: record Item_Net.T,     (*the records whose premise relation has a variable*)
+  var_prems: record Item_Net.T,
+    (*the records whose premise relation has a variable*)
   var_concls: record Item_Net.T,
   cache: cached Answers.T}
 with
@@ -345,16 +389,18 @@ with
 fun rep_table (Table args) = args;
 
 (*the only constructor: every table value has its own empty cache*)
-fun make_table (declared, ids, entries, next_entry, next_stamp, var_prems, var_concls) =
-  Table {declared = declared, ids = ids, entries = entries, next_entry = next_entry,
-    next_stamp = next_stamp, var_prems = var_prems, var_concls = var_concls,
-    cache = Answers.make limit};
+fun make_table
+    (declared, ids, entries, next_entry, next_stamp, var_prems, var_concls) =
+  Table {declared = declared, ids = ids, entries = entries,
+    next_entry = next_entry, next_stamp = next_stamp, var_prems = var_prems,
+    var_concls = var_concls, cache = Answers.make limit};
 
 end;
 
 val empty_table =
   make_table
-   (Item_Net.init eq_written (fn record: record => [Thm.full_prop_of (#written record)]),
+   (Item_Net.init eq_written
+      (fn record: record => [Thm.full_prop_of (#written record)]),
     Termtab.empty, Inttab.empty, 0, 0,
     Item_Net.init eq_record (fn record: record => [body_of (#prem record)]),
     Item_Net.init eq_record (fn record: record => [body_of (#concl record)]));
@@ -365,17 +411,18 @@ fun declared_as table th =
 
 (*a rule that passed the checks*)
 type spec =
- {written: thm, rule: thm, prem: term, concl: term, conds: term list, hyps: term list,
-  related: (indexname * typ) * (indexname * typ)};
+ {written: thm, rule: thm, prem: term, concl: term, conds: term list,
+  hyps: term list, related: (indexname * typ) * (indexname * typ)};
 
-fun spec_of ({written, rule, prem, concl, conds, hyps, related, ...}: record) : spec =
-  {written = written, rule = rule, prem = prem, concl = concl, conds = conds, hyps = hyps,
-   related = related};
+fun spec_of
+    ({written, rule, prem, concl, conds, hyps, related, ...}: record) : spec =
+  {written = written, rule = rule, prem = prem, concl = concl, conds = conds,
+   hyps = hyps, related = related};
 
 fun store ({written, rule, prem, concl, conds, hyps, related}: spec) table =
   let
-    val {declared, ids, entries, next_entry, next_stamp, var_prems, var_concls, ...} =
-      rep_table table;
+    val {declared, ids, entries, next_entry, next_stamp, var_prems, var_concls,
+      ...} = rep_table table;
     fun intern R (ids, entries, next) =
       if Term.maxidx_of_term R >= 0 then (~1, (ids, entries, next))
       else
@@ -385,37 +432,43 @@ fun store ({written, rule, prem, concl, conds, hyps, related}: spec) table =
             (next,
               (Termtab.update (R, next) ids,
                Inttab.update
-                (next, {relation = R, size = size_of R, leaving = [], entering = []}) entries,
+                (next,
+                 {relation = R, size = size_of R, leaving = [], entering = []})
+                entries,
                next + 1)));
     val (prem_entry, interned) = intern prem (ids, entries, next_entry);
     val (concl_entry, (ids', entries', next_entry')) = intern concl interned;
     val record: record =
      {written = written, rule = rule, prem = prem, concl = concl, conds = conds,
-      conditional = not (null conds), hyps = hyps, related = related, stamp = next_stamp,
-      prem_entry = prem_entry, concl_entry = concl_entry};
+      conditional = not (null conds), hyps = hyps, related = related,
+      stamp = next_stamp, prem_entry = prem_entry, concl_entry = concl_entry};
     fun add_leaving ({relation, size, leaving, entering}: entry) : entry =
-      {relation = relation, size = size, leaving = record :: leaving, entering = entering};
+      {relation = relation, size = size, leaving = record :: leaving,
+       entering = entering};
     fun add_entering ({relation, size, leaving, entering}: entry) : entry =
-      {relation = relation, size = size, leaving = leaving, entering = record :: entering};
+      {relation = relation, size = size, leaving = leaving,
+       entering = record :: entering};
     val entries'' = entries'
       |> prem_entry >= 0 ? Inttab.map_entry prem_entry add_leaving
       |> concl_entry >= 0 ? Inttab.map_entry concl_entry add_entering;
   in
     make_table
-     (Item_Net.update record declared, ids', entries'', next_entry', next_stamp + 1,
+     (Item_Net.update record declared, ids', entries'', next_entry',
+      next_stamp + 1,
       var_prems |> prem_entry < 0 ? Item_Net.update record,
       var_concls |> concl_entry < 0 ? Item_Net.update record)
   end;
 
 fun remove_records records table =
   let
-    val {declared, ids, entries, next_entry, next_stamp, var_prems, var_concls, ...} =
-      rep_table table;
+    val {declared, ids, entries, next_entry, next_stamp, var_prems, var_concls,
+      ...} = rep_table table;
     fun drop (record: record) (declared, entries, var_prems, var_concls) =
       let
         val {prem_entry, concl_entry, ...} = record;
         fun without ({relation, size, leaving, entering}: entry) : entry =
-          {relation = relation, size = size, leaving = remove eq_record record leaving,
+          {relation = relation, size = size,
+           leaving = remove eq_record record leaving,
            entering = remove eq_record record entering};
       in
         (Item_Net.remove record declared,
@@ -427,7 +480,10 @@ fun remove_records records table =
       end;
     val (declared', entries', var_prems', var_concls') =
       fold drop records (declared, entries, var_prems, var_concls);
-  in make_table (declared', ids, entries', next_entry, next_stamp, var_prems', var_concls') end;
+  in
+    make_table (declared', ids, entries', next_entry, next_stamp, var_prems',
+      var_concls')
+  end;
 
 (*a merge that adds no record gives one of its arguments, with its cache*)
 fun merge_tables (table1, table2) =
@@ -446,26 +502,31 @@ fun merge_tables (table1, table2) =
 
 (** The data: registered relations and the table **)
 
-(*A registered pattern is recognised in two forms: as it was registered, and with its
-  parameters in normal form where that is another pattern with all the variables of the
-  first.  Each form has its statement about the two variables of the registration, which
-  is a key of the registry, and the theorems about it, trimmed.*)
+(*A registered pattern is recognised in two forms: as it was registered, and
+  with its parameters in normal form where that is another pattern with all the
+  variables of the first.  Each form has its statement about the two variables
+  of the registration, which is a key of the registry, and the theorems about
+  it, trimmed.*)
 
 type form =
- {pattern: term, statement: term, reflexivity: thm, transitivity: thm, symmetry: thm option};
+ {pattern: term, statement: term, reflexivity: thm, transitivity: thm,
+  symmetry: thm option};
 
 type registration =
  {written: form,
   normal: form option,
   related: (indexname * typ) * (indexname * typ),
-  identity: term,               (*both patterns, their variables renamed canonically*)
+  identity: term,   (*both patterns, their variables renamed canonically*)
   given: thm * thm * thm option};   (*the theorems as registered*)
 
-fun forms_of ({written, normal, ...}: registration) = written :: the_list normal;
+fun forms_of ({written, normal, ...}: registration) =
+  written :: the_list normal;
 
-(*the same registration: the same written pattern and the same normal form, or none*)
+(*the same registration: the same written pattern and the same normal
+  form, or none*)
 fun identity_of written normal =
-  canonical (Logic.mk_conjunction_list (map Logic.mk_term (written :: the_list normal)));
+  canonical (Logic.mk_conjunction_list
+    (map Logic.mk_term (written :: the_list normal)));
 
 val equality: registration =
   let
@@ -473,13 +534,15 @@ val equality: registration =
     val pattern = Const ("Pure.eq", aT --> aT --> propT);
     val l = (("l", 0), aT) and r = (("r", 0), aT);
     val given as (refl, trans, sym) =
-      (Thm.trim_context Drule.reflexive_thm, Thm.trim_context Drule.transitive_thm,
+      (Thm.trim_context Drule.reflexive_thm,
+       Thm.trim_context Drule.transitive_thm,
        SOME (Thm.trim_context Drule.symmetric_thm));
   in
    {written =
      {pattern = pattern, statement = Logic.mk_equals (Var l, Var r),
       reflexivity = refl, transitivity = trans, symmetry = sym},
-    normal = NONE, related = (l, r), identity = identity_of pattern NONE, given = given}
+    normal = NONE, related = (l, r), identity = identity_of pattern NONE,
+    given = given}
   end;
 
 structure Data = Generic_Data
@@ -488,7 +551,8 @@ structure Data = Generic_Data
   val empty: T =
    {registry =
       Item_Net.init
-        (fn (reg1: registration, reg2: registration) => #identity reg1 aconv #identity reg2)
+        (fn (reg1: registration, reg2: registration) =>
+          #identity reg1 aconv #identity reg2)
         (map #statement o forms_of)
       |> Item_Net.update equality,
     table = empty_table};
@@ -505,7 +569,9 @@ val trace = Config.declare_bool ("cong_entailment_trace", \<^here>) (K false);
 
 (*the option read once, for many messages*)
 fun tracer ctxt =
-  if Config.get ctxt trace then (fn text => tracing ("cong_entailment: " ^ text ())) else K ();
+  if Config.get ctxt trace
+  then (fn text => tracing ("cong_entailment: " ^ text ()))
+  else K ();
 
 (*the equality is always registered, and no registration is ever removed*)
 fun has_relations ctxt =
@@ -530,10 +596,13 @@ fun normal_form ctxt conv R =
     val related = [Free (x, aT), Free (y, aT)];
     val body = Thm.cterm_of ctxt (Term.subst_bounds (rev related, body_of R0));
 
-    fun is_parameter fixed t = not (Term.exists_subterm (member (op aconv) fixed) t);
+    fun is_parameter fixed t =
+      not (Term.exists_subterm (member (op aconv) fixed) t);
     fun walk fixed ctxt' ct =
       (case Thm.term_of ct of
-        Abs _ => Conv.abs_conv (fn (v, ctxt'') => walk (Thm.term_of v :: fixed) ctxt'') ctxt' ct
+        Abs _ =>
+          Conv.abs_conv (fn (v, ctxt'') => walk (Thm.term_of v :: fixed) ctxt'')
+            ctxt' ct
       | _ $ _ => spine fixed ctxt' ct
       | _ => Conv.all_conv ct)
     and spine fixed ctxt' ct =
@@ -541,7 +610,8 @@ fun normal_form ctxt conv R =
         _ $ _ => Conv.combination_conv (spine fixed ctxt') (arg fixed ctxt') ct
       | _ => Conv.all_conv ct)
     and arg fixed ctxt' ct =
-      if is_parameter fixed (Thm.term_of ct) then conv ctxt' ct else walk fixed ctxt' ct;
+      if is_parameter fixed (Thm.term_of ct) then conv ctxt' ct
+      else walk fixed ctxt' ct;
 
     val body_eq = walk related ctxt body;
   in
@@ -555,34 +625,41 @@ fun normal_form ctxt conv R =
           |> Conv.fconv_rule (Conv.binop_conv Drule.beta_eta_conversion);
         val eq' =
           if R aconv R0 then eq
-          else Thm.transitive (Drule.beta_eta_conversion (Thm.cterm_of ctxt R)) eq;
+          else
+            Thm.transitive (Drule.beta_eta_conversion (Thm.cterm_of ctxt R)) eq;
       in if Thm.is_reflexive eq' then NONE else SOME eq' end
   end;
 
 
 (* registration *)
 
-fun register_relation conv {relation, reflexivity, transitivity, symmetry} context =
+fun register_relation conv {relation, reflexivity, transitivity, symmetry}
+    context =
   let
     val ctxt = Context.proof_of context;
     val thy = Proof_Context.theory_of ctxt;
     val {registry, table} = Data.get context;
     val written = Envir.beta_eta_contract relation;
-    fun same ({written = {pattern, ...}, given = (refl, trans, sym), ...}: registration) =
+    fun same ({written = {pattern, ...}, given = (refl, trans, sym), ...}
+        : registration) =
       pattern aconv written andalso Thm.eq_thm_prop (refl, reflexivity) andalso
-      Thm.eq_thm_prop (trans, transitivity) andalso eq_option Thm.eq_thm_prop (sym, symmetry);
+      Thm.eq_thm_prop (trans, transitivity) andalso
+      eq_option Thm.eq_thm_prop (sym, symmetry);
   in
     if exists same (Item_Net.content registry) then context
     else
       let
-        (*the normal form is kept where it has every variable of the written pattern:
-          otherwise a condition of its theorems could have a variable that no match binds*)
+        (*the normal form is kept where it has every variable of the written
+          pattern: otherwise a condition of its theorems could have a variable
+          that no match binds*)
         val normal =
           (case normal_form ctxt conv written of
             SOME eq =>
               let val pattern = Thm.term_of (Thm.rhs_of eq) in
-                if subset (op =) (Term.add_vars written [], Term.add_vars pattern []) andalso
-                  subset (op =) (Term.add_tvars written [], Term.add_tvars pattern [])
+                if subset (op =)
+                    (Term.add_vars written [], Term.add_vars pattern []) andalso
+                  subset (op =)
+                    (Term.add_tvars written [], Term.add_tvars pattern [])
                 then SOME (pattern, eq)
                 else NONE
               end
@@ -593,54 +670,69 @@ fun register_relation conv {relation, reflexivity, transitivity, symmetry} conte
         val aT = related_type written;
         val l = (("l", idx), aT) and r = (("r", idx), aT);
 
-        (*the theorem given as a statement of the written pattern about the terms*)
+        (*the theorem given as a statement of the written pattern about
+          the terms*)
         fun about terms th =
           let
             val th' = Thm.incr_indexes (idx + 1) (Thm.transfer' ctxt th);
-            val target = Envir.beta_eta_contract (written $ #1 terms $ #2 terms);
+            val target =
+              Envir.beta_eta_contract (written $ #1 terms $ #2 terms);
           in
             (case match_from thy (Thm.concl_of th') target empty_env of
               SOME env => instantiate (instantiation ctxt env) th'
-            | NONE => raise THM ("register_relation: not a theorem of the relation", 0, [th]))
+            | NONE =>
+                raise THM
+                  ("register_relation: not a theorem of the relation", 0, [th]))
           end;
         val refl = about (Var l, Var l) reflexivity;
         val trans = about (Var l, Var r) transitivity;
         val sym = Option.map (about (Var r, Var l)) symmetry;
-        (*the statements of the relation rewritten to the normal form; the conditions stay*)
+        (*the statements of the relation rewritten to the normal form; the
+          conditions stay*)
         fun rewritten eq =
           let
             fun statement_conv ct =
               (case dest_statement thy written (Thm.term_of ct) of
-                SOME (t, u) => apply_eq eq (Thm.cterm_of ctxt t, Thm.cterm_of ctxt u)
+                SOME (t, u) =>
+                  apply_eq eq (Thm.cterm_of ctxt t, Thm.cterm_of ctxt u)
               | NONE => Conv.all_conv ct);
             fun first_and_concl_conv th =
               Conv.implies_conv statement_conv
                 (Conv.concl_conv (Thm.nprems_of th - 1) statement_conv);
           in
-            (Conv.fconv_rule (Conv.concl_conv (Thm.nprems_of refl) statement_conv) refl,
+            (Conv.fconv_rule
+              (Conv.concl_conv (Thm.nprems_of refl) statement_conv) refl,
              Conv.fconv_rule
               (Conv.concl_conv (Thm.nprems_of trans - 2)
                 (Conv.implies_conv statement_conv
                   (Conv.implies_conv statement_conv statement_conv))) trans,
-             Option.map (fn th => Conv.fconv_rule (first_and_concl_conv th) th) sym)
+             Option.map
+              (fn th => Conv.fconv_rule (first_and_concl_conv th) th) sym)
           end;
         fun form pattern (refl, trans, sym) : form =
-          {pattern = pattern, statement = Envir.beta_eta_contract (pattern $ Var l $ Var r),
-           reflexivity = Thm.trim_context refl, transitivity = Thm.trim_context trans,
+          {pattern = pattern,
+           statement = Envir.beta_eta_contract (pattern $ Var l $ Var r),
+           reflexivity = Thm.trim_context refl,
+           transitivity = Thm.trim_context trans,
            symmetry = Option.map Thm.trim_context sym};
         val registration: registration =
          {written = form written (refl, trans, sym),
-          normal = Option.map (fn (pattern, eq) => form pattern (rewritten eq)) normal,
+          normal =
+            Option.map (fn (pattern, eq) => form pattern (rewritten eq)) normal,
           related = (l, r),
           identity = identity_of written (Option.map #1 normal),
           given =
            (Thm.trim_context reflexivity, Thm.trim_context transitivity,
             Option.map Thm.trim_context symmetry)};
-      in Data.put {registry = Item_Net.update registration registry, table = table} context end
+      in
+        Data.put
+          {registry = Item_Net.update registration registry, table = table}
+          context
+      end
   end;
 
-(*the registrations that the net gives, the latest first; of each the written form, then
-  the normal form*)
+(*the registrations that the net gives, the latest first; of each the written
+  form, then the normal form*)
 fun read_registry thy registry prop =
   let
     fun read ({related, ...}: registration) ({pattern, statement, ...}: form) =
@@ -648,24 +740,29 @@ fun read_registry thy registry prop =
       |> Option.map (fn (env, terms) => (instance env pattern, terms));
   in
     Item_Net.retrieve_matching registry prop
-    |> get_first (fn registration => get_first (read registration) (forms_of registration))
+    |> get_first (fn registration =>
+      get_first (read registration) (forms_of registration))
   end;
 
 fun read_statement ctxt prop =
-  read_registry (Proof_Context.theory_of ctxt) (#registry (Data.get (Context.Proof ctxt))) prop;
+  read_registry (Proof_Context.theory_of ctxt)
+    (#registry (Data.get (Context.Proof ctxt))) prop;
 
 local
 
-(*the form that answers: of the latest registration that matches, the written form first*)
+(*the form that answers: of the latest registration that matches, the written
+  form first*)
 fun registered select ctxt maxidx V =
   let
     val thy = Proof_Context.theory_of ctxt;
     val shift = maxidx + 1;
     fun matching (form: form) =
-      match_from thy (Logic.incr_indexes ([], shift) (#pattern form)) V empty_env
+      match_from thy (Logic.incr_indexes ([], shift) (#pattern form)) V
+        empty_env
       |> Option.map (pair form);
   in
-    Item_Net.retrieve_matching (#registry (Data.get (Context.Proof ctxt))) (body_of V)
+    Item_Net.retrieve_matching (#registry (Data.get (Context.Proof ctxt)))
+      (body_of V)
     |> get_first (get_first matching o forms_of)
     |> Option.mapPartial (fn (form, env) =>
       select form
@@ -692,10 +789,12 @@ val lemma =
   let
     val cert = Thm.global_cterm_of (Context.the_global_context ());
     val aT = TFree ("'a", []);
-    val P = Free ("P", aT --> aT --> propT) and x = Free ("x", aT) and y = Free ("y", aT);
+    val P = Free ("P", aT --> aT --> propT)
+    and x = Free ("x", aT) and y = Free ("y", aT);
     val Pxx = cert (P $ x $ x) and eq = cert (Logic.mk_equals (x, y));
   in
-    Thm.equal_elim (Thm.combination (Thm.reflexive (cert (P $ x))) (Thm.assume eq))
+    Thm.equal_elim
+      (Thm.combination (Thm.reflexive (cert (P $ x))) (Thm.assume eq))
       (Thm.assume Pxx)
     |> Thm.implies_intr eq
     |> Thm.implies_intr Pxx
@@ -711,10 +810,14 @@ fun entailment_of_reflexivity cR refl =
     val aT = related_type R;
     val caT = Thm.dest_ctyp0 (Thm.ctyp_of_cterm cR);
     val a =
-      (case subtract (op =) (Term.add_vars R []) (Term.add_vars (Thm.concl_of refl) []) of
+      (case subtract (op =) (Term.add_vars R [])
+          (Term.add_vars (Thm.concl_of refl) []) of
         [a] => a
-      | _ => raise THM ("entailment_of_reflexivity: not a reflexivity theorem", 0, [refl]));
-    val b = (("b", Int.max (Term.maxidx_of_term R, Thm.maxidx_of refl) + 1), aT);
+      | _ =>
+          raise THM ("entailment_of_reflexivity: not a reflexivity theorem",
+            0, [refl]));
+    val b =
+      (("b", Int.max (Term.maxidx_of_term R, Thm.maxidx_of refl) + 1), aT);
     val th =
       Thm.transfer (Thm.theory_of_cterm cR) lemma
       |> Thm.instantiate_beta
@@ -723,12 +826,16 @@ fun entailment_of_reflexivity cR refl =
             [((("P", 0), aT --> aT --> propT), cR),
              ((("x", 0), aT), Thm.var (#1 a, caT)),
              ((("y", 0), aT), Thm.var (#1 b, caT))]);
-    (*the premises of refl in the place of the first premise of th: nothing is unified*)
+    (*the premises of refl in the place of the first premise of th:
+      nothing is unified*)
     val general =
       Thm.bicompose NONE {flatten = false, match = false, incremented = true}
         (false, refl, Thm.nprems_of refl) 1 th
       |> Seq.hd;
-  in fn (ct, cu) => Thm.instantiate (TVars.empty, Vars.make [(a, ct), (b, cu)]) general end;
+  in
+    fn (ct, cu) =>
+      Thm.instantiate (TVars.empty, Vars.make [(a, ct), (b, cu)]) general
+  end;
 
 end;
 
@@ -742,7 +849,8 @@ local
 
 fun enumerate [a] = a
   | enumerate [a, b] = a ^ " and " ^ b
-  | enumerate xs = let val (xs', x) = split_last xs in commas xs' ^ " and " ^ x end;
+  | enumerate xs =
+      let val (xs', x) = split_last xs in commas xs' ^ " and " ^ x end;
 
 val bad = prefix "Bad entailment rule: ";
 
@@ -752,37 +860,47 @@ val no_premise = bad "it has no premise:";
 val not_registered =
   bad "its conclusion is not a statement of a registered relation; \
     \name its relation as in [cong entailment \"\<lambda>x y. \<dots>\"]:";
-fun not_of_relation R = bad ("its conclusion is not a statement of the relation " ^ R ^ ":");
+fun not_of_relation R =
+  bad ("its conclusion is not a statement of the relation " ^ R ^ ":");
 val not_variables =
-  bad "the related terms of its conclusion are not distinct schematic variables:";
+  bad "the related terms of its conclusion are not distinct \
+    \schematic variables:";
 
-fun related_in_conditions [x] = bad ("the related variable " ^ x ^ " occurs in its conditions:")
+fun related_in_conditions [x] =
+      bad ("the related variable " ^ x ^ " occurs in its conditions:")
   | related_in_conditions xs =
-      bad ("the related variables " ^ enumerate xs ^ " occur in its conditions:");
+      bad ("the related variables " ^ enumerate xs ^
+        " occur in its conditions:");
 
 fun undetermined [p] =
       bad ("the variable " ^ p ^
-        " of its conditions occurs in neither of its relations, so it cannot be determined:")
+        " of its conditions occurs in neither of its relations, \
+        \so it cannot be determined:")
   | undetermined ps =
       bad ("the variables " ^ enumerate ps ^
-        " of its conditions occur in neither of its relations, so they cannot be determined:");
+        " of its conditions occur in neither of its relations, \
+        \so they cannot be determined:");
 
 fun variable_heads which R [v] =
-      bad ("its " ^ which ^ " relation " ^ R ^ " has the schematic variable " ^ v ^ " as a head:")
+      bad ("its " ^ which ^ " relation " ^ R ^ " has the schematic variable " ^
+        v ^ " as a head:")
   | variable_heads which R vs =
-      bad ("its " ^ which ^ " relation " ^ R ^ " has the schematic variables " ^ enumerate vs ^
-        " as heads:");
-val variable_heads_both = bad "both of its relations have a schematic variable as a head:";
+      bad ("its " ^ which ^ " relation " ^ R ^ " has the schematic variables " ^
+        enumerate vs ^ " as heads:");
+val variable_heads_both =
+  bad "both of its relations have a schematic variable as a head:";
 
 val concludes_equality =
   bad "its conclusion relation is \<equiv>, which nothing but \<equiv> may entail:";
 
 fun not_pattern which R =
   bad ("its " ^ which ^ " relation " ^ R ^ " is not a higher-order pattern:");
-val not_pattern_both = bad "neither of its relations is a higher-order pattern:";
+val not_pattern_both =
+  bad "neither of its relations is a higher-order pattern:";
 
 val same_relation =
-  bad "its premise relation and its conclusion relation should not be the same:";
+  bad "its premise relation and its conclusion relation should not be \
+    \the same:";
 
 end;
 
@@ -795,7 +913,8 @@ type reading =
  {thm: thm, prem: term, concl: term, conds: term list,
   related: (indexname * typ) * (indexname * typ)};
 
-(*the checks of the two ends and the conditions, in their order; the first failure*)
+(*the checks of the two ends and the conditions, in their order; the
+  first failure*)
 fun check_rule ctxt ({prem, concl, conds, related = (x, y), ...}: reading) =
   let
     val string_of_relation = Syntax.string_of_term ctxt;
@@ -805,35 +924,49 @@ fun check_rule ctxt ({prem, concl, conds, related = (x, y), ...}: reading) =
     fun heads () =
       (case (head_vars prem, head_vars concl) of
         ([], []) => NONE
-      | (vs, []) => SOME (variable_heads "premise" (string_of_relation prem) (map string_of_var vs))
+      | (vs, []) =>
+          SOME (variable_heads "premise" (string_of_relation prem)
+            (map string_of_var vs))
       | ([], vs) =>
-          SOME (variable_heads "conclusion" (string_of_relation concl) (map string_of_var vs))
+          SOME (variable_heads "conclusion" (string_of_relation concl)
+            (map string_of_var vs))
       | _ => SOME variable_heads_both);
-    fun equality () = if is_equality concl then SOME concludes_equality else NONE;
+    fun equality () =
+      if is_equality concl then SOME concludes_equality else NONE;
     fun same () = if prem aconv concl then SOME same_relation else NONE;
     fun patterns () =
       (case (Pattern.pattern prem, Pattern.pattern concl) of
         (true, true) => NONE
       | (false, true) => SOME (not_pattern "premise" (string_of_relation prem))
-      | (true, false) => SOME (not_pattern "conclusion" (string_of_relation concl))
+      | (true, false) =>
+          SOME (not_pattern "conclusion" (string_of_relation concl))
       | (false, false) => SOME not_pattern_both);
     fun related () =
-      (case filter (fn v => exists (Term.exists_subterm (fn t => t aconv Var v)) conds) [x, y] of
+      (case
+          filter
+            (fn v => exists (Term.exists_subterm (fn t => t aconv Var v)) conds)
+            [x, y] of
         [] => NONE
       | vs => SOME (related_in_conditions (map string_of_var vs)));
     fun determined () =
       let
         val vars =
-          subtract (op =) (x :: y :: Term.add_vars prem (Term.add_vars concl []))
+          subtract (op =)
+            (x :: y :: Term.add_vars prem (Term.add_vars concl []))
             (rev (fold Term.add_vars conds []));
         val tvars =
           subtract (op =) (Term.add_tvars prem (Term.add_tvars concl []))
             (rev (fold Term.add_tvars conds []));
       in
         if null vars andalso null tvars then NONE
-        else SOME (undetermined (map string_of_var vars @ map string_of_tvar tvars))
+        else
+          SOME (undetermined
+            (map string_of_var vars @ map string_of_tvar tvars))
       end;
-  in get_first (fn check => check ()) [heads, equality, same, patterns, related, determined] end;
+  in
+    get_first (fn check => check ())
+      [heads, equality, same, patterns, related, determined]
+  end;
 
 (*a theorem as a rule: its last premise and its conclusion state the two ends*)
 fun read_rule ctxt registry opt_relation th : reading result =
@@ -841,7 +974,8 @@ fun read_rule ctxt registry opt_relation th : reading result =
     val thy = Proof_Context.theory_of ctxt;
     val th' =
       (case Thm.prop_of th of
-        Const ("Pure.all", _) $ _ => Thm.forall_elim_vars (Thm.maxidx_of th + 1) th
+        Const ("Pure.all", _) $ _ =>
+          Thm.forall_elim_vars (Thm.maxidx_of th + 1) th
       | _ => th)
       |> beta_eta_rule;
     val prop = Thm.prop_of th';
@@ -857,7 +991,9 @@ fun read_rule ctxt registry opt_relation th : reading result =
             SOME (_, terms) => Ok terms
           | NONE => Bad not_registered)
       | SOME R =>
-          (case match_statement thy (shape_statement (Envir.beta_eta_contract R)) concl of
+          (case
+              match_statement thy (shape_statement (Envir.beta_eta_contract R))
+                concl of
             SOME (_, terms) => Ok terms
           | NONE => Bad (not_of_relation (Syntax.string_of_term ctxt R))));
   in
@@ -872,16 +1008,23 @@ fun read_rule ctxt registry opt_relation th : reading result =
               let
                 val reading: reading =
                  {thm = th', prem = abstract_related (x, y) pred',
-                  concl = abstract_related (x, y) concl, conds = conds, related = (x, y)};
-              in (case check_rule ctxt reading of SOME text => Bad text | NONE => Ok reading) end
+                  concl = abstract_related (x, y) concl, conds = conds,
+                  related = (x, y)};
+              in
+                (case check_rule ctxt reading of
+                  SOME text => Bad text
+                | NONE => Ok reading)
+              end
         | Ok _ => Bad not_variables))
   end;
 
 (*both ends in normal form, the theorem rewritten to them*)
-fun normalise_rule ctxt conv ({thm, prem, concl, conds, related = (x, y)}: reading) : reading =
+fun normalise_rule ctxt conv
+    ({thm, prem, concl, conds, related = (x, y)}: reading) : reading =
   let
     val terms = (Thm.cterm_of ctxt (Var x), Thm.cterm_of ctxt (Var y));
-    val eq_prem = normal_form ctxt conv prem and eq_concl = normal_form ctxt conv concl;
+    val eq_prem = normal_form ctxt conv prem
+    and eq_concl = normal_form ctxt conv concl;
     fun at (SOME eq) = K (apply_eq eq terms)
       | at NONE = Conv.all_conv;
     fun normal R (SOME eq) = Thm.term_of (Thm.rhs_of eq)
@@ -891,15 +1034,21 @@ fun normalise_rule ctxt conv ({thm, prem, concl, conds, related = (x, y)}: readi
       else
         thm
         |> Conv.fconv_rule
-            (Conv.concl_conv (length conds) (Conv.implies_conv (at eq_prem) (at eq_concl)))
+            (Conv.concl_conv (length conds)
+              (Conv.implies_conv (at eq_prem) (at eq_concl)))
         |> beta_eta_rule;
   in
-    {thm = thm', prem = normal prem eq_prem, concl = normal concl eq_concl, conds = conds,
-     related = (x, y)}
+    {thm = thm', prem = normal prem eq_prem, concl = normal concl eq_concl,
+     conds = conds, related = (x, y)}
   end;
 
 
 (* declaration *)
+
+fun reads_as_rule ctxt th =
+  (case read_rule ctxt (#registry (Data.get (Context.Proof ctxt))) NONE th of
+    Ok _ => true
+  | Bad _ => false);
 
 fun declare_rule conv opt_relation th context =
   let
@@ -912,7 +1061,8 @@ fun declare_rule conv opt_relation th context =
     if not (null (declared_as table th)) then context
     else
       (case read_rule ctxt registry opt_relation th of
-        Bad text => if written_by_user context then error (show text) else refused text
+        Bad text =>
+          if written_by_user context then error (show text) else refused text
       | Ok reading =>
           let
             val reading' as {thm, prem, concl, conds, related} =
@@ -923,9 +1073,11 @@ fun declare_rule conv opt_relation th context =
             | NONE =>
                 let
                   val spec: spec =
-                   {written = Thm.trim_context th, rule = Thm.trim_context thm, prem = prem,
-                    concl = concl, conds = conds, hyps = Thm.hyps_of thm, related = related};
-                  val _ = note (fn () => "stored\n" ^ Thm.string_of_thm ctxt thm);
+                   {written = Thm.trim_context th, rule = Thm.trim_context thm,
+                    prem = prem, concl = concl, conds = conds,
+                    hyps = Thm.hyps_of thm, related = related};
+                  val _ =
+                    note (fn () => "stored\n" ^ Thm.string_of_thm ctxt thm);
                 in map_table (store spec) context end)
           end)
   end;
@@ -947,9 +1099,9 @@ fun dest_rules context =
 
 (** The search **)
 
-(* keys of paths: conditional rules, steps, stamps read from the member, member *)
+(* keys of paths: conditional rules, steps, stamps read from S *)
 
-type key = int * int * int list * int;
+type key = int * int * int list;
 
 (*the later stored first*)
 fun stamps_ord ([], []) = EQUAL
@@ -958,44 +1110,47 @@ fun stamps_ord ([], []) = EQUAL
   | stamps_ord (a :: xs, b :: ys) =
       (case int_ord (b, a) of EQUAL => stamps_ord (xs, ys) | ord => ord);
 
-fun cost_ord ((c1, s1, _, _): key, (c2, s2, _, _): key) =
+fun cost_ord ((c1, s1, _): key, (c2, s2, _): key) =
   prod_ord int_ord int_ord ((c1, s1), (c2, s2));
 
-fun key_ord (key1 as (_, _, q1, j1): key, key2 as (_, _, q2, j2): key) =
-  (case cost_ord (key1, key2) of
-    EQUAL => (case stamps_ord (q1, q2) of EQUAL => int_ord (j1, j2) | ord => ord)
-  | ord => ord);
+fun key_ord (key1 as (_, _, q1): key, key2 as (_, _, q2): key) =
+  (case cost_ord (key1, key2) of EQUAL => stamps_ord (q1, q2) | ord => ord);
 
-fun root_key j : key = (0, 0, [], j);
+val root_key: key = (0, 0, []);
 
-(*the key of the path to member j by the rules of the records, read from the member*)
-fun key_of j (records: record list) : key =
-  (length (filter #conditional records), length records, map #stamp records, j);
+(*the key of the path by the rules of the records, read from S*)
+fun key_of (records: record list) : key =
+  (length (filter #conditional records), length records, map #stamp records);
 
-(*the key of a path from the keys of its halves, that of the walk from the members first*)
-fun whole_key ((c1, s1, q1, j): key) ((c2, s2, q2, _): key) : key =
-  (c1 + c2, s1 + s2, q1 @ q2, j);
+(*the key of a path from the keys of its halves, that of the walk from S first*)
+fun whole_key ((c1, s1, q1): key) ((c2, s2, q2): key) : key =
+  (c1 + c2, s1 + s2, q1 @ q2);
 
-fun extend_key forth ((c, s, q, j): key) (record: record) : key =
+fun extend_key forth ((c, s, q): key) (record: record) : key =
   let val c' = if #conditional record then c + 1 else c in
-    if forth then (c', s + 1, #stamp record :: q, j) else (c', s + 1, q @ [#stamp record], j)
+    if forth then (c', s + 1, #stamp record :: q)
+    else (c', s + 1, q @ [#stamp record])
   end;
 
 
 (* steps *)
 
-(*a record as one call uses it: its variables raised above those of the questions*)
-type raised = {record: record, shift: int, prem: term, concl: term, conds: term list};
+(*a record as one search uses it: its variables raised above those of
+  the question*)
+type raised =
+ {record: record, shift: int, prem: term, concl: term, conds: term list};
 
+(*what one search uses; raised: the records it raised, by their stamps*)
 type call =
  {ctxt: Proof.context, table: table, raise_by: int,
-  raised: raised Inttab.table Unsynchronized.ref,
-  note: (unit -> string) -> unit};
+  raised: raised Inttab.table Unsynchronized.ref};
 
 fun raise_record ({raise_by, raised, ...}: call) (record: record) : raised =
-  (*a record whose two ends have entries has no variable at all, since the variables of its
-    conditions are those of its ends: nothing to raise*)
-  if raise_by = 0 orelse (#prem_entry record >= 0 andalso #concl_entry record >= 0) then
+  (*a record whose two ends have entries has no variable at all, since the
+    variables of its conditions are those of its ends: nothing to raise*)
+  if raise_by = 0 orelse
+    (#prem_entry record >= 0 andalso #concl_entry record >= 0)
+  then
     {record = record, shift = 0, prem = #prem record, concl = #concl record,
      conds = #conds record}
   else
@@ -1009,15 +1164,17 @@ fun raise_record ({raise_by, raised, ...}: call) (record: record) : raised =
             concl = incr (#concl record), conds = map incr (#conds record)};
         in raised := Inttab.update (#stamp record, rule) (! raised); rule end);
 
-(*the far end of a step: settled (with its entry or ~1), or with variables of the record*)
+(*the far end of a step: settled (with its entry or ~1), or with variables of
+  the record*)
 datatype far = Settled of term * int | Unsettled of term;
 
 type step = raised * env * far;
 
-(*the steps from a settled relation: back along the rules that conclude it, or forth along
-  the rules that it is the premise of; a record that is not accepted is not matched*)
-fun app_steps (call as {ctxt, table, raise_by, ...}: call) forth (X, entry: entry option)
-    accept (act: step -> unit) =
+(*the steps from a settled relation: back along the rules that conclude it, or
+  forth along the rules that it is the premise of; a record that is not accepted
+  is not matched*)
+fun app_steps (call as {ctxt, table, raise_by, ...}: call) forth
+    (X, entry: entry option) accept (act: step -> unit) =
   let
     val thy = Proof_Context.theory_of ctxt;
     val {var_prems, var_concls, ...} = rep_table table;
@@ -1029,8 +1186,10 @@ fun app_steps (call as {ctxt, table, raise_by, ...}: call) forth (X, entry: entr
       in
         if id >= 0 then Settled (Y, id)
         else
-          let val Y' = instance env Y
-          in if Term.maxidx_of_term Y' >= raise_by then Unsettled Y' else Settled (Y', ~1) end
+          let val Y' = instance env Y in
+            if Term.maxidx_of_term Y' >= raise_by then Unsettled Y'
+            else Settled (Y', ~1)
+          end
       end;
     fun at_entry record =
       if accept record then
@@ -1040,7 +1199,9 @@ fun app_steps (call as {ctxt, table, raise_by, ...}: call) forth (X, entry: entr
     fun by_match record =
       if accept record then
         let val rule = raise_record call record in
-          (case match_from thy (if forth then #prem rule else #concl rule) X empty_env of
+          (case
+              match_from thy (if forth then #prem rule else #concl rule) X
+                empty_env of
             SOME env => act (rule, env, result rule env)
           | NONE => ())
         end
@@ -1048,7 +1209,8 @@ fun app_steps (call as {ctxt, table, raise_by, ...}: call) forth (X, entry: entr
     val net = if forth then var_prems else var_concls;
   in
     (case entry of
-      SOME {leaving, entering, ...} => List.app at_entry (if forth then leaving else entering)
+      SOME {leaving, entering, ...} =>
+        List.app at_entry (if forth then leaving else entering)
     | NONE => ());
     if Item_Net.is_empty net then ()
     else List.app by_match (Item_Net.retrieve_matching net (body_of X))
@@ -1071,9 +1233,11 @@ fun steps_back call S =
 
 (* one search *)
 
-(*a way to a settled relation: the step that reached it and the relation it was made from*)
+(*a way to a settled relation: the step that reached it and the relation it was
+  made from*)
 type way = {rule: raised, env: env, source: int};
-type unsettled = {rule: raised, env: env, source: int, key: key, relation: term};
+type unsettled =
+ {rule: raised, env: env, source: int, key: key, relation: term};
 
 datatype item = Walk of int | Compare of int | Compare_Unsettled of unsettled;
 
@@ -1097,61 +1261,82 @@ type kind_state =
 type kinds = {walked: kind_state, compared: kind_state};
 
 fun new_kind_state () : kind_state =
-  {key = Unsynchronized.ref NONE, ways = Unsynchronized.ref [], taken = Unsynchronized.ref false};
-fun new_kinds () : kinds = {walked = new_kind_state (), compared = new_kind_state ()};
+  {key = Unsynchronized.ref NONE, ways = Unsynchronized.ref [],
+   taken = Unsynchronized.ref false};
+fun new_kinds () : kinds =
+  {walked = new_kind_state (), compared = new_kind_state ()};
 fun kind_state_of ({walked, ...}: kinds) Walked_On = walked
   | kind_state_of ({compared, ...}: kinds) Compared_Only = compared;
 
-type node = {relation: term, size: size, entry: entry option, from_members: kinds, from_T: kinds};
+type node =
+ {relation: term, size: size, entry: entry option, from_S: kinds,
+  from_T: kinds};
 
 type walk =
- {forth: bool,                                        (*the walk from T*)
+ {forth: bool,
+    (*the walk from T*)
   queue: Agenda.T Unsynchronized.ref,
-  count: int Unsynchronized.ref,                      (*items taken*)
-  least_compared: key option Unsynchronized.ref,      (*of its results compared only or unsettled*)
-  settled: int list Unsynchronized.ref,               (*the settled relations taken*)
-  settled_net: int Net.net option Unsynchronized.ref, (*by their bodies, made when needed*)
-  unsettled_net: unsettled Net.net Unsynchronized.ref};  (*the unsettled results taken*)
+  count: int Unsynchronized.ref,
+    (*items taken*)
+  least_compared: key option Unsynchronized.ref,
+    (*of its results compared only or unsettled*)
+  settled: int list Unsynchronized.ref,
+    (*the settled relations taken*)
+  settled_net: int Net.net option Unsynchronized.ref,
+    (*by their bodies, made when needed*)
+  unsettled_net: unsettled Net.net Unsynchronized.ref
+    (*the unsettled results taken*)};
 
 type found_edge = {rule: raised, env: env};
-type found = {key: key, edges: found_edge list};      (*edges from the member*)
+type found = {key: key, edges: found_edge list};   (*edges from S*)
 
-fun found_of j (edges: found_edge list) : found =
-  {key = key_of j (map (#record o #rule) edges), edges = edges};
+fun found_of (edges: found_edge list) : found =
+  {key = key_of (map (#record o #rule) edges), edges = edges};
 
-fun found_ord (found1: found, found2: found) = key_ord (#key found1, #key found2);
+fun found_ord (found1: found, found2: found) =
+  key_ord (#key found1, #key found2);
 
 datatype arrival =
-  One_Edge of found                         (*found by the lookup at the members*)
-| Same of {node: int, from_members: kind, from_T: kind}
+  One_Edge of found   (*found by the lookup at S*)
+| Same of {node: int, from_S: kind, from_T: kind}
     (*one settled relation, taken by both walks, in the kind named for each*)
 | Unsettled_Back of unsettled * int * kind * env
-    (*an unsettled result of the walk from the members, a settled relation of the walk from
-      T in the kind named*)
-| Unsettled_Forth of unsettled * int * kind * env;
-    (*an unsettled result of the walk from T, a settled relation of the walk from the
-      members in the kind named*)
+    (*an unsettled result of the walk from S, a settled relation of the walk
+      from T in the kind named*)
+| Unsettled_Forth of unsettled * int * kind * env
+    (*an unsettled result of the walk from T, a settled relation of the walk
+      from S in the kind named*);
 
-(*First: the least path; Within (c, s): every path with at most c conditional rules and at
-  most s steps*)
+(*First: the least path; Within (c, s): every path with at most c conditional
+  rules and at most s steps*)
 datatype mode = First | Within of int * int;
 
-fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T : found list =
+fun maxidx_of_question T S = Term.maxidx_term T (Term.maxidx_of_term S);
+
+fun search ctxt mode T S : found list =
   let
+    val table = #table (Data.get (Context.Proof ctxt));
+    val note = tracer ctxt;
+    val call: call =
+     {ctxt = ctxt, table = table, raise_by = maxidx_of_question T S + 1,
+      raised = Unsynchronized.ref Inttab.empty};
     val thy = Proof_Context.theory_of ctxt;
     val {ids, entries, next_entry, ...} = rep_table table;
     val show = Syntax.string_of_term ctxt;
 
-    (* the relations met: those with an entry by its number, the others numbered after them *)
+    (* the relations met *)
 
+    (*a relation met that has an entry has the entry's number; the others are
+      numbered after them*)
     val nodes = Unsynchronized.ref (Inttab.empty: node Inttab.table);
     val others = Unsynchronized.ref (Termtab.empty: int Termtab.table);
     val next = Unsynchronized.ref next_entry;
     fun node i = the (Inttab.lookup (! nodes) i);
     fun new_node i R size entry =
       nodes := Inttab.update (i,
-        {relation = R, size = size, entry = entry, from_members = new_kinds (),
-         from_T = new_kinds ()}) (! nodes);
+        {relation = R, size = size, entry = entry, from_S = new_kinds (),
+         from_T = new_kinds ()})
+        (! nodes);
     fun node_of_entry i =
       (if Inttab.defined (! nodes) i then ()
        else
@@ -1176,28 +1361,35 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
     (* the two walks *)
 
     fun new_walk forth : walk =
-     {forth = forth, queue = Unsynchronized.ref Agenda.empty, count = Unsynchronized.ref 0,
-      least_compared = Unsynchronized.ref NONE, settled = Unsynchronized.ref [],
-      settled_net = Unsynchronized.ref NONE, unsettled_net = Unsynchronized.ref Net.empty};
+     {forth = forth, queue = Unsynchronized.ref Agenda.empty,
+      count = Unsynchronized.ref 0, least_compared = Unsynchronized.ref NONE,
+      settled = Unsynchronized.ref [], settled_net = Unsynchronized.ref NONE,
+      unsettled_net = Unsynchronized.ref Net.empty};
     val walk_S = new_walk false;
     val walk_T = new_walk true;
     fun other (A: walk) = if #forth A then walk_S else walk_T;
-    fun kinds_in (A: walk) i = if #forth A then #from_T (node i) else #from_members (node i);
-    fun name (A: walk) = if #forth A then "from T" else "from the members";
+    fun kinds_in (A: walk) i =
+      if #forth A then #from_T (node i) else #from_S (node i);
+    fun name (A: walk) = if #forth A then "from T" else "from S";
 
     val serial = Unsynchronized.ref 0;
     fun push (A: walk) key item =
-      (serial := ! serial + 1; #queue A := Agenda.insert ((key, ! serial), item) (! (#queue A)));
+      (serial := ! serial + 1;
+       #queue A := Agenda.insert ((key, ! serial), item) (! (#queue A)));
     fun top (A: walk) =
-      if Agenda.is_empty (! (#queue A)) then NONE else SOME (#1 (#1 (Agenda.min (! (#queue A)))));
+      if Agenda.is_empty (! (#queue A)) then NONE
+      else SOME (#1 (#1 (Agenda.min (! (#queue A)))));
 
     (* arrivals *)
 
     val best = Unsynchronized.ref (NONE: key option);
     val arrivals = Unsynchronized.ref ([]: arrival list);
-    fun useless (key as (c, s, _, _): key) =
+    fun useless (key as (c, s, _): key) =
       (case mode of
-        First => (case ! best of NONE => false | SOME key' => key_ord (key, key') <> LESS)
+        First =>
+          (case ! best of
+            NONE => false
+          | SOME key' => key_ord (key, key') <> LESS)
       | Within (c0, s0) => c > c0 orelse s > s0);
     (*only for keys that are not useless*)
     fun arrive key arrival =
@@ -1206,7 +1398,8 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
         First => (best := SOME key; arrivals := [arrival])
       | Within _ => arrivals := arrival :: ! arrivals);
 
-    fun path_key (A: walk) key key' = if #forth A then whole_key key' key else whole_key key key';
+    fun path_key (A: walk) key key' =
+      if #forth A then whole_key key' key else whole_key key key';
     fun unsettled_pattern (A: walk) ({rule, ...}: unsettled) =
       if #forth A then #concl rule else #prem rule;
     fun taken_keys (A: walk) i =
@@ -1221,27 +1414,34 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
       | NONE =>
           let
             val net =
-              fold (fn i => Net.insert_term (K false) (body_of (#relation (node i)), i))
+              fold (fn i =>
+                Net.insert_term (K false) (body_of (#relation (node i)), i))
                 (! (#settled A)) Net.empty;
           in #settled_net A := SOME net; net end);
 
-    (*a settled relation is taken by walk A, in one of its two kinds: it is compared with
-      what the other walk has taken*)
+    (*a settled relation is taken by walk A, in one of its two kinds: it is
+      compared with what the other walk has taken*)
     fun take_settled (A: walk) i key kind =
       let
         val B = other A;
         val X = #relation (node i);
-        val first_time = not (! (#taken (kind_state_of (kinds_in A i) (other_kind kind))));
+        val first_time =
+          not (! (#taken (kind_state_of (kinds_in A i) (other_kind kind))));
         val _ = #count A := ! (#count A) + 1;
         val _ =
           note (fn () =>
-            name A ^ ": " ^ (case kind of Walked_On => "walks on " | Compared_Only => "compares ") ^
+            name A ^ ": " ^
+            (case kind of
+              Walked_On => "walks on "
+            | Compared_Only => "compares ") ^
             show X ^ " " ^ @{make_string} key);
         val _ =
           if first_time then
            (#settled A := i :: ! (#settled A);
             (case ! (#settled_net A) of
-              SOME net => #settled_net A := SOME (Net.insert_term (K false) (body_of X, i) net)
+              SOME net =>
+                #settled_net A :=
+                  SOME (Net.insert_term (K false) (body_of X, i) net)
             | NONE => ()))
           else ();
         val _ =
@@ -1251,15 +1451,18 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
               else
                 arrive key''
                   (Same
-                    (if #forth A then {node = i, from_members = kind', from_T = kind}
-                     else {node = i, from_members = kind, from_T = kind'}))
+                    (if #forth A then {node = i, from_S = kind', from_T = kind}
+                     else {node = i, from_S = kind, from_T = kind'}))
             end);
         val _ =
-          Net.match_term (! (#unsettled_net B)) (body_of X) |> List.app (fn result: unsettled =>
+          Net.match_term (! (#unsettled_net B)) (body_of X)
+          |> List.app (fn result: unsettled =>
             let val key'' = path_key A key (#key result) in
               if useless key'' then ()
               else
-                (case match_from thy (unsettled_pattern B result) X (#env result) of
+                (case
+                    match_from thy (unsettled_pattern B result) X
+                      (#env result) of
                   SOME env =>
                     arrive key''
                       (if #forth A then Unsettled_Back (result, i, kind, env)
@@ -1268,34 +1471,40 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
             end);
       in () end;
 
-    (*an unsettled result is taken by walk A: it is compared with the settled relations
-      that the other walk has taken*)
+    (*an unsettled result is taken by walk A: it is compared with the settled
+      relations that the other walk has taken*)
     fun take_unsettled (A: walk) (result: unsettled) =
       let
         val B = other A;
         val _ = #count A := ! (#count A) + 1;
         val _ =
-          note (fn () => name A ^ ": compares the unsettled " ^ show (#relation result) ^ " " ^
-            @{make_string} (#key result));
+          note (fn () =>
+            name A ^ ": compares the unsettled " ^ show (#relation result) ^
+            " " ^ @{make_string} (#key result));
         val _ =
           #unsettled_net A :=
-            Net.insert_term (K false) (body_of (#relation result), result) (! (#unsettled_net A));
+            Net.insert_term (K false) (body_of (#relation result), result)
+              (! (#unsettled_net A));
       in
-        Net.unify_term (settled_net_of B) (body_of (#relation result)) |> List.app (fn i =>
-          (case filter_out (fn (_, key') => useless (path_key A (#key result) key'))
-              (taken_keys B i) of
+        Net.unify_term (settled_net_of B) (body_of (#relation result))
+        |> List.app (fn i =>
+          (case
+              filter_out
+                (fn (_, key') => useless (path_key A (#key result) key'))
+                (taken_keys B i) of
             [] => ()
           | kinds =>
               (case
-                  match_from thy (unsettled_pattern A result) (#relation (node i))
-                    (#env result) of
+                  match_from thy (unsettled_pattern A result)
+                    (#relation (node i)) (#env result) of
                 SOME env =>
                   kinds |> List.app (fn (kind', key') =>
                     let val key'' = path_key A (#key result) key' in
                       if useless key'' then ()
                       else
                         arrive key''
-                          (if #forth A then Unsettled_Forth (result, i, kind', env)
+                          (if #forth A
+                           then Unsettled_Forth (result, i, kind', env)
                            else Unsettled_Back (result, i, kind', env))
                     end)
               | NONE => ())))
@@ -1304,7 +1513,9 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
     fun note_compared (A: walk) key =
       (case ! (#least_compared A) of
         NONE => #least_compared A := SOME key
-      | SOME key' => if key_ord (key, key') = LESS then #least_compared A := SOME key else ());
+      | SOME key' =>
+          if key_ord (key, key') = LESS then #least_compared A := SOME key
+          else ());
 
     (*walk A reaches a settled relation by a step*)
     fun reach (A: walk) kind i key (way: way) =
@@ -1312,7 +1523,8 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
       else
         let
           val {key = key_ref, ways, ...} = kind_state_of (kinds_in A i) kind;
-          val item = (case kind of Walked_On => Walk i | Compared_Only => Compare i);
+          val item =
+            (case kind of Walked_On => Walk i | Compared_Only => Compare i);
           fun put () = (key_ref := SOME key; ways := [way]; push A key item);
         in
           (case kind of Walked_On => () | Compared_Only => note_compared A key);
@@ -1326,7 +1538,8 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
                     LESS => put ()
                   | EQUAL =>
                      (ways := ! ways @ [way];
-                      if key_ord (key, key') = LESS then (key_ref := SOME key; push A key item)
+                      if key_ord (key, key') = LESS
+                      then (key_ref := SOME key; push A key item)
                       else ())
                   | GREATER => ())))
         end;
@@ -1335,8 +1548,10 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
       (case far of
         Settled Y =>
           let val y = node_of Y in
-            reach A (if larger (#size (node y), size) then Compared_Only else Walked_On) y key
-              {rule = rule, env = env, source = i}
+            reach A
+              (if larger (#size (node y), size) then Compared_Only
+               else Walked_On)
+              y key {rule = rule, env = env, source = i}
           end
       | Unsettled Y =>
          (note_compared A key;
@@ -1352,47 +1567,54 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
             arrive_at A i size (extend_key (#forth A) key (#record rule)) step)
       end;
 
-    (*the steps back from a member were made by the lookup at the members*)
-    fun expand_member j i (steps: step list) =
-      steps |> List.app (fn step as (rule, _, _) =>
-        let val key = extend_key false (root_key j) (#record rule)
-        in if useless key then () else arrive_at walk_S i (#size (node i)) key step end);
+    (* the lookup at S: its steps back, every path of one edge *)
 
-    fun root (A: walk) i key =
-      let val {key = key_ref, taken, ...} = #walked (kinds_in A i) in
-        if ! taken then ()
-        else (key_ref := SOME key; taken := true; take_settled A i key Walked_On)
-      end;
+    val S_steps = steps_back call S;
 
-    (* the lookup at the members: every path of one edge *)
-
-    fun one_edge j ((rule, env, far): step) =
+    fun one_edge ((rule, env, far): step) =
       (case far of
-        Settled (Y, _) => if Y aconv T then SOME (found_of j [{rule = rule, env = env}]) else NONE
+        Settled (Y, _) =>
+          if Y aconv T then SOME (found_of [{rule = rule, env = env}]) else NONE
       | Unsettled _ =>
           (case match_from thy (#prem rule) T env of
-            SOME env' => SOME (found_of j [{rule = rule, env = env'}])
+            SOME env' => SOME (found_of [{rule = rule, env = env'}])
           | NONE => NONE));
     fun one_edges () =
       let
-        val paths =
-          flat (map_index (fn (j, steps) => map_filter (one_edge j) steps) member_steps)
-          |> sort found_ord;
+        val paths = sort found_ord (map_filter one_edge S_steps);
         val _ =
           note (fn () =>
-            "the lookup at the members: " ^
+            "the lookup at S: " ^
             (case paths of
               [] => "no path of one rule"
-            | _ => "paths of one rule " ^ commas (map (@{make_string} o #key) paths)));
+            | _ =>
+                "paths of one rule " ^
+                commas (map (@{make_string} o #key) paths)));
       in paths end;
+
+    (*the steps back from S were made by the lookup at S*)
+    fun expand_S i =
+      S_steps |> List.app (fn step as (rule, _, _) =>
+        let val key = extend_key false root_key (#record rule) in
+          if useless key then ()
+          else arrive_at walk_S i (#size (node i)) key step
+        end);
+
+    fun root (A: walk) i =
+      let val {key = key_ref, taken, ...} = #walked (kinds_in A i) in
+        key_ref := SOME root_key; taken := true;
+        take_settled A i root_key Walked_On
+      end;
 
     (* stopping *)
 
     fun beyond NONE = true
       | beyond (SOME key) =
-          (case ! best of NONE => false | SOME key' => key_ord (key, key') <> LESS);
-    (*nothing better than the best arrival is left in the walk, and none of its steps better
-      than that gave a result compared only or unsettled*)
+          (case ! best of
+            NONE => false
+          | SOME key' => key_ord (key, key') <> LESS);
+    (*nothing better than the best arrival is left in the walk, and none of its
+      steps better than that gave a result compared only or unsettled*)
     fun exhausted (A: walk) =
       (case ! best of
         NONE => is_none (top A) andalso is_none (! (#least_compared A))
@@ -1402,17 +1624,20 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
       (case mode of
         First =>
           exhausted walk_S orelse exhausted walk_T orelse
-          (is_some (! best) andalso beyond (top walk_S) andalso beyond (top walk_T))
+          (is_some (! best) andalso beyond (top walk_S) andalso
+            beyond (top walk_T))
       | Within _ => false);
 
-    (*the walk that has taken fewer items goes on, the walk from the members first*)
+    (*the walk that has taken fewer items goes on, the walk from S first*)
     fun pick () =
       (case (top walk_S, top walk_T) of
         (NONE, NONE) => NONE
       | (SOME _, NONE) => SOME walk_S
       | (NONE, SOME _) => SOME walk_T
       | (SOME _, SOME _) =>
-          SOME (if ! (#count walk_S) <= ! (#count walk_T) then walk_S else walk_T));
+          SOME
+            (if ! (#count walk_S) <= ! (#count walk_T) then walk_S
+             else walk_T));
     fun take_next (A: walk) =
       let
         val (((key, _), item), queue) = Agenda.min_elem (! (#queue A));
@@ -1424,11 +1649,14 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
             Walk i =>
               let val {taken, ...} = #walked (kinds_in A i) in
                 if ! taken then ()
-                else (taken := true; take_settled A i key Walked_On; expand A i key)
+                else
+                 (taken := true; take_settled A i key Walked_On;
+                  expand A i key)
               end
           | Compare i =>
               let val {taken, ...} = #compared (kinds_in A i) in
-                if ! taken then () else (taken := true; take_settled A i key Compared_Only)
+                if ! taken then ()
+                else (taken := true; take_settled A i key Compared_Only)
               end
           | Compare_Unsettled result => take_unsettled A result)
       end;
@@ -1438,46 +1666,42 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
 
     fun walk_both () =
       let
-        val member_nodes = map node_of_term members;
-        val _ = map_index (fn (j, i) => root walk_S i (root_key j)) member_nodes;
+        val s = node_of_term S;
         val t = node_of_term T;
-        val _ = root walk_T t (root_key 0);
-        val _ =
-          map_index (fn (j, (i, steps)) => expand_member j i steps)
-            (member_nodes ~~ member_steps);
-        val _ = expand walk_T t (root_key 0);
-      in loop () end;
+      in
+        root walk_S s; root walk_T t;
+        expand_S s; expand walk_T t root_key;
+        loop ()
+      end;
 
     (* the paths of the arrivals *)
 
-    (*A kind without a way belongs to a root: a root is taken walked on with the key
-      (0, 0, [], j), below that of every step, so reach never gives that kind a way; the
-      member of a root is read from that key.  The source of a way was walked on.*)
-    fun ways_of kinds kind i = ! (#ways (kind_state_of (kinds i) kind));
-    fun back_half kind i : (found_edge list * int) list =
-      (case ways_of (#from_members o node) kind i of
-        [] => [([], #4 (the (! (#key (#walked (#from_members (node i)))))))]
-      | ways =>
-          ways |> maps (fn {rule, env, source} =>
-            back_half Walked_On source
-            |> map (fn (edges, j) => (edges @ [{rule = rule, env = env}], j))));
-    fun forth_half kind i : found_edge list list =
-      (case ways_of (#from_T o node) kind i of
+    (*the halves that walk A took from its root to i in the kind given, their
+      edges in order from S.  A kind without a way belongs to a root: a root is
+      taken walked on with the key (0, 0, []), below that of every step, so
+      reach never gives that kind a way.  The source of a way was walked on.*)
+    fun half (A: walk) kind i : found_edge list list =
+      (case ! (#ways (kind_state_of (kinds_in A i) kind)) of
         [] => [[]]
       | ways =>
           ways |> maps (fn {rule, env, source} =>
-            map (fn edges => {rule = rule, env = env} :: edges) (forth_half Walked_On source)));
+            let val edge = {rule = rule, env = env} in
+              half A Walked_On source
+              |> map (fn edges =>
+                if #forth A then edge :: edges else edges @ [edge])
+            end));
     fun join_halves backs own forths =
-      map_product (fn (edges, j) => fn edges' => found_of j (edges @ own @ edges')) backs forths;
+      map_product (fn edges => fn edges' => found_of (edges @ own @ edges'))
+        backs forths;
     fun paths_of (One_Edge found) = [found]
-      | paths_of (Same {node, from_members, from_T}) =
-          join_halves (back_half from_members node) [] (forth_half from_T node)
+      | paths_of (Same {node, from_S, from_T}) =
+          join_halves (half walk_S from_S node) [] (half walk_T from_T node)
       | paths_of (Unsettled_Back (result, i, kind, env)) =
-          join_halves (back_half Walked_On (#source result)) [{rule = #rule result, env = env}]
-            (forth_half kind i)
+          join_halves (half walk_S Walked_On (#source result))
+            [{rule = #rule result, env = env}] (half walk_T kind i)
       | paths_of (Unsettled_Forth (result, i, kind, env)) =
-          join_halves (back_half kind i) [{rule = #rule result, env = env}]
-            (forth_half Walked_On (#source result));
+          join_halves (half walk_S kind i) [{rule = #rule result, env = env}]
+            (half walk_T Walked_On (#source result));
     fun paths () =
       maps paths_of (! arrivals)
       |> sort found_ord
@@ -1486,48 +1710,56 @@ fun search (call as {ctxt, table, note, ...}: call) member_steps mode members T 
     (case mode of
       First =>
         let val direct = one_edges () in
-          (case find_first (fn {key = (c, _, _, _), ...} => c = 0) direct of
+          (case find_first (fn {key = (c, _, _), ...} => c = 0) direct of
             SOME found => [found]
           | NONE =>
-             ((case direct of found :: _ => arrive (#key found) (One_Edge found) | [] => ());
+             ((case direct of
+                found :: _ => arrive (#key found) (One_Edge found)
+              | [] => ());
               walk_both ();
               take 1 (paths ())))
         end
-    | Within (c0, 1) => filter (fn {key = (c, _, _, _), ...} => c = c0) (one_edges ())
+    | Within (c0, 1) =>
+        filter (fn {key = (c, _, _), ...} => c = c0) (one_edges ())
     | Within (c0, s0) =>
        (walk_both ();
-        filter (fn {key = (c, s, _, _), ...} => c = c0 andalso s = s0) (paths ())))
+        filter (fn {key = (c, s, _), ...} => c = c0 andalso s = s0) (paths ())))
   end;
 
 
-(* a call: the questions that the cache does not answer, searched together *)
+(* kept paths *)
 
-fun new_call ctxt table raise_by note : call =
-  {ctxt = ctxt, table = table, raise_by = raise_by, raised = Unsynchronized.ref Inttab.empty,
-   note = note};
-
-(*from a path found to the path kept: every edge's final match becomes an instantiation on
-  the record's own variables*)
-fun keep_path ({key = (_, _, _, member), edges}: found) : path =
+(*from a path found to the path kept: every edge's final match becomes an
+  instantiation on the record's own variables*)
+fun keep_path ({edges, ...}: found) : path =
   let
-    fun keep ({rule = {record, shift, ...}, env = (tyenv, tenv)}: found_edge) : edge =
+    fun keep ({rule = {record, shift, ...}, env = (tyenv, tenv)}: found_edge)
+        : edge =
       let
         fun typ T = Envir.subst_type tyenv (Logic.incr_tvar shift T);
         val instT =
-          Term.add_tvars (Thm.prop_of (#rule record)) [] |> map_filter (fn v as ((a, i), _) =>
-            Option.map (fn (_, T) => (v, T)) (Vartab.lookup tyenv (a, i + shift)));
+          Term.add_tvars (Thm.prop_of (#rule record)) []
+          |> map_filter (fn v as ((a, i), _) =>
+            Option.map (fn (_, T) => (v, T))
+              (Vartab.lookup tyenv (a, i + shift)));
         val inst =
           Term.add_vars (#prem record) (Term.add_vars (#concl record) [])
           |> map_filter (fn ((x, i), T) =>
-            Option.map (fn (_, t) => (((x, i), typ T), t)) (Vartab.lookup tenv (x, i + shift)));
+            Option.map (fn (_, t) => (((x, i), typ T), t))
+              (Vartab.lookup tenv (x, i + shift)));
         val ((x, xT), (y, yT)) = #related record;
-      in {record = record, instT = instT, inst = inst, related = ((x, typ xT), (y, typ yT))} end;
+      in
+        {record = record, instT = instT, inst = inst,
+         related = ((x, typ xT), (y, typ yT))}
+      end;
     val conditions =
-      maps (fn {rule, env}: found_edge => map (instance env) (#conds rule)) edges;
+      maps (fn {rule, env}: found_edge => map (instance env) (#conds rule))
+        edges;
     val hyps =
-      fold (fn {rule, ...}: found_edge => union (op aconv) (#hyps (#record rule))) edges [];
+      fold (fn {rule, ...}: found_edge =>
+        union (op aconv) (#hyps (#record rule))) edges [];
   in
-   {member = member, edges = map keep edges, conditions = conditions, hyps = hyps,
+   {edges = map keep edges, conditions = conditions, hyps = hyps,
     general = Unsynchronized.ref NONE}
   end;
 
@@ -1547,16 +1779,19 @@ fun general_theorem ctxt idx far (edges: edge list) =
       Thm.transfer' ctxt (#rule record)
       |> instantiate
           (TVars.make (map (apsnd (Thm.ctyp_of ctxt)) instT),
-           Vars.make ((x', cx) :: (y', cy) :: map (apsnd (Thm.cterm_of ctxt)) inst));
-    (*the premises of the edge in the place of the last premise: nothing is unified, so the
-      result is in normal form as the edges are*)
+           Vars.make
+            ((x', cx) :: (y', cy) :: map (apsnd (Thm.cterm_of ctxt)) inst));
+    (*the premises of the edge in the place of the last premise: nothing is
+      unified, so the result is in normal form as the edges are*)
     fun compose edge th =
       Thm.bicompose NONE {flatten = false, match = false, incremented = true}
         (false, edge, Thm.nprems_of edge) (Thm.nprems_of th) th
       |> Seq.hd;
   in
     (case map edge_thm edges of
-      [] => Thm.trivial (Thm.cterm_of ctxt (Envir.beta_eta_contract (far $ Var x $ Var y)))
+      [] =>
+        Thm.trivial
+          (Thm.cterm_of ctxt (Envir.beta_eta_contract (far $ Var x $ Var y)))
     | th :: ths => fold compose ths th)
   end;
 
@@ -1565,7 +1800,8 @@ fun at_terms idx far general (ct, cu) =
   let val (x, y) = pair_at idx (related_type far)
   in Thm.instantiate (TVars.empty, Vars.make [(x, ct), (y, cu)]) general end;
 
-(*the kept general theorem where its theory is contained in that of the context*)
+(*the kept general theorem where its theory is contained in that of
+  the context*)
 fun kept_theorem ctxt idx far ({edges, general, ...}: path) =
   let
     val thy = Proof_Context.theory_of ctxt;
@@ -1575,7 +1811,8 @@ fun kept_theorem ctxt idx far ({edges, general, ...}: path) =
   in
     (case ! general of
       SOME th =>
-        if Context.subthy_id (Thm.theory_id th, Context.theory_id thy) then Thm.transfer thy th
+        if Context.subthy_id (Thm.theory_id th, Context.theory_id thy)
+        then Thm.transfer thy th
         else make ()
     | NONE => make ())
   end;
@@ -1585,115 +1822,86 @@ fun kept_theorem ctxt idx far ({edges, general, ...}: path) =
 (** Questions **)
 
 type entailment =
- {member: int, conditions: term list, hyps: term list, thm: cterm * cterm -> thm};
+ {conditions: term list, hyps: term list, thm: cterm * cterm -> thm};
 
 datatype answer =
   No_Rule
 | Entails of {first: entailment, ties: unit -> entailment list};
 
-fun maxidx_of_question members T = fold Term.maxidx_term (T :: members) ~1;
-
-(*what the engine knows of a question: the identity with a member, or the answer of the search*)
-datatype decided = Identity of int | Decided of cached;
-
-fun decide ctxt members Ts : decided list =
+(*the answer to T and S that differ: from the cache, else searched and
+  kept in it*)
+fun cached_answer ctxt T S : cached =
   let
-    val thy = Proof_Context.theory_of ctxt;
     val table = #table (Data.get (Context.Proof ctxt));
     val {declared, cache, ...} = rep_table table;
-    val algebra = Sign.classes_of thy;
+    val key = ((T, S), Sign.classes_of (Proof_Context.theory_of ctxt));
     val note = tracer ctxt;
     val show = Syntax.string_of_term ctxt;
-    fun show_question T = show T ^ "  <=  " ^ commas (map show members);
-    fun count n what = string_of_int n ^ " " ^ what ^ (if n = 1 then "" else "s");
-    fun note_answer T how cached =
+    fun question () = show T ^ "  <=  " ^ show S;
+    fun count n what =
+      string_of_int n ^ " " ^ what ^ (if n = 1 then "" else "s");
+    fun note_answer how cached =
       note (fn () =>
-        show_question T ^ ": " ^
+        question () ^ ": " ^
         (case cached of
           No_Path => "no rule"
         | Paths {first, ...} =>
-            "member " ^ string_of_int (#member first) ^ " by " ^
-            count (length (#edges first)) "rule" ^ ", " ^
+            "by " ^ count (length (#edges first)) "rule" ^ ", " ^
             count (length (#conditions first)) "condition") ^ how);
-
-    fun known T =
-      (case find_index (fn S => S aconv T) members of
-        ~1 =>
-          if Item_Net.is_empty declared then SOME (Decided No_Path)
-          else
-            (case Answers.lookup cache ((members, T), algebra) of
-              SOME cached =>
-               (note_answer T "; answered from the cache" cached; SOME (Decided cached))
-            | NONE => NONE)
-      | j => SOME (Identity j));
-
-    val distinct_Ts = distinct (op aconv) Ts;
-    val known_Ts = map (fn T => (T, known T)) distinct_Ts;
-    val missed = map_filter (fn (T, NONE) => SOME T | _ => NONE) known_Ts;
-    val searched =
-      if null missed then []
-      else
-        let
-          val maxidxs = map (maxidx_of_question members) missed;
-          val raise_by = fold Integer.max maxidxs ~1 + 1;
-          val call = new_call ctxt table raise_by note;
-          val member_steps = map (steps_back call) members;
-          val answers =
-            map2 (fn T => fn maxidx =>
-              (note (fn () => "search " ^ show_question T);
-               (T,
-                (case search call member_steps First members T of
-                  [] => No_Path
-                | found :: _ =>
-                    Paths {maxidx = maxidx, first = keep_path found,
-                      ties = Unsynchronized.ref NONE})))) missed maxidxs;
-          val _ =
-            Answers.insert cache
-              (map (fn (T, cached) => (((members, T), algebra), cached)) answers);
-          val _ = List.app (fn (T, cached) => note_answer T "; kept in the cache" cached) answers;
-        in answers end;
-    fun decided T =
-      (case AList.lookup (op aconv) known_Ts T of
-        SOME (SOME known) => known
-      | _ => Decided (the (AList.lookup (op aconv) searched T)));
-  in map decided Ts end;
+  in
+    if Item_Net.is_empty declared then No_Path
+    else
+      (case Answers.lookup cache key of
+        SOME cached => (note_answer "; answered from the cache" cached; cached)
+      | NONE =>
+          let
+            val maxidx = maxidx_of_question T S;
+            val _ = note (fn () => "search " ^ question ());
+            val cached =
+              (case search ctxt First T S of
+                [] => No_Path
+              | found :: _ =>
+                  Paths {maxidx = maxidx, first = keep_path found,
+                    ties = Unsynchronized.ref NONE});
+            val _ = Answers.insert cache [(key, cached)];
+            val _ = note_answer "; kept in the cache" cached;
+          in cached end)
+  end;
 
 (*the paths of the same cost as the first, searched when first asked for*)
-fun ties_of ctxt members T maxidx (first: path) ties =
+fun ties_of ctxt T S (first: path) ties =
   (case ! ties of
     SOME paths => paths
   | NONE =>
       let
-        val table = #table (Data.get (Context.Proof ctxt));
-        val raise_by = maxidx + 1;
-        val call = new_call ctxt table raise_by (tracer ctxt);
-        val first_key as (c, s, _, _) = key_of (#member first) (map #record (#edges first));
+        val first_key as (c, s, _) = key_of (map #record (#edges first));
         val paths =
-          search call (map (steps_back call) members) (Within (c, s)) members T
+          search ctxt (Within (c, s)) T S
           |> filter_out (fn {key, ...} => key_ord (key, first_key) = EQUAL)
           |> map keep_path;
       in ties := SOME paths; paths end);
 
 fun entailment_of ctxt idx far (path: path) : entailment =
-  {member = #member path, conditions = #conditions path, hyps = #hyps path,
+  {conditions = #conditions path, hyps = #hyps path,
    thm = fn terms => at_terms idx far (kept_theorem ctxt idx far path) terms};
 
-fun hand_back ctxt members T (Identity j) =
-      Entails
-       {first =
-         {member = j, conditions = [], hyps = [],
-          thm = fn terms =>
-            let val idx = maxidx_of_question members T + 1
-            in at_terms idx T (general_theorem ctxt idx T []) terms end},
-        ties = fn () => []}
-  | hand_back _ _ _ (Decided No_Path) = No_Rule
-  | hand_back ctxt members T (Decided (Paths {maxidx, first, ties})) =
-      Entails
-       {first = entailment_of ctxt (maxidx + 1) T first,
-        ties = fn () =>
-          map (entailment_of ctxt (maxidx + 1) T) (ties_of ctxt members T maxidx first ties)};
-
-fun entailed ctxt members Ts =
-  map2 (hand_back ctxt members) Ts (decide ctxt members Ts);
+fun entailed ctxt T S =
+  if T aconv S then
+    Entails
+     {first =
+       {conditions = [], hyps = [],
+        thm = fn terms =>
+          let val idx = maxidx_of_question T S + 1
+          in at_terms idx T (general_theorem ctxt idx T []) terms end},
+      ties = fn () => []}
+  else
+    (case cached_answer ctxt T S of
+      No_Path => No_Rule
+    | Paths {maxidx, first, ties} =>
+        Entails
+         {first = entailment_of ctxt (maxidx + 1) T first,
+          ties = fn () =>
+            map (entailment_of ctxt (maxidx + 1) T)
+              (ties_of ctxt T S first ties)});
 
 end;

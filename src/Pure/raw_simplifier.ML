@@ -2497,9 +2497,9 @@ fun engine_paths (run: run) ctxt A' B' =
   if no_path run A' B' then NONE
   else
    (tick run Simp_Stats.Engine_Questions;
-    (case Cong_Entailment.entailed ctxt [B'] [A'] of
-      [Cong_Entailment.Entails e] => SOME e
-    | _ => (note_no_path run A' B'; NONE)));
+    (case Cong_Entailment.entailed ctxt A' B' of
+      Cong_Entailment.Entails e => SOME e
+    | Cong_Entailment.No_Rule => (note_no_path run A' B'; NONE)));
 
 (*the first n premises of th, each proved by prove*)
 fun discharge_by prove n th =
