@@ -2467,10 +2467,10 @@ fun generate_by (env: env) detect number at_free coerce bs parent =
       | gen' _ coerce _ (t as Free (x, T)) st = (at_free coerce x; (t, T, st))
       | gen' _ _ _ (t as Var (_, T)) st = (t, T, st)
       | gen' bs _ _ (t as Bound i) st =
-          (t, nth bs i handle General.Subscript =>
+          (t, #2 (nth bs i) handle General.Subscript =>
             error ("Loose bound variable: B." ^ string_of_int i), st)
       | gen' bs coerce parent (Abs (x, S, b)) st =
-          let val (b', B, st') = gen (S :: bs) coerce parent b st
+          let val (b', B, st') = gen ((x, S) :: bs) coerce parent b st
           in (Abs (x, S, b'), S --> B, st') end
       | gen' bs coerce parent (t as c $ u) st =
           (case dest_constraint t of
@@ -2485,7 +2485,8 @@ fun generate_by (env: env) detect number at_free coerce bs parent =
                     else
                       (*the binder rule*)
                       let
-                        val (b', B, st1) = gen (S :: bs) coerce parent b (unify_eq env (S, A1) st);
+                        val (b', B, st1) =
+                          gen ((x, S) :: bs) coerce parent b (unify_eq env (S, A1) st);
                         val (b'', st2) =
                           if is_open_param env A2 then (b', unify_eq env (B, A2) st1)
                           else expect coerce (B, A2) b' st1;
@@ -2626,7 +2627,7 @@ fun decide_node (env: env) i t (st: state) : state * applied =
     fold again (map (rpair t) others @ at_once)
       (st4,
        {decided = [i], found = found,
-        types = result :: argTs @ (if Term.is_open t then binders else []) @ olds,
+        types = result :: argTs @ (if Term.is_open t then map #2 binders else []) @ olds,
         variables = variables})
   end;
 

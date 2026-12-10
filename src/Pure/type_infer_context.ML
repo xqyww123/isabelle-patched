@@ -19,6 +19,8 @@ sig
     ((unit -> string) -> typ Vartab.table -> (string * typ) list -> term -> typ -> term -> typ ->
       typ Vartab.table * int) ->
     term -> typ Vartab.table * int -> typ * (typ Vartab.table * int)
+  val err_appl: Proof.context -> (unit -> string) -> typ Vartab.table -> (string * typ) list ->
+    term -> typ -> term -> typ -> 'a
   val infer_types: Proof.context -> term list -> term list
   val infer_types_finished: Proof.context -> term list -> term list
 end;
@@ -283,30 +285,30 @@ fun walk ctxt conflict =
   in inf [] end;
 
 
+(* errors *)
+
+fun prep_output ctxt tye bs ts Ts =
+  let
+    val (Ts_bTs', ts') = Type_Infer.finish ctxt tye (Ts @ map snd bs, ts);
+    val (Ts', Ts'') = chop (length Ts) Ts_bTs';
+    fun prep t =
+      let val xs =
+        rev (Syntax_Trans.variant_bounds ctxt t (rev (map (Name.clean o fst) bs ~~ Ts'')))
+      in Term.subst_bounds (map Syntax_Trans.mark_bound_abs xs, t) end;
+  in (map prep ts', Ts') end;
+
+fun unif_failed msg =
+  "Type unification failed" ^ (if msg = "" then "" else ": " ^ msg) ^ "\n\n";
+
+(*the error at the application of t to u under the binders bs*)
+fun err_appl ctxt msg tye bs t T u U =
+  let val ([t', u'], [T', U']) = prep_output ctxt tye bs [t, u] [T, U]
+  in error (unif_failed (msg ()) ^ Type.appl_error ctxt t' T' u' U' ^ "\n") end;
+
+
 (* infer *)
 
-fun infer ctxt =
-  let
-    (* errors *)
-
-    fun prep_output tye bs ts Ts =
-      let
-        val (Ts_bTs', ts') = Type_Infer.finish ctxt tye (Ts @ map snd bs, ts);
-        val (Ts', Ts'') = chop (length Ts) Ts_bTs';
-        fun prep t =
-          let val xs =
-            rev (Syntax_Trans.variant_bounds ctxt t (rev (map (Name.clean o fst) bs ~~ Ts'')))
-          in Term.subst_bounds (map Syntax_Trans.mark_bound_abs xs, t) end;
-      in (map prep ts', Ts') end;
-
-    fun unif_failed msg =
-      "Type unification failed" ^ (if msg = "" then "" else ": " ^ msg) ^ "\n\n";
-
-    fun err_appl msg tye bs t T u U =
-      let val ([t', u'], [T', U']) = prep_output tye bs [t, u] [T, U]
-      in error (unif_failed (msg ()) ^ Type.appl_error ctxt t' T' u' U' ^ "\n") end;
-
-  in walk ctxt err_appl end;
+fun infer ctxt = walk ctxt (err_appl ctxt);
 
 
 (* main interfaces *)

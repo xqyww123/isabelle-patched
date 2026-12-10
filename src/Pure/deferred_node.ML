@@ -48,7 +48,8 @@ sig
     memo: memo_entry list Unsynchronized.ref, counts: counts}
   type node_entry =
    {kind: string, head: term, spine: term, args: term list, argTs: typ list, headT: typ,
-    doms: typ list, result: typ, binders: typ list, parent: int list option, coerce: bool}
+    doms: typ list, result: typ, binders: (string * typ) list, parent: int list option,
+    coerce: bool}
   type stamp = typ * (typ * typ) list
   datatype node_status = Open of stamp option * bool | Done of term * term
   type nodes = (node_entry * node_status) Nodetab.table
@@ -220,7 +221,7 @@ type node_entry =
   headT: typ,  (*T*)
   doms: typ list,  (*the types its operands are expected at*)
   result: typ,
-  binders: typ list,  (*the types of the binders in scope, innermost first*)
+  binders: (string * typ) list,  (*the binders in scope, innermost first*)
   parent: int list option,  (*the nearest node that contains it in its arguments*)
   coerce: bool};  (*coercions are permitted where it stands*)
 
@@ -804,9 +805,9 @@ fun infer_nodes
     val waiting = Unsynchronized.ref (Vartab.empty: Nodetab.set Vartab.table);
     (*the nodes to look at: entered, marked, or a parameter they wait on bound*)
     val due = Unsynchronized.ref Nodetab.empty;
-    (*while a decided application is walked, nothing is looked at: its nodes have their arguments
-      only after the walk*)
-    val walking_decision = Unsynchronized.ref 0;
+    (*the node whose decided application is walked; meanwhile nothing is looked at: its nodes have
+      their arguments only after the walk*)
+    val deciding = Unsynchronized.ref (NONE: int list option);
     val _ = audit_start ctxt (if reporting then "stage 0" else "attempt") (fn () => ! nodes);
     fun tye () = #1 (! tye_idx);
     fun fresh S () =
@@ -820,15 +821,16 @@ fun infer_nodes
         val (x, (tables', idx')) = f (! tables, idx);
       in tables := tables'; tye_idx := (tye, idx'); x end;
     fun head v = is_some (node_of ctxt kinds v);
-    (*a parameter that the unification binds occurs in T or U as they read before it*)
-    fun unify (T, U) =
+    (*conflict: the action at a failure, given its text and the substitution reached; a parameter
+      that the unification binds occurs in T or U as they read before it*)
+    fun unify_by conflict (T, U) =
       let
         val candidates =
           if Vartab.is_empty (! waiting) then []
           else Term.add_tvarsT (norm_typ (tye ()) (T --> U)) [];
       in
         Unsynchronized.change tye_idx (Type_Infer_Context.unify ctxt (K true) (T, U))
-          handle Type_Infer_Context.NO_UNIFIER (msg, _) => clash 0 msg;
+          handle Type_Infer_Context.NO_UNIFIER (msg, tye) => conflict msg tye;
         candidates |> List.app (fn (xi, _) =>
           (case Vartab.lookup (! waiting) xi of
             SOME ids =>
@@ -838,7 +840,30 @@ fun infer_nodes
               else ()
           | NONE => ()))
       end;
+    val unify = unify_by (fn msg => fn _ => clash 0 msg);
     fun node_at i = the (Nodetab.lookup (! nodes) i);
+    (*t under the binders bs in the user's text: a node as written, and an argument of the node
+      whose decided application is walked as written in its place*)
+    fun user_text bs t =
+      let
+        fun write u =
+          the_single
+            (write_batch_by true (! nodes) no_markers (K true) (K (curry Term.list_comb)) [u]);
+      in
+        (case ! deciding of
+          NONE => write t
+        | SOME i =>
+            let val ({args, binders, ...}, _) = node_at i
+            in subst_args_below (length bs - length binders) i (map write args) (write t) end)
+      end;
+    (*t, of type T, applied to u, of type U, under the binders bs, with result V: at stage 0 a
+      conflict is reported as plain type inference reports it*)
+    fun unify_appl bs (t, T) (u, U) V =
+      unify_by (fn msg => fn tye =>
+          if reporting then
+            Type_Infer_Context.err_appl ctxt msg tye bs (user_text bs t) T (user_text bs u) U
+          else clash 0 msg)
+        (U --> V, T);
     fun set_status i status =
       Unsynchronized.change nodes (Nodetab.map_entry i (apsnd (K status)));
 
@@ -853,14 +878,14 @@ fun infer_nodes
             val (t', eqs, _, _) = on_tables (read_decided ctxt head (length binders) t);
             val _ = List.app unify eqs;
             val (number, numbered) = numbering i;
-            val _ = walking_decision := ! walking_decision + 1;
+            val _ = deciding := SOME i;
             val (app, U) =
               walk number (check_permission i coerce) true coerce binders (SOME i)
                 (Term.betapplys (t', map_index (arg_placeholder i) argTs));
             val found = numbered ();
             val _ = Unsynchronized.change nodes (place_arguments i found);
             val _ = set_status i (Done (t, app));
-            val _ = walking_decision := ! walking_decision - 1;
+            val _ = deciding := NONE;
             val _ = unify (U, result);
             val (marked, nodes') = mark_parent (count node_looks) i (! nodes);
             val _ = nodes := nodes';
@@ -902,7 +927,7 @@ fun infer_nodes
 
     (*the nodes looked at, least number first; each is examined when it is due again (11.4)*)
     and settle () =
-      if ! walking_decision > 0 then ()
+      if is_some (! deciding) then ()
       else
         (case Nodetab.min (! due) of
           NONE => ()
@@ -923,10 +948,10 @@ fun infer_nodes
           | Free (x, T) => (at_free coerce x; (t, T))
           | Var (_, T) => (t, T)
           | Bound i =>
-              (t, nth bs i handle General.Subscript =>
+              (t, #2 (nth bs i) handle General.Subscript =>
                 error ("Loose bound variable: B." ^ string_of_int i))
           | Abs (x, T, b) =>
-              let val (b', U) = walk number at_free detect coerce (T :: bs) parent b
+              let val (b', U) = walk number at_free detect coerce ((x, T) :: bs) parent b
               in (Abs (x, T, b'), T --> U) end
           | f $ u =>
               let
@@ -934,7 +959,7 @@ fun infer_nodes
                 val (u', U) =
                   walk number at_free detect (coerce_arg coerce f) bs parent u;
                 val (V, ()) = fresh [] ();
-              in unify (U --> V, T); settle (); (f' $ u', V) end))
+              in unify_appl bs (f', T) (u', U) V; settle (); (f' $ u', V) end))
     (*inside the arguments of a node its own permission holds (11.4)*)
     and walk_node number at_free coerce bs parent kind h args =
       let
@@ -944,7 +969,11 @@ fun infer_nodes
           let
             val (a', A) = walk number at_free true coerce bs (SOME i) a;
             val (V, ()) = fresh [] ();
-          in unify (A --> V, F); settle (); (a' :: args', A :: argTs, V) end;
+          in
+            unify_appl bs (Term.list_comb (h', rev args'), F) (a', A) V;
+            settle ();
+            (a' :: args', A :: argTs, V)
+          end;
         val (args', argTs, R) = fold arg args ([], [], T);
         val entry =
           {kind = kind, head = strip_head h, spine = Term.list_comb (h', rev args'),
