@@ -1028,14 +1028,14 @@ fun transitivity_props R =
     fun st a b = Envir.beta_norm (R $ a $ b);
   in (st x y, st y z, st x z) end;
 
-(*the latest of the rules that has premises, in this order but at any places, which with its
-  conclusion match props and concl: its instance, and the places of these premises; its other
-  premises are conditions*)
-fun fitting_rule ctxt rules (props, concl) =
+(*the instances of the rules that have premises, in this order but at any places, which with
+  their conclusion match props and concl, the latest rule first, each with the places of these
+  premises; the other premises are conditions*)
+fun fitting_rules ctxt rules (props, concl) =
   let
     val target = Logic.mk_conjunction_list (props @ [concl]);
     val ctarget = Thm.cterm_of ctxt target;
-    fun instance th0 =
+    fun instances th0 =
       let
         val th = Thm.incr_indexes (Term.maxidx_of_term target + 1) (Thm.transfer' ctxt th0);
         val prems = Thm.prems_of th;
@@ -1049,25 +1049,28 @@ fun fitting_rule ctxt rules (props, concl) =
             try Thm.match (Thm.cterm_of ctxt pattern, ctarget)
             |> Option.map (fn insts => (Thm.instantiate_beta insts th, js))
           end;
-      in get_first fits (places (length props) 0) end;
-  in get_first instance rules end;
+      in Seq.map_filter fits (Seq.of_list (places (length props) 0)) end;
+  in Seq.maps instances (Seq.of_list rules) end;
 
-(*a rule declared [trans] as a transitivity rule of R, and the places of R x y and R y z*)
-fun transitivity_of ctxt R =
+(*the rules declared [trans] as transitivity rules of R, each with the places of R x y and
+  R y z*)
+fun transitivity_rules ctxt R =
   let val (xy, yz, xz) = transitivity_props R
-  in fitting_rule ctxt (Calculation.get_trans_rules ctxt) ([xy, yz], xz) end;
+  in fitting_rules ctxt (Calculation.get_trans_rules ctxt) ([xy, yz], xz) end;
 
-(*R x y \<Longrightarrow> conds \<Longrightarrow> R y x, from a rule declared [sym]*)
+(*R x y \<Longrightarrow> conds \<Longrightarrow> R y x, from the latest fitting rule declared [sym]*)
 fun symmetry_of ctxt R =
   let val (xy, (x, y)) = statement R in
-    fitting_rule ctxt (Calculation.get_sym_rules ctxt) ([xy], Envir.beta_norm (R $ y $ x))
-    |> Option.map (fn (sym, js) => Drule.rearrange_prems js sym)
+    fitting_rules ctxt (Calculation.get_sym_rules ctxt) ([xy], Envir.beta_norm (R $ y $ x))
+    |> Seq.pull
+    |> Option.map (fn ((sym, js), _) => Drule.rearrange_prems js sym)
   end;
 
 (*the checks of a relation to be registered, each with its complete text; then its
-  transitivity rule as conds \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z, and its symmetry rule if there is
-  one, whose conditions are not checked.  The conditions of the reflexivity theorem and the
-  transitivity rule are not checked against the slot, whose items may come later*)
+  transitivity rule as conds \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z, the latest fitting one whose
+  conditions pass, and its symmetry rule if there is one, whose conditions are not checked.
+  The conditions of the reflexivity theorem and the transitivity rule are not checked against
+  the slot, whose items may come later*)
 fun check_registration ctxt R thm =
   let
     val pr = Lazy.lazy (fn () => rule_printer ctxt thm);
@@ -1086,6 +1089,9 @@ fun check_registration ctxt R thm =
           |> Option.map (fn v =>
               let val pr' = rule_pr () in with_thm pr' rule (outside_relation pr' v R) end))
         conds;
+    fun trans_outside (trans, js) =
+      outside (fn () => rule_printer ctxt trans) trans
+        (fold nth_drop (rev js) (Thm.prems_of trans));
   in
     (case relation_refusal ctxt pr R of
       SOME text => Bad text
@@ -1093,24 +1099,25 @@ fun check_registration ctxt R thm =
         (case registered_converse of
           SOME S => Bad (converse_of_registered (p ()) R S)
         | NONE =>
-            (case transitivity_of ctxt R of
-              NONE =>
-                let
-                  val (xy, yz, xz) = transitivity_props R;
-                  val statement = Logic.list_implies ([xy, yz], xz);
-                in Bad (no_transitivity (printer ctxt [statement]) R statement) end
-            | SOME (trans, js) =>
-                (case outside p thm (Thm.prems_of thm) of
-                  SOME text => Bad text
-                | NONE =>
-                    (case
-                      outside (fn () => rule_printer ctxt trans) trans
-                        (fold nth_drop (rev js) (Thm.prems_of trans)) of
-                      SOME text => Bad text
-                    | NONE =>
-                        Good
-                         (Thm.permute_prems 0 2 (Drule.rearrange_prems js trans),
-                          symmetry_of ctxt R))))))
+            let val fitting = transitivity_rules ctxt R in
+              (case Seq.pull fitting of
+                NONE =>
+                  let
+                    val (xy, yz, xz) = transitivity_props R;
+                    val statement = Logic.list_implies ([xy, yz], xz);
+                  in Bad (no_transitivity (printer ctxt [statement]) R statement) end
+              | SOME (latest, _) =>
+                  (case outside p thm (Thm.prems_of thm) of
+                    SOME text => Bad text
+                  | NONE =>
+                      (case Seq.pull (Seq.filter (is_none o trans_outside) fitting) of
+                        SOME ((trans, js), _) =>
+                          Good
+                           (Thm.permute_prems 0 2 (Drule.rearrange_prems js trans),
+                            symmetry_of ctxt R)
+                      | NONE => (*no fitting rule passes: the text for the latest*)
+                          Bad (the (trans_outside latest)))))
+            end))
   end;
 
 (*the relation with the engine, the reflexivity theorem a simp rule, the relation solvers*)

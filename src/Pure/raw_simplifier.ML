@@ -959,15 +959,19 @@ fun concl_is_eq thm =
   | _ => false);
 
 (*extended_cong: conds \<Longrightarrow> U l r  turned round by the symmetry rule of U:
-  conds \<Longrightarrow> C \<Longrightarrow> U r l,  C the conditions of that rule; NONE: U has no symmetry rule.  The
-  rule is instantiated by matching its first premise: nothing is unified*)
+  conds \<Longrightarrow> C \<Longrightarrow> U r l,  C the conditions of that rule; NONE: U has no symmetry rule, or its
+  first premise does not match the conclusion in beta-eta normal form, as the engine stores the
+  rule.  The rule is instantiated by that match: nothing is unified*)
 fun turn_round ctxt U thm =
   Cong_Entailment.symmetry ctxt (Thm.maxidx_of thm) U
-  |> Option.map (fn sym =>
-      Thm.instantiate (Thm.match (Thm.cprem_of sym 1, Thm.cconcl_of thm)) sym
-      |> Thm.bicompose (SOME ctxt) {flatten = false, match = false, incremented = true}
-          (false, thm, Thm.nprems_of thm) 1
-      |> Seq.hd);
+  |> Option.mapPartial (fn sym =>
+      try Thm.match
+        (Thm.cprem_of sym 1, Thm.cterm_of ctxt (Envir.beta_eta_contract (Thm.concl_of thm)))
+      |> Option.map (fn insts =>
+          Thm.instantiate_beta insts sym
+          |> Thm.bicompose (SOME ctxt) {flatten = false, match = false, incremented = true}
+              (false, thm, Thm.nprems_of thm) 1
+          |> Seq.hd));
 
 (*extended_cong: the rules of a relation U from  conds \<Longrightarrow> U l r.  Without a registered
   relation reading it, today's error.  No rule when r has variables that l, conds and U lack,
