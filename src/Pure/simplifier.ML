@@ -1269,7 +1269,14 @@ fun check_registration ctxt R thm =
             end))
   end;
 
-(*the relation with the engine, the reflexivity theorem a simp rule, the relation solvers*)
+(*a statement of R with all the arguments of its head variables: it matches the statements of R
+  in every form of R's parameters*)
+fun head_pattern ctxt R =
+  let val (head, args) = Term.strip_comb (Object_Logic.drop_judgment ctxt (#1 (statement R)))
+  in Term.list_comb (head, map_index (fn (i, t) => Var (("x", i), Term.fastype_of t)) args) end;
+
+(*the relation with the engine, the reflexivity theorem a simp rule, the rules of the statements
+  declared [simp] before, the relation solvers*)
 fun register_relation R th0 context =
   let
     val ctxt = Context.proof_of context;
@@ -1286,6 +1293,7 @@ fun register_relation R th0 context =
             |> Context_Position.set_visible false
             |> add_simp th0
             |> Context_Position.restore_visible ctxt'
+            |> add_statement_rules (head_pattern ctxt' R)
             |> add_unsafe_solver relation_unsafe_solver
             |> add_safe_solver relation_safe_solver))
   end;

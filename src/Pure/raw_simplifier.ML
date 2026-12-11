@@ -115,6 +115,8 @@ sig
   val default_mk_sym: Proof.context -> thm -> thm option
   val set_mksym: (Proof.context -> thm -> thm option) -> Proof.context -> Proof.context
   val set_mkeqTrue: (Proof.context -> thm -> thm option) -> Proof.context -> Proof.context
+  (*extended_cong: the inverse of mk_eq_True, from P \<equiv> True to P*)
+  val set_dest_eq_True: (Proof.context -> thm -> thm option) -> Proof.context -> Proof.context
   val set_term_ord: term ord -> Proof.context -> Proof.context
   val set_reorient: (Proof.context -> term list -> term -> term -> bool) ->
     Proof.context -> Proof.context
@@ -127,6 +129,9 @@ sig
   (*extended_cong: flip_simps on a statement of a relation that has no symmetry rule: the
     relation, the statement*)
   exception NO_SYMMETRY of term * thm
+  (*extended_cong: at the registration of a relation whose statements match the pattern t, the
+    rules that the statements declared before it give now*)
+  val add_statement_rules: term -> Proof.context -> Proof.context
   val mk_cong: Proof.context -> thm -> thm
   val set_mkcong: (Proof.context -> thm -> thm) -> Proof.context -> Proof.context
   val add_eqcong: thm -> Proof.context -> Proof.context
@@ -564,6 +569,7 @@ fun merge_condition_solvers (solvers1, []) = solvers1
       mk_cong: prepare congruence rules;
       mk_sym: turn \<equiv> around;
       mk_eq_True: turn P into P \<equiv> True;
+      dest_eq_True: turn P \<equiv> True into P (extended_cong);
     term_ord: for ordered rewriting;
     condition_solvers: the slot for conditions of extended cong rules (extended_cong);*)
 
@@ -581,6 +587,7 @@ datatype simpset =
       mk_cong: Proof.context -> thm -> thm,
       mk_sym: Proof.context -> thm -> thm option,
       mk_eq_True: Proof.context -> thm -> thm option,
+      dest_eq_True: Proof.context -> thm -> thm option,
       reorient: Proof.context -> term list -> term -> term -> bool},
     term_ord: term ord,
     subgoal_tac: Proof.context -> int -> tactic,
@@ -613,9 +620,9 @@ fun map_ss2 f {congs, ext_congs, procs, mk_rews, term_ord, subgoal_tac, loop_tac
 
 fun make_simpset (args1, args2) = Simpset (make_ss1 args1, make_ss2 args2);
 
-fun map_mk_handlers f {mk, mk_handlers, mk_cong, mk_sym, mk_eq_True, reorient} =
+fun map_mk_handlers f {mk, mk_handlers, mk_cong, mk_sym, mk_eq_True, dest_eq_True, reorient} =
   {mk = mk, mk_handlers = f mk_handlers, mk_cong = mk_cong, mk_sym = mk_sym,
-    mk_eq_True = mk_eq_True, reorient = reorient};
+    mk_eq_True = mk_eq_True, dest_eq_True = dest_eq_True, reorient = reorient};
 
 (*the rules of \<equiv> (extended_cong: not the rules of relations)*)
 fun dest_simps (Simpset ({rules, ...}, _)) =
@@ -682,6 +689,7 @@ val empty_ss =
       mk_cong = K I,
       mk_sym = default_mk_sym,
       mk_eq_True = K (K NONE),
+      dest_eq_True = K (K NONE),
       reorient = default_reorient}
     Term_Ord.term_ord (K (K no_tac)) ([], []) (Congtab.empty, []) [];
 
@@ -1189,6 +1197,26 @@ fun flip_simps thms = del_simps_quiet thms #> add_flipped_simps thms;
 
 fun flip_simp thm = flip_simps [thm];
 
+(*each rule P \<equiv> True whose P matches t, turned back into the statement P by dest_eq_True,
+  gives the rules of its relation, as a declaration of P now would; duplicates quietly.  The
+  variables indexed from 0, as in a declared fact, so that simp del finds the rules*)
+fun add_statement_rules t ctxt =
+  let
+    val Simpset ({rules, ...}, {mk_rews = {dest_eq_True, ...}, ...}) = simpset_of ctxt;
+    fun statement ({thm, name, relation = NONE, ...}: rrule) =
+          dest_eq_True ctxt (Thm.transfer' ctxt thm)
+          |> Option.map Drule.zero_var_indexes
+          |> Option.mapPartial (fn th =>
+              if states_relation ctxt (Thm.concl_of th) then SOME (th, name) else NONE)
+      | statement _ = NONE;
+  in
+    ctxt
+    |> Context_Position.set_visible false
+    |> fold (fn st => fn ctxt' => fold insert_rrule (mk_rrule ctxt' st) ctxt')
+        (map_filter statement (Net.unify_term rules t))
+    |> Context_Position.restore_visible ctxt
+  end;
+
 (*
 This code checks if the symetric version of a rule is already in the simpset.
 However, the variable names in the two versions of the rule may differ.
@@ -1395,13 +1423,13 @@ fun map_mk_rews' f =
     (congs, procs, f mk_rews, term_ord, subgoal_tac, loop_tacs, solvers));
 
 fun map_mk_rews f =
-  map_mk_rews' (fn {mk, mk_handlers, mk_cong, mk_sym, mk_eq_True, reorient} =>
+  map_mk_rews' (fn {mk, mk_handlers, mk_cong, mk_sym, mk_eq_True, dest_eq_True, reorient} =>
     let
       val (mk', mk_cong', mk_sym', mk_eq_True', reorient') =
         f (mk, mk_cong, mk_sym, mk_eq_True, reorient);
     in
       {mk = mk', mk_handlers = mk_handlers, mk_cong = mk_cong', mk_sym = mk_sym',
-        mk_eq_True = mk_eq_True', reorient = reorient'}
+        mk_eq_True = mk_eq_True', dest_eq_True = dest_eq_True, reorient = reorient'}
     end);
 
 fun remove_mk_handlers_named name =
@@ -1451,6 +1479,11 @@ fun set_mkeqTrue mk_eq_True = map_mk_rews (fn (mk, mk_cong, mk_sym, _, reorient)
 
 fun set_reorient reorient = map_mk_rews (fn (mk, mk_cong, mk_sym, mk_eq_True, _) =>
   (mk, mk_cong, mk_sym, mk_eq_True, reorient));
+
+fun set_dest_eq_True dest_eq_True =
+  map_mk_rews' (fn {mk, mk_handlers, mk_cong, mk_sym, mk_eq_True, reorient, ...} =>
+    {mk = mk, mk_handlers = mk_handlers, mk_cong = mk_cong, mk_sym = mk_sym,
+      mk_eq_True = mk_eq_True, dest_eq_True = dest_eq_True, reorient = reorient});
 
 end;
 
