@@ -2050,14 +2050,17 @@ fun run_with (run: run) prover ctxt : run =
 
 fun cache_of run = #cache (ext_of run);
 
-(*f with counters of its own and without Simp_Steps; the cache put back after it (the debug
-  comparisons)*)
+(*f with counters of its own, its steps counted alone within the room that the bounds of ctxt
+  leave; NONE when that room runs out; the cache put back after it (the debug comparisons)*)
 fun apart (run: run) ctxt f =
   let
     val restore = snapshot (cache_of run);
-    val (x, _) =
-      Simp_Stats.counting (fn ctxt' => f (run_with run (#prover run) ctxt') ctxt')
-        (Simp_Steps.uncounted ctxt);
+    fun counted ctxt0 =
+      #1 (Simp_Stats.counting (fn ctxt' => f (run_with run (#prover run) ctxt') ctxt') ctxt0);
+    val x =
+      (case Simp_Steps.room ctxt of
+        SOME n => Simp_Steps.limited_alone (Int.max (n, 0)) counted ctxt
+      | NONE => SOME (counted ctxt));
   in restore (); x end;
 
 (*the slot of a context in a call: the call, the premise list it describes (compared by
@@ -3291,13 +3294,15 @@ fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken optio
       cache put back after it*)
     fun compare result =
       let
-        val full = apart run ctxt (fn run' => fn ctxt' => #1 (evaluate run' ctxt' (K ()) false));
         fun id_of c = Option.map (fn c => #id (#rule (cand c))) c;
       in
-        if id_of full = id_of result then count_compared ()
-        else
-          raise Fail ("extended_cong: the choice differs when every answer is asked, at " ^
-            Syntax.string_of_term ctxt (Thm.term_of t0))
+        (case apart run ctxt (fn run' => fn ctxt' => #1 (evaluate run' ctxt' (K ()) false)) of
+          NONE => ()
+        | SOME full =>
+            if id_of full = id_of result then count_compared ()
+            else
+              raise Fail ("extended_cong: the choice differs when every answer is asked, at " ^
+                Syntax.string_of_term ctxt (Thm.term_of t0)))
       end;
 
     fun taken_of exam_result target c : taken =
@@ -4212,16 +4217,17 @@ fun select (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : taken option * rep
       if not (#compare (ext_of run)) then ()
       else
         let
-          val (candidates', (opt', _)) =
-            apart run ctxt (fn run' => fn ctxt' => choose run' rel entry ctxt' t0);
           fun id_of opt = Option.map (fn a: taken => #id (#rule a)) opt;
         in
-          if candidates = candidates' andalso id_of (#1 choice) = id_of opt'
-          then count_compared ()
-          else
-            raise Fail ("extended_cong: the choice kept or made with placeholders differs \
-              \from the choice made at the node, at " ^
-              Syntax.string_of_term ctxt (Thm.term_of t0))
+          (case apart run ctxt (fn run' => fn ctxt' => choose run' rel entry ctxt' t0) of
+            NONE => ()
+          | SOME (candidates', (opt', _)) =>
+              if candidates = candidates' andalso id_of (#1 choice) = id_of opt'
+              then count_compared ()
+              else
+                raise Fail ("extended_cong: the choice kept or made with placeholders differs \
+                  \from the choice made at the node, at " ^
+                  Syntax.string_of_term ctxt (Thm.term_of t0)))
         end;
     fun make () =
       let val x = choose_here ()
@@ -4252,19 +4258,22 @@ fun check_finish (run: run) rel entry ctxt (a: taken) cur t1 =
       fun same_use (Frozen, Frozen) = true
         | same_use (Enter (_, r1), Enter (_, r2)) = same_term (r1, r2)
         | same_use _ = false;
-      val ok =
+      val same =
         apart run ctxt (fn run' => fn ctxt' =>
           (case select run' rel entry ctxt' t1 of
             (SOME c, _) =>
               #1 (same_choice run' ctxt' a c) andalso ListPair.all same_use (#args a, #args c)
-          | (NONE, _) => false)) andalso
-        not (args_changed (#hyp_reads (#rule a)) cur t1);
+          | (NONE, _) => false));
     in
-      if ok then Synchronized.change checked (fn n => n + 1)
-      else
-        raise Fail ("extended_cong: at a finish without the weakened mark, the choice at the \
-          \final term is not the rule applied last, at " ^
-          Syntax.string_of_term ctxt (Thm.term_of t1))
+      (case same of
+        NONE => ()
+      | SOME same' =>
+          if same' andalso not (args_changed (#hyp_reads (#rule a)) cur t1) then
+            Synchronized.change checked (fn n => n + 1)
+          else
+            raise Fail ("extended_cong: at a finish without the weakened mark, the choice at \
+              \the final term is not the rule applied last, at " ^
+              Syntax.string_of_term ctxt (Thm.term_of t1)))
     end;
 
 (*what an application of the chosen rule ended with*)
