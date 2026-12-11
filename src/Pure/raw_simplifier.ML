@@ -193,6 +193,10 @@ sig
   type trace_ops
   val set_trace_ops: trace_ops -> theory -> theory
   val set_judgment: (Proof.context -> string option) -> theory -> theory
+  (*extended_cong: the symmetry rule of a relation instance V where it is used,
+    V x y \<Longrightarrow> conds \<Longrightarrow> V y x with its own variables above the given index*)
+  val set_symmetry: (Proof.context -> int -> term -> thm option) -> theory -> theory
+  val symmetry: Proof.context -> int -> term -> thm option
   val rewrite_cterm: bool * bool * bool ->
     (Proof.context -> thm -> thm option) -> Proof.context -> conv
   val rewrite_term: theory -> thm list -> (term -> term option) list -> term -> term
@@ -958,12 +962,24 @@ fun concl_is_eq thm =
     Const ("Pure.eq", _) $ _ $ _ => true
   | _ => false);
 
+(*extended_cong: the symmetry rule of a relation, looked up where it is used; the rules declared
+  [sym] come later (Calculation), so simplifier.ML installs the function, as for the judgment*)
+structure Symmetry = Theory_Data
+(
+  type T = Proof.context -> int -> term -> thm option;
+  val empty: T = fn _ => fn _ => K NONE;
+  fun merge (symmetry, _) = symmetry;
+);
+
+val set_symmetry = Symmetry.put;
+fun symmetry ctxt = Symmetry.get (Proof_Context.theory_of ctxt) ctxt;
+
 (*extended_cong: conds \<Longrightarrow> U l r  turned round by the symmetry rule of U:
   conds \<Longrightarrow> C \<Longrightarrow> U r l,  C the conditions of that rule; NONE: U has no symmetry rule, or its
-  first premise does not match the conclusion in beta-eta normal form, as the engine stores the
-  rule.  The rule is instantiated by that match: nothing is unified*)
+  first premise does not match the conclusion in beta-eta normal form.  The rule is instantiated
+  by that match: nothing is unified*)
 fun turn_round ctxt U thm =
-  Cong_Entailment.symmetry ctxt (Thm.maxidx_of thm) U
+  symmetry ctxt (Thm.maxidx_of thm) U
   |> Option.mapPartial (fn sym =>
       try Thm.match
         (Thm.cprem_of sym 1, Thm.cterm_of ctxt (Envir.beta_eta_contract (Thm.concl_of thm)))

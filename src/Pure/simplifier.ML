@@ -80,13 +80,16 @@ sig
     so concept need not import copy; false unless both are extended congruence rules*)
   val covers_extended_cong: Proof.context -> thm -> thm -> bool
   (*extended_cong: the kind of a reasoning rule, for the declaration that fits it: [trans],
-    [sym], [cong "R"] with the relation as written there, [cong entailment], [cong]*)
+    [sym], [cong "R"], [cong entailment], [cong]; each relation as written in [cong "R"]; read
+    by the shape, registered or not, with what the declaration lacks here: a reflexivity
+    theorem a fitting transitivity rule, an extended rule its unregistered relations, an
+    entailment the registration of its conclusion's relation*)
   datatype rule_kind =
-      Transitivity_Rule
-    | Symmetry_Rule
-    | Reflexivity_Rule of term
-    | Extended_Rule of term
-    | Entailment_Rule
+      Transitivity_Rule of term
+    | Symmetry_Rule of term
+    | Reflexivity_Rule of term * {transitivity: bool}
+    | Extended_Rule of term * {unregistered: term list}
+    | Entailment_Rule of term * {registered: bool}
     | Ordinary_Rule
     | Other_Theorem
   val rule_kind: Proof.context -> thm -> rule_kind
@@ -438,11 +441,11 @@ datatype cong_reading =
   | Refused of string;
 
 datatype rule_kind =
-    Transitivity_Rule
-  | Symmetry_Rule
-  | Reflexivity_Rule of term
-  | Extended_Rule of term
-  | Entailment_Rule
+    Transitivity_Rule of term
+  | Symmetry_Rule of term
+  | Reflexivity_Rule of term * {transitivity: bool}
+  | Extended_Rule of term * {unregistered: term list}
+  | Entailment_Rule of term * {registered: bool}
   | Ordinary_Rule
   | Other_Theorem;
 
@@ -583,8 +586,7 @@ val reordered_warning =
 (*simp flip: on a rule of a relation that has no symmetry rule*)
 fun cannot_flip pr R =
   "This rule of the relation " ^ relation_text pr R ^ " cannot be flipped, since the relation \
-  \was registered without a symmetry rule: declare the symmetry rule with [sym], then register \
-  \the relation again:";
+  \has no symmetry rule: declare one with [sym]:";
 
 
 (* relations *)
@@ -689,29 +691,76 @@ datatype premise_reading =
      {arg: int, params: (string * typ) list, hyps: term list, rel: term, new: indexname * typ,
       converted: bool, own: int};   (*the first \<And>-variable that rel mentions, or ~1*)
 
-(*a premise \<And>z. H \<Longrightarrow> S (t z) (u z), u the i-th variable of the right-hand side*)
-fun read_premise ctxt ts us prem =
+(*the relation \<lambda>x y. P' of a proposition P whose head has the arguments at places j and k
+  related, P' being P with x and y there; NONE unless the head is a constant or a fixed
+  variable*)
+fun relation_at ctxt prop (j, k) =
+  let
+    val (head, args) = Term.strip_comb (Object_Logic.drop_judgment ctxt prop);
+    val head_ok =
+      (case head of Const _ => true | Free (x, _) => Variable.is_fixed ctxt x | _ => false);
+  in
+    if not head_ok then NONE
+    else
+      let
+        val idx = Term.maxidx_of_term prop + 1;
+        val x = Var (("x", idx), Term.fastype_of (nth args j));
+        val y = Var (("y", idx), Term.fastype_of (nth args k));
+        val args' = map_index (fn (i, t) => if i = j then x else if i = k then y else t) args;
+        val prop' = Object_Logic.ensure_propT ctxt (Term.list_comb (head, args'));
+      in
+        SOME (Envir.beta_eta_contract (Term.lambda x (Term.lambda y prop')),
+          (nth args j, nth args k))
+      end
+  end;
+
+(*a premise \<And>z. H \<Longrightarrow> S (t z) (u z), u the i-th variable of the right-hand side.  by_shape
+  (rule_kind): where no registered relation reads the premise, S by the shape, the two
+  arguments of its head that are t z and u z*)
+fun read_premise by_shape ctxt ts us prem =
   let
     val params = Logic.strip_params prem;
     val (zs, ctxt') = Variable.variant_fixes (map #1 params) ctxt;
     val frees = map2 (fn z => fn (_, T) => Free (z, T)) zs params;
     val concl = Term.subst_bounds (rev frees, Logic.strip_assums_concl prem);
     fun abstract t = Envir.eta_contract (fold_rev Term.lambda frees t);
+    fun argument (S, (a, b), converted) =
+      (case abstract b of
+        b' as Var v =>
+          (case find_index (fn u => u aconv b') us of
+            ~1 => Condition
+          | i =>
+              if nth ts i aconv abstract a then
+                Argument {arg = i, params = params, hyps = Logic.strip_assums_hyp prem,
+                  rel = S, new = v, converted = converted,
+                  own = find_index (fn z => Term.exists_subterm (fn t => t aconv z) S) frees}
+              else Condition)
+      | _ => Condition);
+    fun shaped () =
+      let
+        val args = snd (Term.strip_comb (Object_Logic.drop_judgment ctxt' concl));
+        val places = 0 upto length args - 1;
+        fun related i =
+          map_filter (fn k =>
+              if abstract (nth args k) aconv nth us i then
+                (case filter (fn j => j <> k andalso abstract (nth args j) aconv nth ts i) places of
+                  [j] => SOME (j, k)
+                | _ => NONE)
+              else NONE)
+            places;
+        val found = maps related (filter (fn i => is_Var (nth us i)) (0 upto length us - 1));
+      in
+        (case found of
+          [jk] =>
+            (case relation_at ctxt' concl jk of
+              SOME (S, ab) => argument (S, ab, false)
+            | NONE => Condition)
+        | _ => Condition)
+      end;
   in
     (case read_prop ctxt' concl of
-      SOME (S, (a, b), converted) =>
-        (case abstract b of
-          b' as Var v =>
-            (case find_index (fn u => u aconv b') us of
-              ~1 => Condition
-            | i =>
-                if nth ts i aconv abstract a then
-                  Argument {arg = i, params = params, hyps = Logic.strip_assums_hyp prem,
-                    rel = S, new = v, converted = converted,
-                    own = find_index (fn z => Term.exists_subterm (fn t => t aconv z) S) frees}
-                else Condition)
-        | _ => Condition)
-    | NONE => Condition)
+      SOME reading => argument reading
+    | NONE => if by_shape then shaped () else Condition)
   end;
 
 fun var_occurrences v t =
@@ -739,7 +788,7 @@ fun read_extended strict ctxt pr thm kappa (l, r) concl_converted =
     then if is_eq_relation kappa andalso not strict then Ordinary else fail bad_shape
     else
       let
-        val readings = map (read_premise (Variable.declare_thm thm ctxt) ts us) prems;
+        val readings = map (read_premise strict (Variable.declare_thm thm ctxt) ts us) prems;
         (*the argument premises with their places among the premises*)
         val args =
           map_filter I (map_index (fn (j, Argument a) => SOME (j, a) | _ => NONE) readings);
@@ -980,6 +1029,25 @@ fun read_rule strict add ctxt named th0 =
     val fail = refused pr thm;
     fun reading kappa lr converted =
       read_extended strict ctxt pr thm kappa lr converted;
+    (*the pairs of places of arguments of the head of prop that apply one constant or fixed
+      variable to as many arguments*)
+    fun shaped_conclusion prop =
+      let
+        val args = snd (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
+        fun application t =
+          (case Term.strip_comb t of
+            (f as Const _, us) => SOME (f, length us)
+          | (f as Free (x, _), us) =>
+              if Variable.is_fixed ctxt x then SOME (f, length us) else NONE
+          | _ => NONE);
+        val places = 0 upto length args - 1;
+        fun related j k =
+          (case (application (nth args j), application (nth args k)) of
+            (SOME (f, n), SOME (g, m)) => f aconv g andalso n = m
+          | _ => false);
+      in
+        maps (fn j => map (pair j) (filter (fn k => k > j andalso related j k) places)) places
+      end;
     fun from_theorem equality =
       (case read_prop ctxt concl of
         SOME (kappa, (l, r), converted) =>
@@ -992,7 +1060,15 @@ fun read_rule strict add ctxt named th0 =
           (*a reflexivity theorem of a relation not registered*)
           (case (add, reflexivity_relation ctxt concl) of
             (true, SOME R) => fail (reflexivity_declared true (p ()) R)
-          | _ => Ordinary));
+          | _ =>
+              (*strict (rule_kind): the relation by the shape, the one pair of arguments of
+                the head that apply one constant or fixed variable to as many arguments*)
+              (case if strict then shaped_conclusion concl else [] of
+                [jk] =>
+                  (case relation_at ctxt concl jk of
+                    SOME (kappa, lr) => reading kappa lr false
+                  | NONE => Ordinary)
+              | _ => Ordinary)));
   in
     (case named of
       From_Theorem => from_theorem false
@@ -1125,19 +1201,27 @@ fun transitivity_rules ctxt R =
   let val (xy, yz, xz) = transitivity_props R
   in fitting_rules ctxt (Calculation.get_trans_rules ctxt) ([xy, yz], xz) end;
 
-(*R x y \<Longrightarrow> conds \<Longrightarrow> R y x, from the latest fitting rule declared [sym]*)
-fun symmetry_of ctxt R =
-  let val (xy, (x, y)) = statement R in
-    fitting_rules ctxt (Calculation.get_sym_rules ctxt) ([xy], Envir.beta_norm (R $ y $ x))
+(*the symmetry rule of the relation instance V where it is used (Raw_Simplifier.Symmetry):
+  V x y \<Longrightarrow> conds \<Longrightarrow> V y x from the latest fitting rule declared [sym], V as given, the rule's
+  own variables above maxidx*)
+fun symmetry_of ctxt maxidx V =
+  let
+    val T = Term.domain_type (Term.fastype_of V);
+    val i = Int.max (maxidx, Term.maxidx_of_term V) + 1;
+    val x = Var (("x", i), T) and y = Var (("y", i), T);
+    fun st a b = Envir.beta_norm (V $ a $ b);
+  in
+    fitting_rules ctxt (Calculation.get_sym_rules ctxt) ([st x y], st y x)
     |> Seq.pull
     |> Option.map (fn ((sym, js), _) => Drule.rearrange_prems js sym)
   end;
 
+val _ = Theory.setup (set_symmetry symmetry_of);
+
 (*the checks of a relation to be registered, each with its complete text; then its
   transitivity rule as conds \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z, the latest fitting one whose
-  conditions pass, and its symmetry rule if there is one, whose conditions are not checked.
-  The conditions of the reflexivity theorem and the transitivity rule are not checked against
-  the slot, whose items may come later*)
+  conditions pass.  The conditions of the reflexivity theorem and the transitivity rule are not
+  checked against the slot, whose items may come later*)
 fun check_registration ctxt R thm =
   let
     val pr = Lazy.lazy (fn () => rule_printer ctxt thm);
@@ -1179,9 +1263,7 @@ fun check_registration ctxt R thm =
                   | NONE =>
                       (case Seq.pull (Seq.filter (is_none o trans_outside) fitting) of
                         SOME ((trans, js), _) =>
-                          Good
-                           (Thm.permute_prems 0 2 (Drule.rearrange_prems js trans),
-                            symmetry_of ctxt R)
+                          Good (Thm.permute_prems 0 2 (Drule.rearrange_prems js trans))
                       | NONE => (*no fitting rule passes: the text for the latest*)
                           Bad (the (trans_outside latest)))))
             end))
@@ -1195,10 +1277,10 @@ fun register_relation R th0 context =
   in
     (case check_registration ctxt R thm of
       Bad text => if Cong_Entailment.written_by_user context then error text else context
-    | Good (trans, sym) =>
+    | Good trans =>
         context
         |> Cong_Entailment.register_relation rewrite
-            {relation = R, reflexivity = thm, transitivity = trans, symmetry = sym}
+            {relation = R, reflexivity = thm, transitivity = trans}
         |> map_simpset (fn ctxt' =>
             ctxt'
             |> Context_Position.set_visible false
@@ -1347,19 +1429,23 @@ fun covers_extended_cong ctxt general copy =
 
 local
 
-(*the relations \<lambda>x y. P of a conclusion P: x and y distinct variables of one type that are
+fun head_args ctxt prop = #2 (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
+
+(*the pairs (x, y) that a conclusion P may relate: distinct variables of one type that are
   arguments of its head and occur nowhere else in P, the place of x first*)
-fun candidate_relations ctxt concl =
+fun candidate_pairs ctxt concl =
   let
-    val (_, args) = Term.strip_comb (Object_Logic.drop_judgment ctxt concl);
-    val vs = map_filter (fn Var v => if occurrences v concl = 1 then SOME v else NONE | _ => NONE)
-      args;
+    val vs =
+      map_filter (fn Var v => if occurrences v concl = 1 then SOME v else NONE | _ => NONE)
+        (head_args ctxt concl);
     fun pairs (v :: ws) = map (pair v) (filter (fn w => #2 w = #2 v) ws) @ pairs ws
       | pairs [] = [];
-  in
-    map (fn (x, y) => Envir.beta_eta_contract (Term.lambda (Var x) (Term.lambda (Var y) concl)))
-      (pairs vs)
-  end;
+  in pairs vs end;
+
+fun relation_of concl (x, y) =
+  Envir.beta_eta_contract (Term.lambda (Var x) (Term.lambda (Var y) concl));
+
+fun candidate_relations ctxt concl = map (relation_of concl) (candidate_pairs ctxt concl);
 
 (*the relation to write for an extended rule: that of its conclusion, or of its first rewriting
   where the conclusion is \<equiv>*)
@@ -1377,24 +1463,61 @@ fun rule_kind ctxt th =
     fun transitive R = let val (xy, yz, xz) = transitivity_props R in fits ([xy, yz], xz) end;
     fun symmetric R =
       let val (xy, (x, y)) = statement R in fits ([xy], Envir.beta_norm (R $ y $ x)) end;
-    (*the rule fits exactly one of the candidates*)
-    fun one test = length (filter test candidates) = 1;
-  in
-    if one transitive then Transitivity_Rule
-    else if one symmetric then Symmetry_Rule
-    else
-      (case reflexivity_relation ctxt concl of
-        SOME R => Reflexivity_Rule (relation_term ctxt R)
+    (*the one candidate that the rule fits*)
+    fun the_one test = (case filter test candidates of [R] => SOME R | _ => NONE);
+    val written = relation_term ctxt;
+    fun registered R = is_some (Cong_Entailment.read_statement ctxt (#1 (statement R)));
+    (*an entailment, read by the registry where it reads the conclusion; otherwise by the one
+      candidate whose two variables are also arguments of the head of the last premise (each
+      pair in one order: the engine would read the other as the converse)*)
+    fun entailment () =
+      (case Cong_Entailment.read_statement ctxt concl of
+        SOME (W, _) =>
+          if Cong_Entailment.reads_as_rule ctxt NONE thm then SOME (W, true) else NONE
       | NONE =>
-          (*an ordinary rule: one that stock takes and that has the shape of an extended rule*)
-          (case read_rule true true ctxt From_Theorem thm of
-            Extended rule => Extended_Rule (relation_term ctxt (extended_relation rule))
-          | reading =>
-              if Cong_Entailment.reads_as_rule ctxt thm then Entailment_Rule
-              else if
-                (case reading of Ordinary => can (Raw_Simplifier.add_cong thm) ctxt | _ => false)
-              then Ordinary_Rule
-              else Other_Theorem))
+          (case Logic.strip_imp_prems (Thm.prop_of thm) of
+            [] => NONE
+          | prems =>
+              let
+                val args = head_args ctxt (List.last prems);
+                fun in_premise (x, y) =
+                  member (op aconv) args (Var x) andalso member (op aconv) args (Var y);
+                val Rs =
+                  map (relation_of concl) (filter in_premise (candidate_pairs ctxt concl))
+                  |> filter (fn R => Cong_Entailment.reads_as_rule ctxt (SOME R) thm);
+              in (case Rs of [R] => SOME (R, false) | _ => NONE) end));
+  in
+    (case (the_one transitive, the_one symmetric) of
+      (SOME R, _) => Transitivity_Rule (written R)
+    | (NONE, SOME R) => Symmetry_Rule (written R)
+    | (NONE, NONE) =>
+        (case reflexivity_relation ctxt concl of
+          SOME R =>
+            Reflexivity_Rule
+              (written R, {transitivity = is_some (Seq.pull (transitivity_rules ctxt R))})
+        | NONE =>
+            (*an ordinary rule: one that stock takes and that has the shape of an extended
+              rule*)
+            (case read_rule true true ctxt From_Theorem thm of
+              Extended rule =>
+                let
+                  val relations =
+                    distinct (op aconv)
+                      (filter_out is_eq_relation (#concl rule :: map #rel (#premises rule)));
+                in
+                  Extended_Rule (written (extended_relation rule),
+                    {unregistered = map written (filter_out registered relations)})
+                end
+            | reading =>
+                (case entailment () of
+                  SOME (W, reg) => Entailment_Rule (written W, {registered = reg})
+                | NONE =>
+                    if
+                      (case reading of
+                        Ordinary => can (Raw_Simplifier.add_cong thm) ctxt
+                      | _ => false)
+                    then Ordinary_Rule
+                    else Other_Theorem))))
   end;
 
 end;

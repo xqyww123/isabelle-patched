@@ -20,8 +20,7 @@ signature CONG_ENTAILMENT =
 sig
   (*registered relations*)
   val register_relation: (Proof.context -> conv) ->
-    {relation: term, reflexivity: thm, transitivity: thm,
-      symmetry: thm option} ->
+    {relation: term, reflexivity: thm, transitivity: thm} ->
     Context.generic -> Context.generic
   val has_relations: Proof.context -> bool
     (*a relation other than == is registered*)
@@ -39,13 +38,9 @@ sig
     (*maxidx of the term being simplified; C_1 ==> ... ==> C_k ==> V ?x ?x, its
       conditions as premises*)
   val transitivity: Proof.context -> int -> term -> thm option
-    (*maxidx; C_1 ==> ... ==> C_k ==> V ?x ?y ==> V ?y ?z ==> V ?x ?z*)
-  val symmetry: Proof.context -> int -> term -> thm option
-    (*maxidx of the theorem to be turned;
-      V ?x ?y ==> C_1 ==> ... ==> C_k ==> V ?y ?x, the premise of V first; NONE
-      also where the registration that answers has none.  All three: the
-      theorem's own variables lie above maxidx; V, in beta-eta normal form, is
-      matched by a registered pattern, as it was registered or with its
+    (*maxidx; C_1 ==> ... ==> C_k ==> V ?x ?y ==> V ?y ?z ==> V ?x ?z.  Both:
+      the theorem's own variables lie above maxidx; V, in beta-eta normal form,
+      is matched by a registered pattern, as it was registered or with its
       parameters in normal form; the latest such registration answers, and the
       theorem is about V as given; NONE: V is neither == nor an instance of such
       a pattern*)
@@ -61,15 +56,18 @@ sig
   (*rules: called by the attribute "cong entailment" with Simplifier.rewrite*)
   val declare_rule: (Proof.context -> conv) -> term option -> thm ->
     Context.generic -> Context.generic
-    (*the term: a relation 'a => 'a => prop naming the conclusion relation;
-      ERROR where written_by_user holds, silent elsewhere; a rule that passes
-      both passes of the checks is stored and walked, never refused afterwards*)
-  val reads_as_rule: Proof.context -> thm -> bool
-    (*th passes the first pass of the checks of declare_rule with no term, the
-      pass whose failure is the ERROR; the answer depends neither on visibility
-      nor on the rules declared; the second pass, after the normal form, may
-      still skip th silently.  A symmetry theorem R ?x ?y ==> R ?y ?x reads: the
-      converse of R entails R*)
+    (*the term: a relation 'a => 'a => prop whose shape picks the related terms
+      of the conclusion, its parameters and types not checked; the conclusion
+      relation then need not be registered; NONE: the registry reads the
+      conclusion.  ERROR where written_by_user holds, silent elsewhere; a rule
+      that passes both passes of the checks is stored and walked, never refused
+      afterwards*)
+  val reads_as_rule: Proof.context -> term option -> thm -> bool
+    (*the term as for declare_rule: th passes the first pass of the checks of
+      declare_rule, the pass whose failure is the ERROR; the answer depends
+      neither on visibility nor on the rules declared; the second pass, after
+      the normal form, may still skip th silently.  A symmetry theorem
+      R ?x ?y ==> R ?y ?x reads: the converse of R entails R*)
   val delete_rule: thm -> Context.generic -> Context.generic
   val dest_rules: Context.generic -> thm list
     (*the declared rules, as written, oldest first*)
@@ -505,19 +503,18 @@ fun merge_tables (table1, table2) =
 (*A registered pattern is recognised in two forms: as it was registered, and
   with its parameters in normal form where that is another pattern with all the
   variables of the first.  Each form has its statement about the two variables
-  of the registration, which is a key of the registry, and the theorems about
-  it, trimmed.*)
+  of the registration, which is a key of the registry, and the two theorems
+  about it, trimmed.*)
 
 type form =
- {pattern: term, statement: term, reflexivity: thm, transitivity: thm,
-  symmetry: thm option};
+ {pattern: term, statement: term, reflexivity: thm, transitivity: thm};
 
 type registration =
  {written: form,
   normal: form option,
   related: (indexname * typ) * (indexname * typ),
   identity: term,   (*both patterns, their variables renamed canonically*)
-  given: thm * thm * thm option};   (*the theorems as registered*)
+  given: thm * thm};   (*the theorems as registered*)
 
 fun forms_of ({written, normal, ...}: registration) =
   written :: the_list normal;
@@ -533,14 +530,13 @@ val equality: registration =
     val aT = TVar (("'a", 0), []);
     val pattern = Const ("Pure.eq", aT --> aT --> propT);
     val l = (("l", 0), aT) and r = (("r", 0), aT);
-    val given as (refl, trans, sym) =
+    val given as (refl, trans) =
       (Thm.trim_context Drule.reflexive_thm,
-       Thm.trim_context Drule.transitive_thm,
-       SOME (Thm.trim_context Drule.symmetric_thm));
+       Thm.trim_context Drule.transitive_thm);
   in
    {written =
      {pattern = pattern, statement = Logic.mk_equals (Var l, Var r),
-      reflexivity = refl, transitivity = trans, symmetry = sym},
+      reflexivity = refl, transitivity = trans},
     normal = NONE, related = (l, r), identity = identity_of pattern NONE,
     given = given}
   end;
@@ -633,18 +629,16 @@ fun normal_form ctxt conv R =
 
 (* registration *)
 
-fun register_relation conv {relation, reflexivity, transitivity, symmetry}
-    context =
+fun register_relation conv {relation, reflexivity, transitivity} context =
   let
     val ctxt = Context.proof_of context;
     val thy = Proof_Context.theory_of ctxt;
     val {registry, table} = Data.get context;
     val written = Envir.beta_eta_contract relation;
-    fun same ({written = {pattern, ...}, given = (refl, trans, sym), ...}
+    fun same ({written = {pattern, ...}, given = (refl, trans), ...}
         : registration) =
       pattern aconv written andalso Thm.eq_thm_prop (refl, reflexivity) andalso
-      Thm.eq_thm_prop (trans, transitivity) andalso
-      eq_option Thm.eq_thm_prop (sym, symmetry);
+      Thm.eq_thm_prop (trans, transitivity);
   in
     if exists same (Item_Net.content registry) then context
     else
@@ -686,7 +680,6 @@ fun register_relation conv {relation, reflexivity, transitivity, symmetry}
           end;
         val refl = about (Var l, Var l) reflexivity;
         val trans = about (Var l, Var r) transitivity;
-        val sym = Option.map (about (Var r, Var l)) symmetry;
         (*the statements of the relation rewritten to the normal form; the
           conditions stay*)
         fun rewritten eq =
@@ -696,34 +689,27 @@ fun register_relation conv {relation, reflexivity, transitivity, symmetry}
                 SOME (t, u) =>
                   apply_eq eq (Thm.cterm_of ctxt t, Thm.cterm_of ctxt u)
               | NONE => Conv.all_conv ct);
-            fun first_and_concl_conv th =
-              Conv.implies_conv statement_conv
-                (Conv.concl_conv (Thm.nprems_of th - 1) statement_conv);
           in
             (Conv.fconv_rule
               (Conv.concl_conv (Thm.nprems_of refl) statement_conv) refl,
              Conv.fconv_rule
               (Conv.concl_conv (Thm.nprems_of trans - 2)
                 (Conv.implies_conv statement_conv
-                  (Conv.implies_conv statement_conv statement_conv))) trans,
-             Option.map
-              (fn th => Conv.fconv_rule (first_and_concl_conv th) th) sym)
+                  (Conv.implies_conv statement_conv statement_conv))) trans)
           end;
-        fun form pattern (refl, trans, sym) : form =
+        fun form pattern (refl, trans) : form =
           {pattern = pattern,
            statement = Envir.beta_eta_contract (pattern $ Var l $ Var r),
            reflexivity = Thm.trim_context refl,
-           transitivity = Thm.trim_context trans,
-           symmetry = Option.map Thm.trim_context sym};
+           transitivity = Thm.trim_context trans};
         val registration: registration =
-         {written = form written (refl, trans, sym),
+         {written = form written (refl, trans),
           normal =
             Option.map (fn (pattern, eq) => form pattern (rewritten eq)) normal,
           related = (l, r),
           identity = identity_of written (Option.map #1 normal),
           given =
-           (Thm.trim_context reflexivity, Thm.trim_context transitivity,
-            Option.map Thm.trim_context symmetry)};
+           (Thm.trim_context reflexivity, Thm.trim_context transitivity)};
       in
         Data.put
           {registry = Item_Net.update registration registry, table = table}
@@ -756,26 +742,22 @@ fun registered select ctxt maxidx V =
   let
     val thy = Proof_Context.theory_of ctxt;
     val shift = maxidx + 1;
-    fun matching (form: form) =
+    fun about (form: form) =
       match_from thy (Logic.incr_indexes ([], shift) (#pattern form)) V
         empty_env
-      |> Option.map (pair form);
+      |> Option.map (fn env =>
+        Thm.incr_indexes shift (Thm.transfer' ctxt (select form))
+        |> instantiate (instantiation ctxt env));
   in
     Item_Net.retrieve_matching (#registry (Data.get (Context.Proof ctxt)))
       (body_of V)
-    |> get_first (get_first matching o forms_of)
-    |> Option.mapPartial (fn (form, env) =>
-      select form
-      |> Option.map (fn th =>
-        Thm.incr_indexes shift (Thm.transfer' ctxt th)
-        |> instantiate (instantiation ctxt env)))
+    |> get_first (get_first about o forms_of)
   end;
 
 in
 
-val reflexivity = registered (SOME o #reflexivity);
-val transitivity = registered (SOME o #transitivity);
-val symmetry = registered #symmetry;
+val reflexivity = registered #reflexivity;
+val transitivity = registered #transitivity;
 
 end;
 
@@ -1045,10 +1027,12 @@ fun normalise_rule ctxt conv
 
 (* declaration *)
 
-fun reads_as_rule ctxt th =
-  (case read_rule ctxt (#registry (Data.get (Context.Proof ctxt))) NONE th of
-    Ok _ => true
-  | Bad _ => false);
+fun reads_as_rule ctxt opt_relation th =
+  let val registry = #registry (Data.get (Context.Proof ctxt)) in
+    (case read_rule ctxt registry opt_relation th of
+      Ok _ => true
+    | Bad _ => false)
+  end;
 
 fun declare_rule conv opt_relation th context =
   let
