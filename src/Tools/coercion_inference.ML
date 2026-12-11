@@ -1048,7 +1048,7 @@ fun trace_round (env: env) n ({step, selected, ...}: selection) =
 type sweep =
  {G: pinfo Pgraph.T,
   parts: unit -> unit Pgraph.T,  (*the graph U of the parts, made when first asked for*)
-  waiting: Vartab.set,  (*the parameters of waiting parts*)
+  waiting: unit -> Vartab.set,  (*the parameters of waiting parts, made when first asked for*)
   is_var: indexname -> bool,
   has_low: indexname -> bool,
   has_up: indexname -> bool,
@@ -1069,7 +1069,7 @@ fun sweep (env: env) (st: state) : sweep =
     val tye = #tye st;
     val G = bounds_graph st;
     val parts = once (fn () => parts_graph env st);
-    val waiting = waiting_params env parts st;
+    val waiting = once (fn () => waiting_params env parts st);
     val vars = once (fn () => (reached (#var_types st); var_params env st));
     fun is_var x = Vartab.defined (vars ()) x;
     (*the parameters with a typed lower bound at or below them, and those with a typed upper bound
@@ -1089,7 +1089,7 @@ fun sweep (env: env) (st: state) : sweep =
             not (exists has_low (Pgraph.immediate_preds G x))
       | 2 => is_var x andalso has_up x andalso not (exists is_var (reached (below G x)))
       | _ => has_up x andalso null (Pgraph.immediate_preds G x));
-    fun selects step x = not (Vartab.defined waiting x) andalso ready step x;
+    fun selects step x = not (Vartab.defined (waiting ()) x) andalso ready step x;
     fun head_set x =
       let val ups = map (head_of tye) (reached (typed_ups G x))
       in filter (fn h => forall (fn u => le_head env (h, u)) ups) (heads_below env (hd ups)) end;
@@ -2691,11 +2691,11 @@ fun check_maintained (env: env) ({fields, data}: fstate) =
     val unassigned = filter_out (Vartab.defined tye);
     val params =
       distinct (op =)
-        (keys @ unassigned (Vartab.keys waiting @ Vartab.keys marks @ Vartab.keys lower @
+        (keys @ unassigned (Vartab.keys (waiting ()) @ Vartab.keys marks @ Vartab.keys lower @
           Vartab.keys upper @ Vartab.keys counters @ Vartab.keys r1 @ Vartab.keys r2 @
           Vartab.keys r3));
     fun check_param x =
-      (compare "waiting mark" bool x (Vartab.defined marks x, Vartab.defined waiting x);
+      (compare "waiting mark" bool x (Vartab.defined marks x, Vartab.defined (waiting ()) x);
        compare "lower flag" bool x (Vartab.defined lower x, in_G x andalso has_low x);
        compare "upper flag" bool x (Vartab.defined upper x, in_G x andalso has_up x);
        compare "counters" triple x
