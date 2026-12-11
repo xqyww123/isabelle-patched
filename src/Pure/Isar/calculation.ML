@@ -6,6 +6,8 @@ Generic calculational proofs.
 
 signature CALCULATION =
 sig
+  val get_trans_rules: Proof.context -> thm list
+  val get_sym_rules: Proof.context -> thm list
   val print_rules: Proof.context -> unit
   val check: Proof.state -> thm list option
   val trans_add: attribute

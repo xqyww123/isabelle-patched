@@ -62,6 +62,13 @@ fun mk_eq th =
 fun mk_eq_True (_: Proof.context) r =
   SOME (HOLogic.mk_obj_eq r RS @{thm Eq_TrueI}) handle Thm.THM _ => NONE;
 
+(*extended_cong: the inverse of mk_eq_True, from P \<equiv> True to P*)
+fun dest_eq_True (_: Proof.context) r =
+  (case Logic.strip_imp_concl (Thm.prop_of r) of
+    Const (\<^const_name>\<open>Pure.eq\<close>, _) $ _ $ \<^Const_>\<open>True\<close> =>
+      SOME (r RS @{thm meta_eq_to_obj_eq} RS @{thm eqTrueE})
+  | _ => NONE);
+
 (* Produce theorems of the form
   (P1 =simp=> ... =simp=> Pn => x == y) ==> (P1 =simp=> ... =simp=> Pn => x = y)
 *)
@@ -218,6 +225,7 @@ val HOL_basic_ss =
     #> Simplifier.set_subgoaler asm_simp_tac
     #> Simplifier.set_mksimps (mksimps mksimps_pairs)
     #> Simplifier.set_mkeqTrue mk_eq_True
+    #> Simplifier.set_dest_eq_True dest_eq_True
     #> Simplifier.set_mkcong mk_meta_cong
     #> fold add_connective_handler mksimps_pairs);
 

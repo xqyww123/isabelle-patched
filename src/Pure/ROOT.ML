@@ -140,6 +140,7 @@ ML_file "Concurrent/par_list.ML";
 
 ML_file "Concurrent/mailbox.ML";
 ML_file "Concurrent/cache.ML";
+ML_file "Concurrent/generation_cache.ML";
 
 ML_file "PIDE/active.ML";
 ML_file "Build/export.ML";
@@ -197,12 +198,14 @@ ML_file "drule.ML";
 ML_file "morphism.ML";
 ML_file "variable.ML";
 ML_file "conv.ML";
+ML_file "cong_entailment.ML";
 ML_file "goal_display.ML";
 ML_file "tactical.ML";
 ML_file "search.ML";
 ML_file "tactic.ML";
 ML_file "bires.ML";
 ML_file "simp_steps.ML";
+ML_file "simp_stats.ML";
 ML_file "raw_simplifier.ML";
 ML_file "conjunction.ML";
 ML_file "assumption.ML";
