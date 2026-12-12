@@ -70,6 +70,7 @@ sig
   val default_fact_qualifiers: Proof.context -> string list
   val put_default_fact_qualifiers: string list -> Proof.context -> Proof.context
   val resolve_default_fact_qualifiers: Proof.context -> xstring -> xstring
+  val check_entity: Context.generic -> 'a Name_Space.table -> xstring * Position.T -> string * 'a
   val markup_extern_fact: Proof.context -> string -> Markup.T list * xstring
   val pretty_thm_name: Proof.context -> Thm_Name.T -> Pretty.T
   val print_thm_name: Proof.context -> Thm_Name.T -> string
@@ -507,20 +508,35 @@ fun find_fact ctxt xname =
     | some => some)
   end;
 
-fun resolve_default_fact_qualifiers ctxt xname =
+(*the name that the default qualifiers choose for xname; find: the internal name of the entry that
+  a name denotes, if there is one.  The context's own names come first: an entry local.*, or an
+  alias that the context has made, which local.xname denotes as well*)
+fun resolve_default_qualifiers ctxt find xname =
   (case default_fact_qualifiers ctxt of
     [] => xname
   | qualifiers =>
-      if is_some (special_fact xname) orelse
-        (case find_fact ctxt xname of
-          SOME name => is_some (Long_Name.dest_local name)
-        | NONE => false)
-      then xname
-      else
-        (case find_first (is_some o find_fact ctxt)
-            (map (fn q => Long_Name.append q xname) qualifiers) of
-          SOME xname' => xname'
-        | NONE => xname));
+      let
+        fun qualify q = Long_Name.append q xname;
+        fun own name =
+          is_some (Long_Name.dest_local name) orelse
+          find (qualify Long_Name.localN) = SOME name;
+      in
+        if (case find xname of SOME name => own name | NONE => false) then xname
+        else the_default xname (find_first (is_some o find) (map qualify qualifiers))
+      end);
+
+fun resolve_default_fact_qualifiers ctxt xname =
+  if is_some (special_fact xname) then xname
+  else resolve_default_qualifiers ctxt (find_fact ctxt) xname;
+
+(*Name_Space.check, with the default qualifiers of a proof context*)
+fun check_entity (context as Context.Proof ctxt) table (xname, pos) =
+      let
+        fun find x =
+          let val name = Name_Space.intern (Name_Space.space_of_table table) x
+          in if Name_Space.defined table name then SOME name else NONE end;
+      in Name_Space.check context table (resolve_default_qualifiers ctxt find xname, pos) end
+  | check_entity context table arg = Name_Space.check context table arg;
 
 (*in the default printing mode: an external name that is read back as the same fact*)
 fun extern_fact ctxt facts name =

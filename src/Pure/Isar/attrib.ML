@@ -131,7 +131,7 @@ fun define binding att comment =
 
 (* check *)
 
-fun check_name_generic context = #1 o Name_Space.check context (Attributes.get context);
+fun check_name_generic context = #1 o Proof_Context.check_entity context (Attributes.get context);
 val check_name = check_name_generic o Context.Proof;
 
 fun check_src ctxt src =
@@ -139,7 +139,7 @@ fun check_src ctxt src =
     val _ =
       if Token.checked_src src then ()
       else Context_Position.report ctxt (#1 (Token.range_of src)) Markup.language_attribute;
-  in #1 (Token.check_src ctxt get_attributes src) end;
+  in #1 (Token.check_src_with Proof_Context.check_entity ctxt get_attributes src) end;
 
 val attribs =
   Args.context -- Scan.lift Parse.attribs

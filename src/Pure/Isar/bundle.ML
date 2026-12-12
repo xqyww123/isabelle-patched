@@ -49,11 +49,20 @@ type name = bool * string;
 type xname = (bool * Position.T) * (xstring * Position.T);
 
 val get_all_generic = #1 o Data.get;
-val get_all = get_all_generic o Context.Proof;
+
+(*with default qualifiers also the bundles that the theory got after the context was made, as
+  Entity.define does for attributes and methods; the context's own names come first*)
+fun get_all ctxt =
+  let val table = get_all_generic (Context.Proof ctxt) in
+    if null (Proof_Context.default_fact_qualifiers ctxt) then table
+    else
+      Name_Space.merge_tables
+        (get_all_generic (Context.Theory (Proof_Context.theory_of ctxt)), table)
+  end;
 
 val bundle_space = Name_Space.space_of_table o #1 o Data.get;
 
-fun check ctxt = #1 o Name_Space.check (Context.Proof ctxt) (get_all ctxt);
+fun check ctxt = #1 o Proof_Context.check_entity (Context.Proof ctxt) (get_all ctxt);
 
 val _ = Theory.setup
   (ML_Antiquotation.inline_embedded \<^binding>\<open>bundle\<close>
@@ -64,7 +73,7 @@ fun check_name ctxt ((b: bool, pos), arg) =
   (Context_Position.report ctxt pos Markup.quasi_keyword; (b, check ctxt arg));
 
 val get_global = Name_Space.get o get_all_generic o Context.Theory;
-val get = Name_Space.get o get_all_generic o Context.Proof;
+val get = Name_Space.get o get_all;
 
 fun extern ctxt = Name_Space.extern ctxt (Name_Space.space_of_table (get_all ctxt));
 
