@@ -29,6 +29,7 @@ sig
   val iff_add: attribute
   val iff_add_pure: attribute
   val iff_del: attribute
+  val iff_classical: attribute context_parser
   val iff_modifiers: Method.modifier parser list
   val clasimp_modifiers: Method.modifier parser list
 end;
@@ -99,16 +100,20 @@ fun iff_decl safe unsafe =
 
 in
 
+(*the classical halves of iff_add and iff_del*)
+val iff_add_classical = iff_decl safe_atts unsafe_atts;
+val iff_del_classical = iff_decl del_atts del_atts;
+
 val iff_add =
   Thm.declaration_attribute (fn th =>
-    Thm.attribute_declaration (iff_decl safe_atts unsafe_atts) th #>
+    Thm.attribute_declaration iff_add_classical th #>
     Thm.attribute_declaration Simplifier.simp_add th);
 
 val iff_add_pure = iff_decl pure_atts pure_atts;
 
 val iff_del =
   Thm.declaration_attribute (fn th =>
-    Thm.attribute_declaration (iff_decl del_atts del_atts) th #>
+    Thm.attribute_declaration iff_del_classical th #>
     Thm.attribute_declaration Simplifier.simp_del th);
 
 end;
@@ -194,13 +199,19 @@ val best_simp_tac = Classical.best_tac o addss o Concept.tactic_entry;
 
 (* attributes *)
 
+(*the arguments of iff, and the attributes for "del", "?" and none*)
+fun iff_syntax (del, query, plain) =
+  Scan.lift
+    (Args.del >> K del ||
+      Scan.option Args.add -- Args.query >> K query ||
+      Scan.option Args.add >> K plain);
+
+(*the classical half of iff, read from the same arguments*)
+val iff_classical = iff_syntax (iff_del_classical, iff_add_pure, iff_add_classical);
+
 val _ =
   Theory.setup
-    (Attrib.setup \<^binding>\<open>iff\<close>
-      (Scan.lift
-        (Args.del >> K iff_del ||
-          Scan.option Args.add -- Args.query >> K iff_add_pure ||
-          Scan.option Args.add >> K iff_add))
+    (Attrib.setup \<^binding>\<open>iff\<close> (iff_syntax (iff_del, iff_add_pure, iff_add))
       "declaration of Simplifier / Classical rules");
 
 

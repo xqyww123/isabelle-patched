@@ -50,6 +50,10 @@ sig
      term list * term list -> local_theory -> (term * thm) * local_theory
   val theory_target_notes: string -> Attrib.fact list -> Attrib.fact list ->
     local_theory -> local_theory
+  structure Theory_Noted: HOOKS
+    where type arg =
+      {kind: string, facts: Attrib.fact list, stored: (string * thm list) list}
+    and type state = local_theory
   val theory_target_abbrev: Syntax.mode -> (binding * mixfix) -> term -> term list * term list ->
     local_theory -> local_theory
 
@@ -407,9 +411,23 @@ fun theory_target_foundation (((b, U), mx), (b_def, rhs)) (type_params, term_par
   #-> (fn (lhs, def) => standard_const (op <>) Syntax.mode_default ((b, mx), lhs)
     #> pair (lhs, def));
 
+(*sees every fact that a theory target stores, after it is stored: its kind, the facts in
+  their global form with their attributes, and what the theory stores for them; never where
+  facts are applied again (locales, interpretations)*)
+structure Theory_Noted =
+  Hooks(
+    type arg = {kind: string, facts: Attrib.fact list, stored: (string * thm list) list}
+    type state = local_theory);
+
 fun theory_target_notes kind global_facts local_facts =
-  Local_Theory.background_theory (Attrib.global_notes kind global_facts #> snd)
-  #> standard_notes (op <>) kind local_facts;
+  Local_Theory.background_theory_result (Attrib.global_notes kind global_facts)
+  #-> (fn stored =>
+    standard_notes (op <>) kind local_facts
+    #> (fn lthy =>
+      if Theory_Noted.is_empty (Context.Proof lthy) then lthy
+      else
+        Theory_Noted.invoke (Context.Proof lthy)
+          {kind = kind, facts = global_facts, stored = stored} lthy));
 
 fun theory_target_abbrev prmode (b, mx) global_rhs params =
   Local_Theory.background_theory_result
