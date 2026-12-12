@@ -337,6 +337,7 @@ fun pretty_simpset verbose ctxt =
 
     val ss = dest_ss (simpset_of ctxt);
     val ext = dest_extended (simpset_of ctxt);
+    val entailment_rules = Cong_Entailment.dest_rules (Context.Proof ctxt);
     val simproc_space = Name_Space.space_of_table (get_simprocs ctxt);
     val simprocs = Name_Space.markups_entries verbose ctxt simproc_space (#simprocs ss);
     val congprocs = Name_Space.markups_entries verbose ctxt simproc_space (#congprocs ss);
@@ -347,6 +348,7 @@ fun pretty_simpset verbose ctxt =
       Pretty.big_list "congruence procedures:" (map pretty_congproc congprocs),
       Pretty.big_list "congruences:" (map pretty_cong (#congs ss))] @
     nonempty_list "extended congruences:" pretty_ext_cong (#extended_congs ext) @
+    nonempty_list "entailment rules:" pretty_thm_item entailment_rules @
     nonempty_list "condition solvers:" pretty_condition_solver (#condition_solvers ext) @
      [Pretty.big_list "mksimps handlers:" (map pretty_mksimps_handler (#mksimps_handlers ss)),
       Pretty.strs ("loopers:" :: map quote (#loopers ss)),
@@ -641,7 +643,36 @@ fun converse R =
   let val T = Term.domain_type (Term.fastype_of R)
   in Envir.beta_eta_contract (Abs ("x", T, Abs ("y", T, R $ Bound 0 $ Bound 1))) end;
 
-fun occurrences v t = Term.fold_aterms (fn u => fn n => if u = Var v then n + 1 else n) t 0;
+fun var_occurrences v t =
+  Term.fold_aterms (fn Var w => if w = v then Integer.add 1 else I | _ => I) t 0;
+
+fun head_args ctxt prop = #2 (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
+
+(*a constant or a fixed variable*)
+fun fixed_head _ (Const _) = true
+  | fixed_head ctxt (Free (x, _)) = Variable.is_fixed ctxt x
+  | fixed_head _ _ = false;
+
+(*the relation \<lambda>x y. P' of a proposition P whose head has the arguments at places j and k
+  related, P' being P with x and y there; NONE unless the head is a constant or a fixed
+  variable*)
+fun relation_at ctxt prop (j, k) =
+  let
+    val (head, args) = Term.strip_comb (Object_Logic.drop_judgment ctxt prop);
+  in
+    if not (fixed_head ctxt head) then NONE
+    else
+      let
+        val idx = Term.maxidx_of_term prop + 1;
+        val x = Var (("x", idx), Term.fastype_of (nth args j));
+        val y = Var (("y", idx), Term.fastype_of (nth args k));
+        val args' = map_index (fn (i, t) => if i = j then x else if i = k then y else t) args;
+        val prop' = Object_Logic.ensure_propT ctxt (Term.list_comb (head, args'));
+      in
+        SOME (Envir.beta_eta_contract (Term.lambda x (Term.lambda y prop')),
+          (nth args j, nth args k))
+      end
+  end;
 
 (*the relation of a reflexivity theorem: as read where it is registered; otherwise by the shape
   of the conclusion, one variable at exactly two places, both arguments of a head that is a
@@ -652,28 +683,15 @@ fun reflexivity_relation ctxt concl =
       if not (is_eq_relation U) andalso l aconv r andalso is_Var l then SOME U else NONE
   | NONE =>
       let
-        val body = Object_Logic.drop_judgment ctxt concl;
-        val (head, args) = Term.strip_comb body;
-        val head_ok =
-          (case head of Const _ => true | Free (x, _) => Variable.is_fixed ctxt x | _ => false);
+        val args = head_args ctxt concl;
         fun places v =
           map_filter I (map_index (fn (k, t) => if t = Var v then SOME k else NONE) args);
         val twice =
           distinct (op =) (map_filter (fn Var v => SOME v | _ => NONE) args)
-          |> filter (fn v => occurrences v body = 2 andalso length (places v) = 2);
+          |> filter (fn v => var_occurrences v concl = 2 andalso length (places v) = 2);
       in
-        (case (head_ok, twice) of
-          (true, [v as (_, T)]) =>
-            (case places v of
-              [i, j] =>
-                let
-                  val idx = Term.maxidx_of_term concl + 1;
-                  val x = Var (("x", idx), T) and y = Var (("y", idx), T);
-                  val args' =
-                    map_index (fn (k, t) => if k = i then x else if k = j then y else t) args;
-                  val concl' = Object_Logic.ensure_propT ctxt (Term.list_comb (head, args'));
-                in SOME (Envir.beta_eta_contract (Term.lambda x (Term.lambda y concl'))) end
-            | _ => NONE)
+        (case map places twice of
+          [[i, j]] => Option.map #1 (relation_at ctxt concl (i, j))
         | _ => NONE)
       end);
 
@@ -693,29 +711,6 @@ datatype premise_reading =
   | Argument of
      {arg: int, params: (string * typ) list, hyps: term list, rel: term, new: indexname * typ,
       converted: bool, own: int};   (*the first \<And>-variable that rel mentions, or ~1*)
-
-(*the relation \<lambda>x y. P' of a proposition P whose head has the arguments at places j and k
-  related, P' being P with x and y there; NONE unless the head is a constant or a fixed
-  variable*)
-fun relation_at ctxt prop (j, k) =
-  let
-    val (head, args) = Term.strip_comb (Object_Logic.drop_judgment ctxt prop);
-    val head_ok =
-      (case head of Const _ => true | Free (x, _) => Variable.is_fixed ctxt x | _ => false);
-  in
-    if not head_ok then NONE
-    else
-      let
-        val idx = Term.maxidx_of_term prop + 1;
-        val x = Var (("x", idx), Term.fastype_of (nth args j));
-        val y = Var (("y", idx), Term.fastype_of (nth args k));
-        val args' = map_index (fn (i, t) => if i = j then x else if i = k then y else t) args;
-        val prop' = Object_Logic.ensure_propT ctxt (Term.list_comb (head, args'));
-      in
-        SOME (Envir.beta_eta_contract (Term.lambda x (Term.lambda y prop')),
-          (nth args j, nth args k))
-      end
-  end;
 
 (*a premise \<And>z. H \<Longrightarrow> S (t z) (u z), u the i-th variable of the right-hand side.  by_shape
   (rule_kind): where no registered relation reads the premise, S by the shape, the two
@@ -741,7 +736,7 @@ fun read_premise by_shape ctxt ts us prem =
       | _ => Condition);
     fun shaped () =
       let
-        val args = snd (Term.strip_comb (Object_Logic.drop_judgment ctxt' concl));
+        val args = head_args ctxt' concl;
         val places = 0 upto length args - 1;
         fun related i =
           map_filter (fn k =>
@@ -766,16 +761,13 @@ fun read_premise by_shape ctxt ts us prem =
     | NONE => if by_shape then shaped () else Condition)
   end;
 
-fun var_occurrences v t =
-  Term.fold_aterms (fn Var w => if w = v then Integer.add 1 else I | _ => I) t 0;
-
 (*a refusal of the rule thm: the text, then the rule, printed by the lazy printer pr*)
 fun refused pr thm text = Refused (with_thm (Lazy.force pr) thm text);
 
 (*the record of an extended rule, after the checks of its shape; Ordinary when every relation
-  in it is \<equiv>, with strict (rule_kind) only if it passes those checks too; pr prints the
+  in it is \<equiv>, with by_shape (rule_kind) only if it passes those checks too; pr prints the
   variables of thm*)
-fun read_extended strict ctxt pr thm kappa (l, r) concl_converted =
+fun read_extended by_shape ctxt pr thm kappa (l, r) concl_converted =
   let
     fun p () = Lazy.force pr;
     val fail = refused pr thm;
@@ -788,10 +780,10 @@ fun read_extended strict ctxt pr thm kappa (l, r) concl_converted =
     val positions = 0 upto length ts - 1;
   in
     if not (is_Const f orelse is_Free f) orelse not (f aconv g) orelse length us <> length ts
-    then if is_eq_relation kappa andalso not strict then Ordinary else fail bad_shape
+    then if is_eq_relation kappa andalso not by_shape then Ordinary else fail bad_shape
     else
       let
-        val readings = map (read_premise strict (Variable.declare_thm thm ctxt) ts us) prems;
+        val readings = map (read_premise by_shape (Variable.declare_thm thm ctxt) ts us) prems;
         (*the argument premises with their places among the premises*)
         val args =
           map_filter I (map_index (fn (j, Argument a) => SOME (j, a) | _ => NONE) readings);
@@ -871,7 +863,7 @@ fun read_extended strict ctxt pr thm kappa (l, r) concl_converted =
             args;
         val ordinary = is_eq_relation kappa andalso forall (is_eq_relation o #rel o #2) args;
       in
-        if ordinary andalso not strict then Ordinary
+        if ordinary andalso not by_shape then Ordinary
         else
           (case get_first (fn check => check ())
               [check_args, check_frozen, check_new, check_determined, check_hyps] of
@@ -987,8 +979,7 @@ fun relation_refusal ctxt pr R =
     fun p () = Lazy.force pr;
     val (head, args) =
       Term.strip_comb (Object_Logic.drop_judgment ctxt (Envir.beta_norm (R $ Bound 1 $ Bound 0)));
-    val head_ok =
-      (case head of Const _ => true | Free (x, _) => Variable.is_fixed ctxt x | _ => false);
+    val head_ok = fixed_head ctxt head;
     val args_ok =
       length (filter (fn t => t = Bound 1) args) = 1 andalso
       length (filter (fn t => t = Bound 0) args) = 1 andalso
@@ -1018,8 +1009,8 @@ fun first_relation (rule: ext_cong) =
   #rel (the (find_first (not o is_eq_relation o #rel)
     (sort (int_ord o apply2 #index) (#premises rule))));
 
-(*the reading of th0 under a declaration (add) or a deletion; strict as read_extended*)
-fun read_rule strict add ctxt named th0 =
+(*the reading of th0 under a declaration (add) or a deletion; by_shape as read_extended*)
+fun read_rule by_shape add ctxt named th0 =
   let
     val thy = Proof_Context.theory_of ctxt;
     val thm = prepare_rule ctxt th0;
@@ -1031,18 +1022,15 @@ fun read_rule strict add ctxt named th0 =
     fun p () = Lazy.force pr;
     val fail = refused pr thm;
     fun reading kappa lr converted =
-      read_extended strict ctxt pr thm kappa lr converted;
+      read_extended by_shape ctxt pr thm kappa lr converted;
     (*the pairs of places of arguments of the head of prop that apply one constant or fixed
       variable to as many arguments*)
     fun shaped_conclusion prop =
       let
-        val args = snd (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
+        val args = head_args ctxt prop;
         fun application t =
-          (case Term.strip_comb t of
-            (f as Const _, us) => SOME (f, length us)
-          | (f as Free (x, _), us) =>
-              if Variable.is_fixed ctxt x then SOME (f, length us) else NONE
-          | _ => NONE);
+          let val (f, us) = Term.strip_comb t
+          in if fixed_head ctxt f then SOME (f, length us) else NONE end;
         val places = 0 upto length args - 1;
         fun related j k =
           (case (application (nth args j), application (nth args k)) of
@@ -1064,9 +1052,9 @@ fun read_rule strict add ctxt named th0 =
           (case (add, reflexivity_relation ctxt concl) of
             (true, SOME R) => fail (reflexivity_declared true (p ()) R)
           | _ =>
-              (*strict (rule_kind): the relation by the shape, the one pair of arguments of
+              (*by_shape (rule_kind): the relation by the shape, the one pair of arguments of
                 the head that apply one constant or fixed variable to as many arguments*)
-              (case if strict then shaped_conclusion concl else [] of
+              (case if by_shape then shaped_conclusion concl else [] of
                 [jk] =>
                   (case relation_at ctxt concl jk of
                     SOME (kappa, lr) => reading kappa lr false
@@ -1440,14 +1428,12 @@ fun covers_extended_cong ctxt general copy =
 
 local
 
-fun head_args ctxt prop = #2 (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
-
 (*the pairs (x, y) that a conclusion P may relate: distinct variables of one type that are
   arguments of its head and occur nowhere else in P, the place of x first*)
 fun candidate_pairs ctxt concl =
   let
     val vs =
-      map_filter (fn Var v => if occurrences v concl = 1 then SOME v else NONE | _ => NONE)
+      map_filter (fn Var v => if var_occurrences v concl = 1 then SOME v else NONE | _ => NONE)
         (head_args ctxt concl);
     fun pairs (v :: ws) = map (pair v) (filter (fn w => #2 w = #2 v) ws) @ pairs ws
       | pairs [] = [];
