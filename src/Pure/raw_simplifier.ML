@@ -2017,7 +2017,8 @@ fun snapshot (cache: cache) =
        keep set_members, keep numbers, keep next_set, keep steps, keep subsets, keep last];
   in fn () => List.app (fn restore => restore ()) restores end;
 
-(*what a call has when its simpset has extended rules*)
+(*what a call has when its simpset has extended rules; eq_conv and root_step take the counters
+  of the context they are given*)
 type ext_run =
  {id: serial,                                   (*the call, as the slot of contexts names it*)
   compare: bool,                                (*extended_cong_compare_choices*)
@@ -4902,7 +4903,7 @@ and nonmut_impc run skel ext ct ctxt =
   end;
 
 (*one call: its run; with extended rules, eq_conv starts another traversal of this call, sharing
-  its cache, with the counters of the context it is given*)
+  its cache*)
 fun bottomc (mode, prover, maxidx) ctxt0 ct =
   let
     val stats = Simp_Stats.get ctxt0;
@@ -4915,7 +4916,6 @@ fun bottomc (mode, prover, maxidx) ctxt0 ct =
         val id = serial ();
         val cache = new_cache ();
         val compare = Config.get ctxt0 extended_cong_compare_choices;
-        (*every closure takes the counters of the context it is given*)
         fun run_of stats : run =
           {mode = mode, prover = prover, maxidx = maxidx, stats = stats,
             ext = SOME {id = id, compare = compare, cache = cache,

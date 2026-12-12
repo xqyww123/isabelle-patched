@@ -643,6 +643,8 @@ fun converse R =
 fun var_occurrences v t =
   Term.fold_aterms (fn Var w => if w = v then Integer.add 1 else I | _ => I) t 0;
 
+fun head_args ctxt prop = #2 (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
+
 (*a constant or a fixed variable*)
 fun fixed_head _ (Const _) = true
   | fixed_head ctxt (Free (x, _)) = Variable.is_fixed ctxt x
@@ -678,13 +680,12 @@ fun reflexivity_relation ctxt concl =
       if not (is_eq_relation U) andalso l aconv r andalso is_Var l then SOME U else NONE
   | NONE =>
       let
-        val body = Object_Logic.drop_judgment ctxt concl;
-        val args = snd (Term.strip_comb body);
+        val args = head_args ctxt concl;
         fun places v =
           map_filter I (map_index (fn (k, t) => if t = Var v then SOME k else NONE) args);
         val twice =
           distinct (op =) (map_filter (fn Var v => SOME v | _ => NONE) args)
-          |> filter (fn v => var_occurrences v body = 2 andalso length (places v) = 2);
+          |> filter (fn v => var_occurrences v concl = 2 andalso length (places v) = 2);
       in
         (case map places twice of
           [[i, j]] => Option.map #1 (relation_at ctxt concl (i, j))
@@ -732,7 +733,7 @@ fun read_premise by_shape ctxt ts us prem =
       | _ => Condition);
     fun shaped () =
       let
-        val args = snd (Term.strip_comb (Object_Logic.drop_judgment ctxt' concl));
+        val args = head_args ctxt' concl;
         val places = 0 upto length args - 1;
         fun related i =
           map_filter (fn k =>
@@ -1023,7 +1024,7 @@ fun read_rule by_shape add ctxt named th0 =
       variable to as many arguments*)
     fun shaped_conclusion prop =
       let
-        val args = snd (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
+        val args = head_args ctxt prop;
         fun application t =
           let val (f, us) = Term.strip_comb t
           in if fixed_head ctxt f then SOME (f, length us) else NONE end;
@@ -1423,8 +1424,6 @@ fun covers_extended_cong ctxt general copy =
 (* the kind of a reasoning rule *)
 
 local
-
-fun head_args ctxt prop = #2 (Term.strip_comb (Object_Logic.drop_judgment ctxt prop));
 
 (*the pairs (x, y) that a conclusion P may relate: distinct variables of one type that are
   arguments of its head and occur nowhere else in P, the place of x first*)
