@@ -345,8 +345,13 @@ fun gen_class prep_class_spec b raw_includes raw_supclasses raw_elems thy =
            mixin = Option.map (rpair true) eq_morph,
            export = export_morph})
     #> Class.register class sups params base_sort base_morph export_morph some_axiom some_assm_intro of_class
-    #> Global_Theory.store_thm (of_class_binding, of_class)))
-    |> snd
+    #> (fn thy =>
+      let val first = serial () in
+        thy
+        |> Global_Theory.store_thm (of_class_binding, of_class) |> snd
+        |> Locale.record_names class first NONE
+      end)))
+    |> (fn thy => thy |> Config.get_global thy Locale.hide_class_locales ? Locale.hide class)
     |> Named_Target.init includes class
     |> pair class
   end;

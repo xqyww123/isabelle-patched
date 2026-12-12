@@ -84,6 +84,13 @@ sig
   val registrations_of: Context.generic -> string -> (string * morphism) list
   val add_dependency: string -> registration -> theory -> theory
 
+  (* Hiding locales *)
+  val record_names: string -> serial -> string option -> theory -> theory
+  val hide: string -> theory -> theory
+  val hide_all: theory -> theory
+  val hide_class_locales: bool Config.T
+  val check_enabled: theory -> unit
+
   (* Diagnostic *)
   val get_locales: theory -> string list
   val locale_notes: theory -> string -> (string * Attrib.fact list) list
@@ -742,16 +749,175 @@ val _ = Theory.setup
     "back-chain all introduction rules of locales");
 
 
+(*** Hiding locales ***)
+
+(* data *)
+
+(*the names that a locale's declaration or one of its targets made in one
+  theory: their entries have serials from the record's key to last and, with a
+  path, full names under it*)
+type record = {locale: string, theory: string, last: serial, path: string option};
+
+structure Hiding = Theory_Data
+(
+  type T =
+   {records: record Inttab.table,
+    hidden: Symtab.set,
+    disabled: bool,  (*hide_all called: no new locales*)
+    rehide: Symtab.set};  (*hidden in some parent theory, not in all*)
+  val empty: T =
+    {records = Inttab.empty, hidden = Symtab.empty, disabled = false, rehide = Symtab.empty};
+  fun merge
+    ({records = records1, hidden = hidden1, disabled = disabled1, rehide = rehide1},
+     {records = records2, hidden = hidden2, disabled = disabled2, rehide = rehide2}) : T =
+    let
+      fun add_missing tab1 tab2 =
+        Symtab.fold (fn (name, ()) => not (Symtab.defined tab2 name) ? Symtab.insert_set name) tab1;
+    in
+     {records = Inttab.merge (K true) (records1, records2),
+      hidden = Symtab.merge (K true) (hidden1, hidden2),
+      disabled = disabled1 orelse disabled2,
+      rehide =
+        Symtab.merge (K true) (rehide1, rehide2)
+        |> add_missing hidden1 hidden2
+        |> add_missing hidden2 hidden1}
+    end;
+);
+
+fun map_hiding f =
+  Hiding.map (fn {records, hidden, disabled, rehide} =>
+    let val (records', hidden', disabled', rehide') = f (records, hidden, disabled, rehide)
+    in {records = records', hidden = hidden', disabled = disabled', rehide = rehide'} end);
+
+fun map_records f = map_hiding (fn (r, h, d, x) => (f r, h, d, x));
+fun map_hidden f = map_hiding (fn (r, h, d, x) => (r, f h, d, x));
+fun map_disabled f = map_hiding (fn (r, h, d, x) => (r, h, f d, x));
+fun map_rehide f = map_hiding (fn (r, h, d, x) => (r, h, d, f x));
+
+
+(* names *)
+
+type name_space_ops =
+ {space: theory -> Name_Space.T,
+  hide: string -> theory -> theory,
+  alias: binding -> string -> theory -> theory};
+
+val name_spaces: name_space_ops list =
+ [{space = Consts.space_of o Sign.consts_of, hide = Sign.hide_const true,
+   alias = Sign.const_alias},
+  {space = Facts.space_of o Global_Theory.facts_of, hide = Global_Theory.hide_fact true,
+   alias = Global_Theory.alias_fact},
+  {space = Sign.type_space, hide = Sign.hide_type true, alias = Sign.type_alias},
+  {space = locale_space, hide = Locales.map o Name_Space.hide_table true,
+   alias = fn b => fn name => fn thy =>
+    Locales.map (Name_Space.alias_table (Sign.naming_of thy) b name) thy}];
+
+(*the names whose entries the records cover*)
+fun covered_names (records: (serial * record) list) thy =
+  let
+    val by_theory =
+      fold (fn (first, {theory, last, path, ...}) => Symtab.cons_list (theory, (first, last, path)))
+        records Symtab.empty;
+    fun covered space name =
+      let val {theory_long_name, serial = i, ...} = Name_Space.the_entry space name in
+        Symtab.lookup_list by_theory theory_long_name |> exists (fn (first, last, path) =>
+          first <= i andalso i <= last andalso
+          (case path of NONE => true | SOME p => String.isPrefix (p ^ ".") name))
+      end;
+  in
+    if Symtab.is_empty by_theory then []
+    else
+      name_spaces |> maps (fn ops =>
+        let val space = #space ops thy
+        in map (pair ops) (filter (covered space) (Name_Space.get_names space)) end)
+  end;
+
+fun full_name_binding name =
+  let val (qualifiers, base) = split_last (Long_Name.explode name)
+  in fold_rev (Binding.qualify true) qualifiers (Binding.name base) end;
+
+(*the names the records cover: only the full name accesses each, and search does
+  not find it*)
+fun hide_names records thy =
+  let val names = covered_names records thy in
+    thy
+    |> fold (fn (ops, name) => #hide ops name) names
+    |> Sign.root_path
+    |> fold (fn (ops, name) => #alias ops (full_name_binding name) name) names
+    |> Sign.restore_naming thy
+    |> fold (fn (ops, name) => fn thy' =>
+        Search_Visibility.make_invisible [Search_Visibility.Find, Search_Visibility.Semantic]
+          (Name_Space.kind_of (#space ops thy'), name) thy') names
+  end;
+
+
+(* hiding *)
+
+(*invariant: every name of every hidden locale is hidden*)
+
+fun hide_locales locales thy =
+  let
+    val thy' = map_hidden (fn hidden => Symtab.merge (K true) (hidden, locales)) thy;
+    val records =
+      Inttab.fold (fn entry as (_, {locale, ...}: record) =>
+          Symtab.defined locales locale ? cons entry)
+        (#records (Hiding.get thy')) [];
+  in hide_names records thy' end;
+
+fun hide locale = hide_locales (Symtab.make_set [locale]);
+
+fun hide_all thy =
+  thy
+  |> map_disabled (K true)
+  |> hide_locales (Name_Space.fold_table (Symtab.insert_set o #1) (Locales.get thy) Symtab.empty);
+
+(*for the declarations of locales and classes and for their targets: the names
+  made since first, under the path if any; if the locale is hidden, hides them at
+  once*)
+fun record_names locale first path thy =
+  let
+    val record =
+      (first,
+        {locale = locale, theory = Context.theory_long_name thy, last = serial (), path = path});
+    val hidden = Symtab.defined (#hidden (Hiding.get thy)) locale;
+  in
+    thy
+    |> map_records (Inttab.update record)
+    |> hidden ? hide_names [record]
+  end;
+
+(*a merge shows the names that only some parent theories hid*)
+val _ =
+  Theory.setup (Theory.at_begin (fn thy =>
+    let val {rehide, ...} = Hiding.get thy in
+      if Symtab.is_empty rehide then NONE
+      else SOME (thy |> map_rehide (K Symtab.empty) |> hide_locales rehide)
+    end));
+
+val hide_class_locales =
+  Attrib.setup_config_bool \<^binding>\<open>hide_class_locales\<close> (K false);
+
+fun check_enabled thy =
+  if #disabled (Hiding.get thy)
+  then error "Locales are disabled and replaced by the concept command"
+  else ();
+
+
 (*** diagnostic commands and interfaces ***)
 
 fun get_locales thy = map #1 (Name_Space.dest_table (Locales.get thy));
 
 fun pretty_locales thy verbose =
-  Pretty.block
-    (Pretty.breaks
-      (Pretty.str "locales:" ::
-        map (Pretty.marks_str o #1)
-          (Name_Space.markups_table verbose (Proof_Context.init_global thy) (Locales.get thy))));
+  let val hidden = #hidden (Hiding.get thy) in
+    Pretty.block
+      (Pretty.breaks
+        (Pretty.str "locales:" ::
+          map (Pretty.marks_str o #1)
+            (Name_Space.dest_table (Locales.get thy)
+              |> not verbose ? filter_out (Symtab.defined hidden o #1)
+              |> Name_Space.markups_entries verbose (Proof_Context.init_global thy)
+                (locale_space thy))))
+  end;
 
 fun pretty_locale thy show_facts name =
   let
@@ -776,11 +942,14 @@ fun pretty_registrations ctxt name =
 
 fun pretty_locale_deps thy =
   let
+    val shown = not o Symtab.defined (#hidden (Hiding.get thy));
     fun make_node name =
      {name = name,
-      parents = map #name (dependencies_of thy name),
+      parents = filter shown (map #name (dependencies_of thy name)),
       body = pretty_locale thy false name};
-    val names = sort_strings (Name_Space.fold_table (cons o #1) (Locales.get thy) []);
+    val names =
+      sort_strings
+        (Name_Space.fold_table (fn (name, _) => shown name ? cons name) (Locales.get thy) []);
   in map make_node names end;
 
 type locale_dependency =

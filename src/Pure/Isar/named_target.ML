@@ -151,13 +151,27 @@ fun setup target includes =
   #> Data.put (SOME (target, null includes))
   #> Bundle.includes includes;
 
+(*a locale or class target records the names made between its opening and its
+  closing; they lie under the path of its background naming*)
 fun init_target includes target thy =
-  thy
-  |> Local_Theory.init
-     {background_naming = background_naming thy target,
-      setup = setup target includes,
-      conclude = I}
-     (operations target);
+  let
+    val naming = background_naming thy target;
+    val conclude =
+      (case locale_of_target (SOME target) of
+        SOME locale =>
+          let
+            val first = serial ();
+            val path = Long_Name.qualifier (Name_Space.full_name naming (Binding.name "x"));
+          in Local_Theory.background_theory (Locale.record_names locale first (SOME path)) end
+      | NONE => I);
+  in
+    thy
+    |> Local_Theory.init
+       {background_naming = naming,
+        setup = setup target includes,
+        conclude = conclude}
+       (operations target)
+  end;
 
 fun init includes ident thy = init_target includes (target_of_ident thy ident) thy;
 fun init_other includes other = init_target includes (Other other);

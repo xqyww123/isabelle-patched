@@ -888,6 +888,7 @@ fun gen_add_locale prep_include prep_decl
     val predicate_binding =
       if Binding.is_empty raw_predicate_binding then binding
       else raw_predicate_binding;
+    val first = serial ();  (*the names of the declaration, for Locale.record_names*)
     val ((a_statement, a_intro, a_axioms), (b_statement, b_intro, b_axioms), thy') =
       define_preds predicate_binding parms text thy;
     val pred_ctxt = Proof_Context.init_global thy';
@@ -926,6 +927,7 @@ fun gen_add_locale prep_include prep_decl
     val loc_ctxt = thy'
       |> Locale.register_locale binding (extra_tfrees, params)
           (asm, rev defs) (a_intro, b_intro) axioms hyp_spec [] (rev notes) (rev deps')
+      |> Locale.record_names name first NONE
       |> Named_Target.init includes name
       |> fold (fn (kind, facts) => Local_Theory.notes_kind kind facts #> snd) notes';
 
@@ -934,7 +936,11 @@ fun gen_add_locale prep_include prep_decl
 in
 
 val add_locale = gen_add_locale (K I) cert_declaration;
-val add_locale_cmd = gen_add_locale Bundle.check_name read_declaration;
+
+fun add_locale_cmd binding raw_predicate_binding raw_includes raw_import raw_body thy =
+ (Locale.check_enabled thy;
+  gen_add_locale Bundle.check_name read_declaration
+    binding raw_predicate_binding raw_includes raw_import raw_body thy);
 
 end;
 
