@@ -389,9 +389,12 @@ fun all_facts_of ctxt =
     val transfer = Global_Theory.transfer_theories thy;
     val local_facts = Proof_Context.facts_of ctxt;
     val global_facts = Global_Theory.facts_of thy;
+    fun invisible (name, _) =
+      Search_Visibility.is_invisible (Context.Proof ctxt) Search_Visibility.Find
+        (Markup.factN, name);
   in
    (Facts.dest_all (Context.Proof ctxt) false [global_facts] local_facts @
-     Facts.dest_all (Context.Proof ctxt) false [] global_facts)
+     filter_out invisible (Facts.dest_all (Context.Proof ctxt) false [] global_facts))
    |> maps Thm_Name.make_list
    |> map (apsnd transfer)
   end;

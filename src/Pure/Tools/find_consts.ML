@@ -103,7 +103,9 @@ fun pretty_consts ctxt raw_criteria =
     val criteria = map make_criterion raw_criteria;
 
     fun user_visible (c, _) =
-      if Consts.is_concealed (Proof_Context.consts_of ctxt) c
+      if Consts.is_concealed (Proof_Context.consts_of ctxt) c orelse
+        Search_Visibility.is_invisible (Context.Proof ctxt) Search_Visibility.Find
+          (Markup.constantN, c)
       then NONE else SOME low_ranking;
 
     fun eval_entry c =

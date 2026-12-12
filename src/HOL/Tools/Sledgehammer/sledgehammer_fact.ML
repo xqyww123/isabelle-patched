@@ -489,6 +489,8 @@ fun all_facts ctxt generous keywords add_ths chained css =
         if name0 <> "" andalso
            (Long_Name.is_hidden (Facts.intern facts name0) orelse
             ((Facts.is_concealed facts name0 orelse
+              Search_Visibility.is_invisible (Context.Proof ctxt) Search_Visibility.Find
+                (Markup.factN, name0) orelse
               (not generous andalso is_blacklisted_or_something name0)) andalso
              forall (not o member Thm.eq_thm_prop add_ths) ths)) then
           accum
