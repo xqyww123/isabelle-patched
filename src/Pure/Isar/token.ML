@@ -97,6 +97,9 @@ sig
   val name_of_src: src -> string * Position.T
   val args_of_src: src -> T list
   val checked_src: src -> bool
+  val check_src_with:
+    (Context.generic -> 'a Name_Space.table -> xstring * Position.T -> string * 'a) ->
+    Proof.context -> (Proof.context -> 'a Name_Space.table) -> src -> src * 'a
   val check_src: Proof.context -> (Proof.context -> 'a Name_Space.table) -> src -> src * 'a
   val pretty_src: Proof.context -> src -> Pretty.T
   val ident_or_symbolic: string -> bool
@@ -623,7 +626,8 @@ fun pretty_src ctxt src =
 fun checked_src (head :: _) = is_some (get_name head)
   | checked_src [] = true;
 
-fun check_src ctxt get_table src =
+(*check: Name_Space.check, or a function that reads more names*)
+fun check_src_with check ctxt get_table src =
   let
     val (head, args) = dest_src src;
     val table = get_table ctxt;
@@ -633,7 +637,7 @@ fun check_src ctxt get_table src =
     | NONE =>
         let
           val pos = pos_of head;
-          val (name, x) = Name_Space.check (Context.Proof ctxt) table (content_of head, pos);
+          val (name, x) = check (Context.Proof ctxt) table (content_of head, pos);
           val _ = Context_Position.report ctxt pos Markup.operator;
           val kind = Name_Space.kind_of (Name_Space.space_of_table table);
           fun print ctxt' =
@@ -642,6 +646,8 @@ fun check_src ctxt get_table src =
           val head' = closure (assign (SOME value) head);
         in (head' :: args, x) end)
   end;
+
+fun check_src ctxt = check_src_with Name_Space.check ctxt;
 
 
 
