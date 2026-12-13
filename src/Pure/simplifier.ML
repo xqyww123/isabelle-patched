@@ -72,6 +72,9 @@ sig
     | Extended of ext_cong      (*checked*)
     | Refused of string         (*a failed check, with its message*)
   val read_cong: Proof.context -> term option -> thm -> cong_reading
+  (*the relation of [cong "R"] read from the text R as the attribute reads it, in the form that
+    read_cong takes; ERROR where the text does not read*)
+  val read_cong_relation: Proof.context -> string -> term
   (*the rule read from the theorem, declared as the last of its head; NONE: nothing added,
     never an error; the frozen arguments are not warned*)
   val add_extended_cong: thm -> Context.generic -> Context.generic option
@@ -1383,7 +1386,7 @@ val relation_arg =
 
 (*the relation of [cong "R"], [cong del "R"]; an equality (\<equiv> or the object logic's) as
   written_equality*)
-fun read_cong_relation ctxt s =
+fun read_named_relation ctxt s =
   let val R = read_relation ctxt s in
     if is_equality ctxt (kernel_relation ctxt R)
     then written_equality (Term.domain_type (Term.fastype_of R))
@@ -1391,7 +1394,11 @@ fun read_cong_relation ctxt s =
   end;
 
 val cong_relation_arg =
-  Scan.peek (fn context => Args.named_term (read_cong_relation (Context.proof_of context)));
+  Scan.peek (fn context => Args.named_term (read_named_relation (Context.proof_of context)));
+
+(*the relation of [cong "R"] in the form read_cong takes; an equality there reads as Equality, as
+  cong_declaration reads a written one*)
+fun read_cong_relation ctxt s = kernel_relation ctxt (read_relation ctxt s);
 
 val cong_att =
   Scan.lift (Args.$$$ "entailment") |--
