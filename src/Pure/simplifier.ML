@@ -1120,7 +1120,7 @@ fun read_cong ctxt opt_R =
 (* the relation solvers: one pair shared by all relations *)
 
 (*the subgoal states a registered relation other than \<equiv> that does not mention its
-  parameters; closed by the relation's reflexivity, its conditions proved by the slot*)
+  parameters; closed by the relation's reflexivity, its conditions proved as conditions*)
 fun relation_solver_tac match ctxt =
   SUBGOAL (fn (goal, i) => fn st =>
     let
@@ -1135,7 +1135,7 @@ fun relation_solver_tac match ctxt =
           else
             (case Cong_Entailment.reflexivity ctxt (Thm.maxidx_of st) U of
               SOME refl0 =>
-                (case prove_refl_trans_conditions (simp_prover ctxt) ctxt refl0 of
+                (case prove_conditions (simp_prover ctxt) ctxt refl0 of
                   SOME refl => (if match then match_tac else resolve_tac) ctxt [refl] i st
                 | NONE => no_tac st)
             | NONE => no_tac st)
@@ -1211,8 +1211,7 @@ val _ = Theory.setup (set_symmetry symmetry_of);
 
 (*the checks of a relation to be registered, each with its complete text; then its
   transitivity rule as conds \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z, the latest fitting one whose
-  conditions pass.  The conditions of the reflexivity theorem and the transitivity rule are not
-  checked against the slot, whose items may come later*)
+  conditions pass*)
 fun check_registration ctxt R thm =
   let
     val pr = Lazy.lazy (fn () => rule_printer ctxt thm);
