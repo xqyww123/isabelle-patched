@@ -570,6 +570,19 @@ lemma equivp_symp: "equivp R \<Longrightarrow> R x y \<Longrightarrow> R y x"
 lemma equivp_transp: "equivp R \<Longrightarrow> R x y \<Longrightarrow> R y z \<Longrightarrow> R x z"
   by (erule equivpE, erule transpE)
 
+lemma equivp_cong:
+  assumes "equivp R" and "R x x'" and "R y y'"
+  shows "R x y = R x' y'"
+proof
+  assume "R x y"
+  from assms(1) equivp_symp [OF assms(1,2)] this have "R x' y" by (rule equivp_transp)
+  from assms(1) this assms(3) show "R x' y'" by (rule equivp_transp)
+next
+  assume "R x' y'"
+  from assms(1,2) this have "R x y'" by (rule equivp_transp)
+  from assms(1) this equivp_symp [OF assms(1,3)] show "R x y" by (rule equivp_transp)
+qed
+
 lemma equivp_rtranclp: "symp r \<Longrightarrow> equivp r\<^sup>*\<^sup>*"
   by(intro equivpI reflpI sympI transpI)(auto dest: sympD[OF symp_rtranclp])
 
@@ -670,5 +683,106 @@ lemma equivclp_trans [trans]: "\<lbrakk> equivclp r a b; equivclp r b c \<rbrakk
   using equivclp_OO_equivclp_le_equivclp[of r] by blast
 
 hide_const (open) proj
+
+
+subsection \<open>Relations for the simplifier\<close>
+
+text \<open>A fact \<open>conds \<Longrightarrow> equivp R\<close> or \<open>conds \<Longrightarrow> partial_preordering R\<close> declared
+  \<open>[simplifier_relation]\<close> registers \<open>R\<close> with the simplifier: its reflexivity theorem is
+  declared \<open>[cong "R"]\<close>, its transitivity rule \<open>[trans]\<close>; for \<open>equivp\<close> also its symmetry
+  rule \<open>[sym]\<close> and its own congruence rule \<open>[cong "R"]\<close>, with a premise \<open>p = p'\<close> for each
+  parameter \<open>p\<close> of \<open>R\<close>.  Every derived rule keeps the conditions.\<close>
+
+ML \<open>
+structure Simplifier_Relation =
+struct
+
+(*conds \<Longrightarrow> P t: whether P is equivp (else partial_preordering), and t*)
+fun dest_fact th =
+  (case Thm.concl_of th of
+    \<^Const_>\<open>Trueprop for \<open>\<^Const_>\<open>equivp _ for t\<close>\<close>\<close> => SOME (true, t)
+  | \<^Const_>\<open>Trueprop for \<open>\<^Const_>\<open>partial_preordering _ for t\<close>\<close>\<close> => SOME (false, t)
+  | _ => NONE);
+
+(*conds \<Longrightarrow> p = p' \<Longrightarrow> t x x' \<Longrightarrow> t y y' \<Longrightarrow> t x y = t' x' y'  from  conds \<Longrightarrow> equivp t,
+  where t' has p' in place of each argument p of its head other than the two related*)
+fun own_cong ctxt th =
+  let
+    val ((_, [th']), ctxt1) = Variable.import true [th] ctxt;
+    val t = (case dest_fact th' of SOME (_, t) => t | NONE => raise THM ("own_cong", 0, [th]));
+    val T = Term.domain_type (Term.fastype_of t);
+    val (names, ctxt2) = Variable.variant_fixes ["x", "x'", "y", "y'"] ctxt1;
+    val [x, x', y, y'] = map (fn n => Free (n, T)) names;
+    val (head, args) = Term.strip_comb (Envir.beta_norm (t $ x $ y));
+    val params = filter_out (fn u => u aconv x orelse u aconv y) args;
+    val (pnames, ctxt3) = Variable.variant_fixes (map (K "p") params) ctxt2;
+    val params' = map2 (fn n => fn p => Free (n, Term.fastype_of p)) pnames params;
+    fun at a b qs =
+      Term.list_comb (head,
+        #1 (fold_map (fn u => fn rest =>
+            if u aconv x then (a, rest) else if u aconv y then (b, rest) else (hd rest, tl rest))
+          args qs));
+    val conds = Thm.prems_of th';
+    val eqs = map2 (fn p => fn p' => HOLogic.mk_Trueprop (HOLogic.mk_eq (p, p'))) params params';
+    val rewritings = map HOLogic.mk_Trueprop [at x x' params, at y y' params];
+    val concl = HOLogic.mk_Trueprop (HOLogic.mk_eq (at x y params, at x' y' params'));
+    val base = th' RS @{thm equivp_cong};
+    fun tac {context, prems} =
+      let
+        val (cs, rest) = chop (length conds) prems;
+        val (es, rs) = chop (length eqs) rest;
+        val back = map (fn e => (e RS @{thm sym}) RS @{thm eq_reflection}) es;
+      in
+        rewrite_goals_tac context back THEN
+        HEADGOAL (resolve_tac context [base]) THEN
+        ALLGOALS (resolve_tac context (cs @ rs))
+      end;
+  in
+    Goal.prove ctxt3 [] (conds @ eqs @ rewritings) concl tac
+    |> singleton (Variable.export ctxt3 ctxt)
+  end;
+
+fun refused th context =
+  let val ((_, [th']), ctxt') = Variable.import true [th] (Context.proof_of context) in
+    error ("[simplifier_relation] needs a fact that concludes \"equivp R\" or \
+      \\"partial_preordering R\":\n" ^ Thm.string_of_thm ctxt' th')
+  end;
+
+fun declare th context =
+  (case dest_fact th of
+    NONE => if Cong_Entailment.written_by_user context then refused th context else context
+  | SOME (equiv, t) =>
+      let
+        fun apply att rule = Thm.attribute_declaration att rule;
+        fun derived rule = th RS rule;
+        (*a replayed copy whose rule cannot be derived is left out, as a copy that fails a check*)
+        fun cong context' =
+          let val ctxt' = Context.proof_of context' in
+            (case
+                if Cong_Entailment.written_by_user context' then SOME (own_cong ctxt' th)
+                else try (own_cong ctxt') th of
+              SOME rule => apply (Simplifier.cong_named t) rule context'
+            | NONE => context')
+          end;
+      in
+        (*the transitivity rule before the registration, which would warn of its absence*)
+        if equiv then
+          context
+          |> apply Calculation.trans_add (derived @{thm equivp_transp})
+          |> apply Calculation.sym_add (derived @{thm equivp_symp})
+          |> apply (Simplifier.cong_named t) (derived @{thm equivp_reflp})
+          |> cong
+        else
+          context
+          |> apply Calculation.trans_add (derived @{thm partial_preordering.trans})
+          |> apply (Simplifier.cong_named t) (derived @{thm partial_preordering.refl})
+      end);
+
+end;
+\<close>
+
+attribute_setup simplifier_relation =
+  \<open>Scan.succeed (Thm.declaration_attribute Simplifier_Relation.declare)\<close>
+  "register a relation with the simplifier by a fact equivp R or partial_preordering R"
 
 end

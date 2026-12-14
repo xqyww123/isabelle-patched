@@ -164,10 +164,6 @@ sig
     fails*)
   val prove_conditions: (Proof.context -> thm -> thm option) -> Proof.context -> thm ->
     thm option
-  (*the same for the conditions of a reflexivity theorem or transitivity rule: one that no
-    item of the slot accepts is not proved*)
-  val prove_refl_trans_conditions: (Proof.context -> thm -> thm option) -> Proof.context ->
-    thm -> thm option
   datatype proc_kind = Simproc | Congproc of bool
   val cert_simproc: theory ->
     {name: string, kind: proc_kind, lhss: term list,
@@ -201,6 +197,10 @@ sig
     V x y \<Longrightarrow> conds \<Longrightarrow> V y x with its own variables above the given index*)
   val set_symmetry: (Proof.context -> int -> term -> thm option) -> theory -> theory
   val symmetry: Proof.context -> int -> term -> thm option
+  (*extended_cong: the transitivity rule of a relation instance V where it is used,
+    conds \<Longrightarrow> V x y \<Longrightarrow> V y z \<Longrightarrow> V x z with its own variables above the given index*)
+  val set_transitivity: (Proof.context -> int -> term -> thm option) -> theory -> theory
+  val transitivity: Proof.context -> int -> term -> thm option
   val rewrite_cterm: bool * bool * bool ->
     (Proof.context -> thm -> thm option) -> Proof.context -> conv
   val rewrite_term: theory -> thm list -> (term -> term option) list -> term -> term
@@ -966,8 +966,9 @@ fun concl_is_eq thm =
     Const ("Pure.eq", _) $ _ $ _ => true
   | _ => false);
 
-(*extended_cong: the symmetry rule of a relation, looked up where it is used; the rules declared
-  [sym] come later (Calculation), so simplifier.ML installs the function, as for the judgment*)
+(*extended_cong: the symmetry and the transitivity rule of a relation, looked up where they are
+  used; the rules declared [sym], [trans] come later (Calculation), so simplifier.ML installs
+  the functions, as for the judgment*)
 structure Symmetry = Theory_Data
 (
   type T = Proof.context -> int -> term -> thm option;
@@ -977,6 +978,16 @@ structure Symmetry = Theory_Data
 
 val set_symmetry = Symmetry.put;
 fun symmetry ctxt = Symmetry.get (Proof_Context.theory_of ctxt) ctxt;
+
+structure Transitivity = Theory_Data
+(
+  type T = Proof.context -> int -> term -> thm option;
+  val empty: T = fn _ => fn _ => K NONE;
+  fun merge (transitivity, _) = transitivity;
+);
+
+val set_transitivity = Transitivity.put;
+fun transitivity ctxt = Transitivity.get (Proof_Context.theory_of ctxt) ctxt;
 
 (*extended_cong: conds \<Longrightarrow> U l r  turned round by the symmetry rule of U:
   conds \<Longrightarrow> C \<Longrightarrow> U r l,  C the conditions of that rule; NONE: U has no symmetry rule, or its
@@ -2562,9 +2573,6 @@ fun discharge_by prove n th =
 (*the first n premises of th, each proved as a condition*)
 fun discharge run ctxt n th = discharge_by (prove_condition run ctxt) n th
 
-(*the same for the conditions of a reflexivity theorem or transitivity rule*)
-and discharge_refl_trans run ctxt n th = discharge_by (refl_trans_condition run ctxt) n th
-
 (*the only constructor of a member; NONE when a condition fails or the relation is
   no instance of a registered pattern*)
 and member_of (run: run) ctxt cR =
@@ -2578,13 +2586,12 @@ and member_of (run: run) ctxt cR =
         let
           val maxidx = Int.max (#maxidx run, Thm.maxidx_of_cterm cR);
           fun build () =
-            (case (Cong_Entailment.reflexivity ctxt maxidx R,
-                Cong_Entailment.transitivity ctxt maxidx R) of
+            (case (Cong_Entailment.reflexivity ctxt maxidx R, transitivity ctxt maxidx R) of
               (SOME refl0, SOME trans0) =>
-                (case discharge_refl_trans run ctxt (Thm.nprems_of refl0) refl0 of
+                (case discharge run ctxt (Thm.nprems_of refl0) refl0 of
                   NONE => NONE
                 | SOME refl =>
-                    (case discharge_refl_trans run ctxt (Thm.nprems_of trans0 - 2) trans0 of
+                    (case discharge run ctxt (Thm.nprems_of trans0 - 2) trans0 of
                       NONE => NONE
                     | SOME trans =>
                         let
@@ -2741,13 +2748,7 @@ and prove_condition (run: run) ctxt ct =
                     (tick run Simp_Stats.Condition_Failures; add_answer run ctxt key NONE))
                 (! conditions);
           in result end)
-    end
-
-(*a condition of a reflexivity theorem or transitivity rule: one that no item of the slot
-  accepts is not proved, neither by the closure step nor by the prover*)
-and refl_trans_condition run ctxt ct =
-  if condition_accepted ctxt (Envir.beta_eta_contract (Thm.term_of ct))
-  then prove_condition run ctxt ct else NONE;
+    end;
 
 
 (* relations compared at a place *)
@@ -4960,7 +4961,7 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
   end;
 
 (*extended_cong: a run of its own for the conditions (the relation solvers)*)
-fun gen_prove_conditions discharge prover ctxt th =
+fun prove_conditions prover ctxt th =
   let
     val cache = new_cache ();
     val id = serial ();
@@ -4976,9 +4977,6 @@ fun gen_prove_conditions discharge prover ctxt th =
   in
     discharge (run_of (Simp_Stats.get ctxt)) (install_root cache id ctxt) (Thm.nprems_of th) th
   end;
-
-fun prove_conditions prover = gen_prove_conditions discharge prover;
-fun prove_refl_trans_conditions prover = gen_prove_conditions discharge_refl_trans prover;
 
 val simple_prover =
   SINGLE o (fn ctxt => ALLGOALS (resolve_tac ctxt (prems_of ctxt)));
