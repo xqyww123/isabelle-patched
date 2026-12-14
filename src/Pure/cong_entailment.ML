@@ -20,8 +20,7 @@ signature CONG_ENTAILMENT =
 sig
   (*registered relations*)
   val register_relation: (Proof.context -> conv) ->
-    {relation: term, reflexivity: thm, transitivity: thm} ->
-    Context.generic -> Context.generic
+    {relation: term, reflexivity: thm} -> Context.generic -> Context.generic
   val has_relations: Proof.context -> bool
     (*a relation other than == is registered*)
   val read_statement: Proof.context -> term -> (term * (term * term)) option
@@ -36,14 +35,11 @@ sig
       abstraction of the body*)
   val reflexivity: Proof.context -> int -> term -> thm option
     (*maxidx of the term being simplified; C_1 ==> ... ==> C_k ==> V ?x ?x, its
-      conditions as premises*)
-  val transitivity: Proof.context -> int -> term -> thm option
-    (*maxidx; C_1 ==> ... ==> C_k ==> V ?x ?y ==> V ?y ?z ==> V ?x ?z.  Both:
-      the theorem's own variables lie above maxidx; V, in beta-eta normal form,
-      is matched by a registered pattern, as it was registered or with its
-      parameters in normal form; the latest such registration answers, and the
-      theorem is about V as given; NONE: V is neither == nor an instance of such
-      a pattern*)
+      conditions as premises: the theorem's own variables lie above maxidx; V,
+      in beta-eta normal form, is matched by a registered pattern, as it was
+      registered or with its parameters in normal form; the latest such
+      registration answers, and the theorem is about V as given; NONE: V is
+      neither == nor an instance of such a pattern*)
   val entailment_of_reflexivity: cterm -> thm -> cterm * cterm -> thm
     (*R and  conds ==> R ?a ?a  (?a in neither R nor conds, as reflexivity
       returns it; conds may be discharged already) build the theorem once; the
@@ -59,9 +55,9 @@ sig
     (*the term: a relation 'a => 'a => prop whose shape picks the related terms
       of the conclusion, its parameters and types not checked; the conclusion
       relation then need not be registered; NONE: the registry reads the
-      conclusion.  ERROR where written_by_user holds, silent elsewhere; a rule
-      that passes both passes of the checks is stored and walked, never refused
-      afterwards*)
+      conclusion.  ERROR with text 1-4, 6-9, 12 or 13 where written_by_user
+      holds, silent elsewhere; a rule that passes both passes of the checks is
+      stored and walked, never refused afterwards*)
   val reads_as_rule: Proof.context -> term option -> thm -> bool
     (*the term as for declare_rule: th passes the first pass of the checks of
       declare_rule, the pass whose failure is the ERROR; the answer depends
@@ -91,17 +87,19 @@ sig
         passed to entailed, from a kept general theorem when there is one;
         calling it cannot fail*)}
   datatype answer =
-    No_Rule   (*no path from T to S*)
+    No_Rule   (*the search finds no path from T to S*)
   | Entails of
      {first: entailment,
-        (*the least path: fewest conditional rules, then fewest steps, then the
-          later stored rules from S*)
+        (*the least of the paths the search finds: fewest conditional rules,
+          then fewest steps, then the later stored rules from S*)
       ties: unit -> entailment list
         (*the other paths of the same cost, in the same order; searched at the
           first call, kept in the cache*)}
   val entailed: Proof.context -> term -> term -> answer
     (*T, then S; where T aconv S, the path of no rule: no condition, no ties,
-      not kept in the cache*)
+      not kept in the cache.  T == is answered only through declared rules whose
+      premise relation is ==: the reflexivity of a registered relation is not in
+      the table; that entailment is entailment_of_reflexivity's*)
   val trace: bool Config.T
     (*"cong_entailment_trace": stores, silent refusals; for a question the
       lookup at S, what each walk takes, arrivals, the stop, the answer, and
@@ -503,18 +501,17 @@ fun merge_tables (table1, table2) =
 (*A registered pattern is recognised in two forms: as it was registered, and
   with its parameters in normal form where that is another pattern with all the
   variables of the first.  Each form has its statement about the two variables
-  of the registration, which is a key of the registry, and the two theorems
-  about it, trimmed.*)
+  of the registration, which is a key of the registry, and the reflexivity
+  theorem about it, trimmed.*)
 
-type form =
- {pattern: term, statement: term, reflexivity: thm, transitivity: thm};
+type form = {pattern: term, statement: term, reflexivity: thm};
 
 type registration =
  {written: form,
   normal: form option,
   related: (indexname * typ) * (indexname * typ),
   identity: term,   (*both patterns, their variables renamed canonically*)
-  given: thm * thm};   (*the theorems as registered*)
+  given: thm};   (*the reflexivity theorem as registered*)
 
 fun forms_of ({written, normal, ...}: registration) =
   written :: the_list normal;
@@ -530,15 +527,13 @@ val equality: registration =
     val aT = TVar (("'a", 0), []);
     val pattern = Const ("Pure.eq", aT --> aT --> propT);
     val l = (("l", 0), aT) and r = (("r", 0), aT);
-    val given as (refl, trans) =
-      (Thm.trim_context Drule.reflexive_thm,
-       Thm.trim_context Drule.transitive_thm);
+    val refl = Thm.trim_context Drule.reflexive_thm;
   in
    {written =
      {pattern = pattern, statement = Logic.mk_equals (Var l, Var r),
-      reflexivity = refl, transitivity = trans},
+      reflexivity = refl},
     normal = NONE, related = (l, r), identity = identity_of pattern NONE,
-    given = given}
+    given = refl}
   end;
 
 structure Data = Generic_Data
@@ -629,16 +624,14 @@ fun normal_form ctxt conv R =
 
 (* registration *)
 
-fun register_relation conv {relation, reflexivity, transitivity} context =
+fun register_relation conv {relation, reflexivity} context =
   let
     val ctxt = Context.proof_of context;
     val thy = Proof_Context.theory_of ctxt;
     val {registry, table} = Data.get context;
     val written = Envir.beta_eta_contract relation;
-    fun same ({written = {pattern, ...}, given = (refl, trans), ...}
-        : registration) =
-      pattern aconv written andalso Thm.eq_thm_prop (refl, reflexivity) andalso
-      Thm.eq_thm_prop (trans, transitivity);
+    fun same ({written = {pattern, ...}, given, ...} : registration) =
+      pattern aconv written andalso Thm.eq_thm_prop (given, reflexivity);
   in
     if exists same (Item_Net.content registry) then context
     else
@@ -679,8 +672,7 @@ fun register_relation conv {relation, reflexivity, transitivity} context =
                   ("register_relation: not a theorem of the relation", 0, [th]))
           end;
         val refl = about (Var l, Var l) reflexivity;
-        val trans = about (Var l, Var r) transitivity;
-        (*the statements of the relation rewritten to the normal form; the
+        (*the statement of the relation rewritten to the normal form; the
           conditions stay*)
         fun rewritten eq =
           let
@@ -690,26 +682,20 @@ fun register_relation conv {relation, reflexivity, transitivity} context =
                   apply_eq eq (Thm.cterm_of ctxt t, Thm.cterm_of ctxt u)
               | NONE => Conv.all_conv ct);
           in
-            (Conv.fconv_rule
-              (Conv.concl_conv (Thm.nprems_of refl) statement_conv) refl,
-             Conv.fconv_rule
-              (Conv.concl_conv (Thm.nprems_of trans - 2)
-                (Conv.implies_conv statement_conv
-                  (Conv.implies_conv statement_conv statement_conv))) trans)
+            Conv.fconv_rule
+              (Conv.concl_conv (Thm.nprems_of refl) statement_conv) refl
           end;
-        fun form pattern (refl, trans) : form =
+        fun form pattern refl : form =
           {pattern = pattern,
            statement = Envir.beta_eta_contract (pattern $ Var l $ Var r),
-           reflexivity = Thm.trim_context refl,
-           transitivity = Thm.trim_context trans};
+           reflexivity = Thm.trim_context refl};
         val registration: registration =
-         {written = form written (refl, trans),
+         {written = form written refl,
           normal =
             Option.map (fn (pattern, eq) => form pattern (rewritten eq)) normal,
           related = (l, r),
           identity = identity_of written (Option.map #1 normal),
-          given =
-           (Thm.trim_context reflexivity, Thm.trim_context transitivity)};
+          given = Thm.trim_context reflexivity};
       in
         Data.put
           {registry = Item_Net.update registration registry, table = table}
@@ -734,11 +720,9 @@ fun read_statement ctxt prop =
   read_registry (Proof_Context.theory_of ctxt)
     (#registry (Data.get (Context.Proof ctxt))) prop;
 
-local
-
 (*the form that answers: of the latest registration that matches, the written
   form first*)
-fun registered select ctxt maxidx V =
+fun reflexivity ctxt maxidx V =
   let
     val thy = Proof_Context.theory_of ctxt;
     val shift = maxidx + 1;
@@ -746,20 +730,13 @@ fun registered select ctxt maxidx V =
       match_from thy (Logic.incr_indexes ([], shift) (#pattern form)) V
         empty_env
       |> Option.map (fn env =>
-        Thm.incr_indexes shift (Thm.transfer' ctxt (select form))
+        Thm.incr_indexes shift (Thm.transfer' ctxt (#reflexivity form))
         |> instantiate (instantiation ctxt env));
   in
     Item_Net.retrieve_matching (#registry (Data.get (Context.Proof ctxt)))
       (body_of V)
     |> get_first (get_first about o forms_of)
   end;
-
-in
-
-val reflexivity = registered #reflexivity;
-val transitivity = registered #transitivity;
-
-end;
 
 
 (* from reflexivity: conds ==> t == u ==> R t u *)
