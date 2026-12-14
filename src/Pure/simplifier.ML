@@ -64,8 +64,8 @@ sig
   val safe_solver_tac: Proof.context -> int -> tactic
   val safe_solver: solver
   val prune_params_tac: Proof.context -> tactic
-  (*extended_cong: a theorem read as a congruence rule; the relation argument, if any, is a
-    relation 'a => 'a => prop*)
+  (*extended_cong: a theorem read as a congruence rule; the relation argument, if any, as
+    [cong "R"] reads it, registered or not: as written, or as the kernel has it ('a => 'a => prop)*)
   datatype cong_reading =
       Ordinary                  (*no registered relation other than \<equiv> in it*)
     | Reflexivity of term       (*C \<Longrightarrow> R x x: the relation R*)
@@ -77,13 +77,14 @@ sig
   val read_cong_relation: Proof.context -> string -> term
   (*[cong "R"] with the relation R given as a term (HOL's [simplifier_relation])*)
   val cong_named: term -> attribute
-  (*the rule read from the theorem, declared as the last of its head; NONE: nothing added,
-    never an error; the frozen arguments are not warned*)
-  val add_extended_cong: thm -> Context.generic -> Context.generic option
-  val del_extended_cong: thm -> Context.generic -> Context.generic
-  (*covers_extended_cong ctxt general copy: general does at copy's left side what copy does,
-    so concept need not import copy; false unless both are extended congruence rules*)
-  val covers_extended_cong: Proof.context -> thm -> thm -> bool
+  (*the rule read from the theorem as read_cong reads it, declared as the last of its head;
+    NONE: nothing added; never an error or a warning*)
+  val add_extended_cong: term option -> thm -> Context.generic -> Context.generic option
+  val del_extended_cong: term option -> thm -> Context.generic -> Context.generic
+  (*covers_extended_cong ctxt opt_R general copy: general does at copy's left side what copy
+    does, so concept need not import copy; both are read under opt_R, so a relation given must
+    fit both, as the general rule's does; false unless both are extended congruence rules*)
+  val covers_extended_cong: Proof.context -> term option -> thm -> thm -> bool
   (*extended_cong: the kind of a reasoning rule, for the declaration that fits it: [trans],
     [sym], [cong "R"], [cong entailment], [cong]; each relation as written in [cong "R"]; read
     by the shape, registered or not, with what the declaration lacks here: a reflexivity
@@ -1159,7 +1160,9 @@ fun read_cong ctxt opt_R =
   read_rule false true ctxt
     (case opt_R of
       NONE => From_Theorem
-    | SOME R => if is_equality ctxt R then Equality else Relation R);
+    | SOME R =>
+        let val R' = kernel_relation ctxt R
+        in if is_equality ctxt R' then Equality else Relation R' end);
 
 
 (* the relation solvers: one pair shared by all relations *)
@@ -1489,18 +1492,18 @@ val cong_att =
 val cong_modifier_add = cong_attribute true Modifier;
 val cong_modifier_del = cong_attribute false Modifier;
 
-fun add_extended_cong th context =
-  (case read_cong (Context.proof_of context) NONE th of
+fun add_extended_cong opt_R th context =
+  (case read_cong (Context.proof_of context) opt_R th of
     Extended rule => SOME (map_simpset (add_ext_cong rule) context)
   | _ => NONE);
 
-fun del_extended_cong th context =
-  (case read_cong (Context.proof_of context) NONE th of
+fun del_extended_cong opt_R th context =
+  (case read_cong (Context.proof_of context) opt_R th of
     Extended rule => map_simpset (del_ext_cong rule) context
   | _ => context);
 
-fun covers_extended_cong ctxt general copy =
-  (case (read_cong ctxt NONE general, read_cong ctxt NONE copy) of
+fun covers_extended_cong ctxt opt_R general copy =
+  (case (read_cong ctxt opt_R general, read_cong ctxt opt_R copy) of
     (Extended G, Extended C) => ext_covers ctxt G C
   | _ => false);
 
