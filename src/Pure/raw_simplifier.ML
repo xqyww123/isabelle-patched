@@ -197,6 +197,10 @@ sig
     V x y \<Longrightarrow> conds \<Longrightarrow> V y x with its own variables above the given index*)
   val set_symmetry: (Proof.context -> int -> term -> thm option) -> theory -> theory
   val symmetry: Proof.context -> int -> term -> thm option
+  (*extended_cong: the transitivity rule of a relation instance V where it is used,
+    conds \<Longrightarrow> V x y \<Longrightarrow> V y z \<Longrightarrow> V x z with its own variables above the given index*)
+  val set_transitivity: (Proof.context -> int -> term -> thm option) -> theory -> theory
+  val transitivity: Proof.context -> int -> term -> thm option
   val rewrite_cterm: bool * bool * bool ->
     (Proof.context -> thm -> thm option) -> Proof.context -> conv
   val rewrite_term: theory -> thm list -> (term -> term option) list -> term -> term
@@ -962,8 +966,9 @@ fun concl_is_eq thm =
     Const ("Pure.eq", _) $ _ $ _ => true
   | _ => false);
 
-(*extended_cong: the symmetry rule of a relation, looked up where it is used; the rules declared
-  [sym] come later (Calculation), so simplifier.ML installs the function, as for the judgment*)
+(*extended_cong: the symmetry and the transitivity rule of a relation, looked up where they are
+  used; the rules declared [sym], [trans] come later (Calculation), so simplifier.ML installs
+  the functions, as for the judgment*)
 structure Symmetry = Theory_Data
 (
   type T = Proof.context -> int -> term -> thm option;
@@ -973,6 +978,16 @@ structure Symmetry = Theory_Data
 
 val set_symmetry = Symmetry.put;
 fun symmetry ctxt = Symmetry.get (Proof_Context.theory_of ctxt) ctxt;
+
+structure Transitivity = Theory_Data
+(
+  type T = Proof.context -> int -> term -> thm option;
+  val empty: T = fn _ => fn _ => K NONE;
+  fun merge (transitivity, _) = transitivity;
+);
+
+val set_transitivity = Transitivity.put;
+fun transitivity ctxt = Transitivity.get (Proof_Context.theory_of ctxt) ctxt;
 
 (*extended_cong: conds \<Longrightarrow> U l r  turned round by the symmetry rule of U:
   conds \<Longrightarrow> C \<Longrightarrow> U r l,  C the conditions of that rule; NONE: U has no symmetry rule, or its
@@ -2571,8 +2586,7 @@ and member_of (run: run) ctxt cR =
         let
           val maxidx = Int.max (#maxidx run, Thm.maxidx_of_cterm cR);
           fun build () =
-            (case (Cong_Entailment.reflexivity ctxt maxidx R,
-                Cong_Entailment.transitivity ctxt maxidx R) of
+            (case (Cong_Entailment.reflexivity ctxt maxidx R, transitivity ctxt maxidx R) of
               (SOME refl0, SOME trans0) =>
                 (case discharge run ctxt (Thm.nprems_of refl0) refl0 of
                   NONE => NONE
