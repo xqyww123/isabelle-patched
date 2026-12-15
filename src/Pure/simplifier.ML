@@ -731,19 +731,20 @@ datatype premise_reading =
     Condition
   | Argument of
      {arg: int, params: (string * typ) list, hyps: term list, rel: term, new: indexname * typ,
-      converted: bool, own: int};   (*the first \<And>-variable that rel mentions, or ~1*)
+      converted: bool, own: int,   (*the first \<And>-variable that rel mentions, or ~1*)
+      shaped: bool};   (*rel read by the shape: neither registered nor written*)
 
 (*a premise \<And>z. H \<Longrightarrow> S (t z) (u z), u the i-th variable of the right-hand side, S a
-  registered relation or written (read_prop_written).  by_shape (rule_kind): where neither reads
-  the premise, S by the shape, the two arguments of its head that are t z and u z*)
-fun read_premise by_shape written ctxt ts us prem =
+  registered relation or written (read_prop_written); where neither reads the premise, S by the
+  shape, the two arguments of its head that are t z and u z*)
+fun read_premise written ctxt ts us prem =
   let
     val params = Logic.strip_params prem;
     val (zs, ctxt') = Variable.variant_fixes (map #1 params) ctxt;
     val frees = map2 (fn z => fn (_, T) => Free (z, T)) zs params;
     val concl = Term.subst_bounds (rev frees, Logic.strip_assums_concl prem);
     fun abstract t = Envir.eta_contract (fold_rev Term.lambda frees t);
-    fun argument (S, (a, b), converted) =
+    fun argument shaped (S, (a, b), converted) =
       (case abstract b of
         b' as Var v =>
           (case find_index (fn u => u aconv b') us of
@@ -752,9 +753,12 @@ fun read_premise by_shape written ctxt ts us prem =
               if nth ts i aconv abstract a then
                 Argument {arg = i, params = params, hyps = Logic.strip_assums_hyp prem,
                   rel = S, new = v, converted = converted,
-                  own = find_index (fn z => Term.exists_subterm (fn t => t aconv z) S) frees}
+                  own = find_index (fn z => Term.exists_subterm (fn t => t aconv z) S) frees,
+                  shaped = shaped}
               else Condition)
       | _ => Condition);
+    (*the one pair (t, u) of places of the head, u a variable unlike t, t first; otherwise a
+      condition (R y y, R u t)*)
     fun shaped () =
       let
         val args = head_args ctxt' concl;
@@ -767,28 +771,35 @@ fun read_premise by_shape written ctxt ts us prem =
                 | _ => NONE)
               else NONE)
             places;
-        val found = maps related (filter (fn i => is_Var (nth us i)) (0 upto length us - 1));
+        val found =
+          maps related
+            (filter (fn i => is_Var (nth us i) andalso not (nth us i aconv nth ts i))
+              (0 upto length us - 1));
       in
         (case found of
-          [jk] =>
-            (case relation_at ctxt' concl jk of
-              SOME (S, ab) => argument (S, ab, false)
-            | NONE => Condition)
+          [jk as (j, k)] =>
+            if j > k then Condition
+            else
+              (case relation_at ctxt' concl jk of
+                SOME (S, ab) => argument true (S, ab, false)
+              | NONE => Condition)
         | _ => Condition)
       end;
   in
     (case read_prop_written ctxt' written concl of
-      SOME reading => argument reading
-    | NONE => if by_shape then shaped () else Condition)
+      SOME reading => argument false reading
+    | NONE => shaped ())
   end;
 
 (*a refusal of the rule thm: the text, then the rule, printed by the lazy printer pr*)
 fun refused pr thm text = Refused (with_thm (Lazy.force pr) thm text);
 
 (*the record of an extended rule, after the checks of its shape; Ordinary when every relation
-  in it is \<equiv>, with by_shape (rule_kind) only if it passes those checks too; written as
-  read_premise; pr prints the variables of thm*)
-fun read_extended by_shape written ctxt pr thm kappa (l, r) concl_converted =
+  in it is \<equiv>, with by_shape (rule_kind) only if it passes those checks too; a relation read
+  by the shape counts only if strict (a declaration that writes a relation), so that a rule
+  stock takes stays with stock otherwise; written as read_premise; pr prints the variables of
+  thm*)
+fun read_extended by_shape strict written ctxt pr thm kappa (l, r) concl_converted =
   let
     fun p () = Lazy.force pr;
     val fail = refused pr thm;
@@ -805,7 +816,7 @@ fun read_extended by_shape written ctxt pr thm kappa (l, r) concl_converted =
     else
       let
         val readings =
-          map (read_premise by_shape written (Variable.declare_thm thm ctxt) ts us) prems;
+          map (read_premise written (Variable.declare_thm thm ctxt) ts us) prems;
         (*the argument premises with their places among the premises*)
         val args =
           map_filter I (map_index (fn (j, Argument a) => SOME (j, a) | _ => NONE) readings);
@@ -883,7 +894,9 @@ fun read_extended by_shape written ctxt pr thm kappa (l, r) concl_converted =
                 | SOME v => SOME (hypothesis_mentions (p ()) (nth prems j) v (which v)))
               end)
             args;
-        val ordinary = is_eq_relation kappa andalso forall (is_eq_relation o #rel o #2) args;
+        val ordinary =
+          is_eq_relation kappa andalso
+            forall (fn (_, a) => is_eq_relation (#rel a) orelse not strict andalso #shaped a) args;
       in
         if ordinary andalso not by_shape then Ordinary
         else
@@ -1021,15 +1034,22 @@ fun relation_refusal ctxt pr R =
     else NONE
   end;
 
-(*what a declaration says of the relation of the rule: [cong "R"]; [cong] and [cong "(=)"],
-  the same, which declare ordinary rules only; [cong "R"] whose R a morphism instantiated by an
-  equality; nothing (the modifiers, the ML functions)*)
-datatype named = Relation of term | Equality | Instantiated_Equality | From_Theorem;
+(*what a declaration says of the relation of the rule: [cong "R"]; [cong], which declares
+  ordinary rules only; [cong "(=)"], the same, but its relations read by the shape count;
+  [cong "R"] whose R a morphism instantiated by an equality, its relations read by the shape
+  counting as in [cong "R"]; nothing (the modifiers, the ML functions)*)
+datatype named =
+  Relation of term | Equality | Written_Equality | Instantiated_Equality | From_Theorem;
 
 (*the relation of the first rewriting in the theorem that is not \<equiv>*)
 fun first_relation (rule: ext_cong) =
   #rel (the (find_first (not o is_eq_relation o #rel)
     (sort (int_ord o apply2 #index) (#premises rule))));
+
+(*the relations of the rule, other than \<equiv>, that are not registered*)
+fun unregistered_relations ctxt (rule: ext_cong) =
+  distinct (op aconv) (filter_out is_eq_relation (#concl rule :: map #rel (#premises rule)))
+  |> filter_out (fn R => is_some (Cong_Entailment.read_statement ctxt (#1 (statement R))));
 
 (*the reading of th0 under a declaration (add) or a deletion; by_shape as read_extended*)
 fun read_rule by_shape add ctxt named th0 =
@@ -1049,8 +1069,18 @@ fun read_rule by_shape add ctxt named th0 =
       (case named of
         Relation R0 => SOME (Logic.incr_indexes ([], Thm.maxidx_of thm + 1) R0)
       | _ => NONE);
+    (*a declaration that writes a relation (also where a morphism made it an equality), or
+      rule_kind: relations read by the shape count*)
+    val strict =
+      by_shape orelse
+        (case named of
+          Relation _ => true
+        | Written_Equality => true
+        | Instantiated_Equality => true
+        | From_Theorem => false
+        | Equality => false);
     fun reading kappa lr converted =
-      read_extended by_shape written ctxt pr thm kappa lr converted;
+      read_extended by_shape strict written ctxt pr thm kappa lr converted;
     (*the pairs of places of arguments of the head of prop that apply one constant or fixed
       variable to as many arguments*)
     fun shaped_conclusion prop =
@@ -1088,13 +1118,16 @@ fun read_rule by_shape add ctxt named th0 =
                     SOME (kappa, lr) => reading kappa lr false
                   | NONE => Ordinary)
               | _ => Ordinary)));
+    (*[cong] or [cong "(=)"]: an extended rule is refused*)
+    fun equality () =
+      (case from_theorem true of
+        Extended rule => fail (rewrites_by add (p ()) (first_relation rule))
+      | other => other);
   in
     (case named of
       From_Theorem => from_theorem false
-    | Equality =>
-        (case from_theorem true of
-          Extended rule => fail (rewrites_by add (p ()) (first_relation rule))
-        | other => other)
+    | Equality => equality ()
+    | Written_Equality => equality ()
     | Instantiated_Equality => from_theorem true
     | Relation R0 =>
         let
@@ -1162,7 +1195,7 @@ fun read_cong ctxt opt_R =
       NONE => From_Theorem
     | SOME R =>
         let val R' = kernel_relation ctxt R
-        in if is_equality ctxt R' then Equality else Relation R' end);
+        in if is_equality ctxt R' then Written_Equality else Relation R' end);
 
 
 (* the relation solvers: one pair shared by all relations *)
@@ -1361,9 +1394,8 @@ fun register_relation R th0 context =
 (*[cong], [cong del]; [cong "R"], [cong del "R"]; the modifiers simp cong:, cong add:, cong del:*)
 datatype source = Plain | Named of term | Modifier;
 
-(*an equality written in [cong "R"] is kept as a term that says no relation is named; no
-  morphism produces it, so a later application tells it from a relation that a morphism has
-  turned into an equality*)
+(*an equality written in [cong "R"] is kept as a term that no morphism produces, so a later
+  application tells it from a relation that a morphism has turned into an equality*)
 fun written_equality T = Term.dummy_pattern (T --> T --> propT);
 val is_written_equality = Term.is_dummy_pattern;
 
@@ -1373,15 +1405,6 @@ fun cong_declaration add source th context =
     val user = Cong_Entailment.written_by_user context;
     fun bad text = if user then error text else context;
     fun today () = map_simpset ((if add then add_cong else del_cong) th) context;
-    (*the relation of [cong "R"] where it is not registered yet*)
-    val unregistered =
-      (case source of
-        Named R =>
-          if is_written_equality R then NONE
-          else
-            let val R' = kernel_relation ctxt R
-            in if is_none (read_prop ctxt (#1 (statement R'))) then SOME R' else NONE end
-      | _ => NONE);
     fun extended (rule: ext_cong) =
      (if add andalso really_visible context then
         let
@@ -1400,7 +1423,8 @@ fun cong_declaration add source th context =
           else warning (with_thm pr thm (frozen_warning pr (map (nth ts) (#frozen rule))));
           if walked = written then ()
           else warning (with_thm pr (Drule.rearrange_prems perm thm) reordered_warning);
-          unregistered |> Option.app (fn R => warning (not_registered (printer ctxt [R]) R))
+          unregistered_relations ctxt rule
+          |> List.app (fn R => warning (not_registered (printer ctxt [R]) R))
         end
       else ();
       map_simpset ((if add then add_ext_cong else del_ext_cong) rule) context);
@@ -1418,7 +1442,7 @@ fun cong_declaration add source th context =
     (case source of
       Plain => declare Equality
     | Named R =>
-        if written then declare Equality
+        if written then declare Written_Equality
         else
           let val R' = kernel_relation ctxt R in
             if is_equality ctxt R' then declare Instantiated_Equality
@@ -1546,7 +1570,6 @@ fun rule_kind ctxt th =
     (*the one candidate that the rule fits*)
     fun the_one test = (case filter test candidates of [R] => SOME R | _ => NONE);
     val written = relation_term ctxt;
-    fun registered R = is_some (Cong_Entailment.read_statement ctxt (#1 (statement R)));
     (*an entailment, read by the registry where it reads the conclusion; otherwise by the one
       candidate whose two variables are also arguments of the head of the last premise (each
       pair in one order: the engine would read the other as the converse)*)
@@ -1580,14 +1603,8 @@ fun rule_kind ctxt th =
               rule*)
             (case read_rule true true ctxt From_Theorem thm of
               Extended rule =>
-                let
-                  val relations =
-                    distinct (op aconv)
-                      (filter_out is_eq_relation (#concl rule :: map #rel (#premises rule)));
-                in
-                  Extended_Rule (written (extended_relation rule),
-                    {unregistered = map written (filter_out registered relations)})
-                end
+                Extended_Rule (written (extended_relation rule),
+                  {unregistered = map written (unregistered_relations ctxt rule)})
             | reading =>
                 (case entailment () of
                   SOME (W, reg) => Entailment_Rule (written W, {registered = reg})
