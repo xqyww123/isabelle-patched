@@ -67,7 +67,7 @@ sig
   (*extended_cong: a theorem read as a congruence rule; the relation argument, if any, as
     [cong "R"] reads it, registered or not: as written, or as the kernel has it ('a => 'a => prop)*)
   datatype cong_reading =
-      Ordinary                  (*no registered relation other than \<equiv> in it*)
+      Ordinary                  (*neither an extended rule nor a reflexivity theorem; not checked*)
     | Reflexivity of term       (*C \<Longrightarrow> R x x: the relation R*)
     | Extended of ext_cong      (*checked*)
     | Refused of string         (*a failed check, with its message*)
@@ -77,6 +77,9 @@ sig
   val read_cong_relation: Proof.context -> string -> term
   (*[cong "R"] with the relation R given as a term (HOL's [simplifier_relation])*)
   val cong_named: term -> attribute
+  (*the relations Rs and the theorem th as the texts print them, the variables of all of them
+    named as fixed ones*)
+  val relation_texts: Proof.context -> thm -> term list -> string list * string
   (*the rule read from the theorem as read_cong reads it, declared as the last of its head;
     NONE: nothing added; never an error or a warning*)
   val add_extended_cong: term option -> thm -> Context.generic -> Context.generic option
@@ -734,9 +737,9 @@ datatype premise_reading =
       converted: bool, own: int,   (*the first \<And>-variable that rel mentions, or ~1*)
       shaped: bool};   (*rel read by the shape: neither registered nor written*)
 
-(*a premise \<And>z. H \<Longrightarrow> S (t z) (u z), u the i-th variable of the right-hand side, S a
-  registered relation or written (read_prop_written); where neither reads the premise, S by the
-  shape, the two arguments of its head that are t z and u z*)
+(*a premise \<And>z. H \<Longrightarrow> S (t z) (u z), u the i-th variable of the right-hand side and unlike t,
+  S a registered relation or written (read_prop_written); where neither reads the premise, S by
+  the shape, the two arguments of its head that are t z and u z*)
 fun read_premise written ctxt ts us prem =
   let
     val params = Logic.strip_params prem;
@@ -744,13 +747,14 @@ fun read_premise written ctxt ts us prem =
     val frees = map2 (fn z => fn (_, T) => Free (z, T)) zs params;
     val concl = Term.subst_bounds (rev frees, Logic.strip_assums_concl prem);
     fun abstract t = Envir.eta_contract (fold_rev Term.lambda frees t);
+    fun changes i = not (nth us i aconv nth ts i);
     fun argument shaped (S, (a, b), converted) =
       (case abstract b of
         b' as Var v =>
           (case find_index (fn u => u aconv b') us of
             ~1 => Condition
           | i =>
-              if nth ts i aconv abstract a then
+              if changes i andalso nth ts i aconv abstract a then
                 Argument {arg = i, params = params, hyps = Logic.strip_assums_hyp prem,
                   rel = S, new = v, converted = converted,
                   own = find_index (fn z => Term.exists_subterm (fn t => t aconv z) S) frees,
@@ -758,7 +762,7 @@ fun read_premise written ctxt ts us prem =
               else Condition)
       | _ => Condition);
     (*the one pair (t, u) of places of the head, u a variable unlike t, t first; otherwise a
-      condition (R y y, R u t)*)
+      condition (R u t)*)
     fun shaped () =
       let
         val args = head_args ctxt' concl;
@@ -773,8 +777,7 @@ fun read_premise written ctxt ts us prem =
             places;
         val found =
           maps related
-            (filter (fn i => is_Var (nth us i) andalso not (nth us i aconv nth ts i))
-              (0 upto length us - 1));
+            (filter (fn i => is_Var (nth us i) andalso changes i) (0 upto length us - 1));
       in
         (case found of
           [jk as (j, k)] =>
@@ -1462,6 +1465,10 @@ fun cong_attribute add source = Thm.declaration_attribute (cong_declaration add 
 
 fun cong_named R = cong_attribute true (Named R);
 
+fun relation_texts ctxt th Rs =
+  let val pr = printer ctxt (Thm.full_prop_of th :: Rs)
+  in (map (relation_text pr) Rs, Thm.string_of_thm (#ctxt pr) (#thm pr th)) end;
+
 fun entailment_attribute opt_R =
   Thm.declaration_attribute (fn th => fn context =>
     Cong_Entailment.declare_rule rewrite
@@ -1500,8 +1507,8 @@ fun read_named_relation ctxt s =
 val cong_relation_arg =
   Scan.peek (fn context => Args.named_term (read_named_relation (Context.proof_of context)));
 
-(*the relation of [cong "R"] in the form read_cong takes; an equality there reads as Equality, as
-  cong_declaration reads a written one*)
+(*the relation of [cong "R"] in the form read_cong takes; an equality there reads as
+  Written_Equality, as cong_declaration reads a written one*)
 fun read_cong_relation ctxt s = kernel_relation ctxt (read_relation ctxt s);
 
 val cong_att =

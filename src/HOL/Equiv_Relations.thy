@@ -749,37 +749,23 @@ fun refused th context =
       \\"partial_preordering R\":\n" ^ Thm.string_of_thm ctxt' th')
   end;
 
-(*whether t is the relation R of [simplifier_relation "R"] (as read_cong_relation reads it) with
-  values for R's variables, as [cong "R"] compares a written relation with a rule's*)
-fun is_instance thy th R t =
-  let
-    val T = Term.domain_type (Term.fastype_of t);
-    val t' =
-      Envir.beta_eta_contract
-        (Abs ("x", T, Abs ("y", T, HOLogic.mk_Trueprop (t $ Bound 1 $ Bound 0))));
-  in Pattern.matches thy (Logic.incr_indexes ([], Thm.maxidx_of th + 1) R, t') end;
+(*the relation R of [simplifier_relation "R"], read as [cong "R"] reads it, in the form of a
+  fact's relation (without the judgment): a morphism then acts on it as on the fact*)
+fun read_relation ctxt s =
+  (case Simplifier.read_cong_relation ctxt s of
+    Abs (x, T, Abs (y, U, \<^Const_>\<open>Trueprop for P\<close>)) =>
+      Envir.eta_contract (Abs (x, T, Abs (y, U, P)))
+  | R => R);
 
-(*the variables of th and R printed as fixed ones, those they share with one name; a relation
-  as the simplifier's texts print it, a compound one quoted*)
+(*whether t is R with values for R's variables, as [cong "R"] compares a written relation with
+  a rule's*)
+fun is_instance thy th R t =
+  Pattern.matches thy (Logic.incr_indexes ([], Thm.maxidx_of th + 1) R, Envir.beta_eta_contract t);
+
+(*the variables that th and R share print with one name*)
 fun other_relation th R t context =
-  let
-    val ctxt = Context.proof_of context;
-    val ((instT, inst), ctxt') = Variable.import_inst true [Thm.full_prop_of th, R] ctxt;
-    val term = Term_Subst.instantiate (instT, inst);
-    val th' =
-      Thm.instantiate
-        (TVars.map (K (Thm.ctyp_of ctxt')) instT, Vars.map (K (Thm.cterm_of ctxt')) inst) th;
-    fun text u =
-      let val s = Syntax.string_of_term ctxt' u
-      in (case u of _ $ _ => quote s | Abs _ => quote s | _ => s) end;
-    val written =
-      (case term R of
-        Abs (x, T, Abs (y, U, body)) =>
-          Envir.eta_contract (Abs (x, T, Abs (y, U, HOLogic.dest_Trueprop body)))
-      | R' => R');
-  in
-    error ("This fact is about the relation " ^ text (term t) ^ ", not about the relation " ^
-      text written ^ ":\n" ^ Thm.string_of_thm ctxt' th')
+  let val ([t', R'], th') = Simplifier.relation_texts (Context.proof_of context) th [t, R] in
+    error ("This fact is about the relation " ^ t' ^ ", not about the relation " ^ R' ^ ":\n" ^ th')
   end;
 
 (*the rules of the relation t of th declared*)
@@ -828,7 +814,7 @@ end;
 
 attribute_setup simplifier_relation =
   \<open>Scan.option (Scan.peek (fn context =>
-      Args.named_term (Simplifier.read_cong_relation (Context.proof_of context)))) >>
+      Args.named_term (Simplifier_Relation.read_relation (Context.proof_of context)))) >>
     (fn opt_R => Thm.declaration_attribute (Simplifier_Relation.declare opt_R))\<close>
   "register a relation with the simplifier by a fact equivp R or partial_preordering R"
 
