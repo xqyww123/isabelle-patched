@@ -637,8 +637,8 @@ fun register_relation conv {relation, reflexivity} context =
     else
       let
         (*the normal form is kept where it has every variable of the written
-          pattern: otherwise a condition of its theorems could have a variable
-          that no match binds*)
+          pattern: otherwise a condition of its reflexivity theorem could have a
+          variable that no match binds*)
         val normal =
           (case normal_form ctxt conv written of
             SOME eq =>
@@ -657,21 +657,21 @@ fun register_relation conv {relation, reflexivity} context =
         val aT = related_type written;
         val l = (("l", idx), aT) and r = (("r", idx), aT);
 
-        (*the theorem given as a statement of the written pattern about
-          the terms*)
-        fun about terms th =
+        (*the reflexivity theorem given, as a statement of the written pattern
+          about ?l ?l*)
+        val refl =
           let
-            val th' = Thm.incr_indexes (idx + 1) (Thm.transfer' ctxt th);
-            val target =
-              Envir.beta_eta_contract (written $ #1 terms $ #2 terms);
+            val th =
+              Thm.incr_indexes (idx + 1) (Thm.transfer' ctxt reflexivity);
+            val target = Envir.beta_eta_contract (written $ Var l $ Var l);
           in
-            (case match_from thy (Thm.concl_of th') target empty_env of
-              SOME env => instantiate (instantiation ctxt env) th'
+            (case match_from thy (Thm.concl_of th) target empty_env of
+              SOME env => instantiate (instantiation ctxt env) th
             | NONE =>
                 raise THM
-                  ("register_relation: not a theorem of the relation", 0, [th]))
+                  ("register_relation: not a theorem of the relation", 0,
+                    [reflexivity]))
           end;
-        val refl = about (Var l, Var l) reflexivity;
         (*the statement of the relation rewritten to the normal form; the
           conditions stay*)
         fun rewritten eq =

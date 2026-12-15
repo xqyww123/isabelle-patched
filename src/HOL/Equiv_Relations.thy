@@ -691,7 +691,8 @@ text \<open>A fact \<open>conds \<Longrightarrow> equivp R\<close> or \<open>con
   \<open>[simplifier_relation]\<close> registers \<open>R\<close> with the simplifier: its reflexivity theorem is
   declared \<open>[cong "R"]\<close>, its transitivity rule \<open>[trans]\<close>; for \<open>equivp\<close> also its symmetry
   rule \<open>[sym]\<close> and its own congruence rule \<open>[cong "R"]\<close>, with a premise \<open>p = p'\<close> for each
-  parameter \<open>p\<close> of \<open>R\<close>.  Every derived rule keeps the conditions.\<close>
+  parameter \<open>p\<close> of \<open>R\<close>.  Every derived rule keeps the conditions.  \<open>[simplifier_relation "S"]\<close>
+  reads \<open>S\<close> as \<open>[cong "S"]\<close> does and checks that \<open>R\<close> is \<open>S\<close> with values for its variables.\<close>
 
 ML \<open>
 structure Simplifier_Relation =
@@ -748,41 +749,87 @@ fun refused th context =
       \\"partial_preordering R\":\n" ^ Thm.string_of_thm ctxt' th')
   end;
 
-fun declare th context =
+(*whether t is the relation R of [simplifier_relation "R"] (as read_cong_relation reads it) with
+  values for R's variables, as [cong "R"] compares a written relation with a rule's*)
+fun is_instance thy th R t =
+  let
+    val T = Term.domain_type (Term.fastype_of t);
+    val t' =
+      Envir.beta_eta_contract
+        (Abs ("x", T, Abs ("y", T, HOLogic.mk_Trueprop (t $ Bound 1 $ Bound 0))));
+  in Pattern.matches thy (Logic.incr_indexes ([], Thm.maxidx_of th + 1) R, t') end;
+
+(*the variables of th and R printed as fixed ones, those they share with one name; a relation
+  as the simplifier's texts print it, a compound one quoted*)
+fun other_relation th R t context =
+  let
+    val ctxt = Context.proof_of context;
+    val ((instT, inst), ctxt') = Variable.import_inst true [Thm.full_prop_of th, R] ctxt;
+    val term = Term_Subst.instantiate (instT, inst);
+    val th' =
+      Thm.instantiate
+        (TVars.map (K (Thm.ctyp_of ctxt')) instT, Vars.map (K (Thm.cterm_of ctxt')) inst) th;
+    fun text u =
+      let val s = Syntax.string_of_term ctxt' u
+      in (case u of _ $ _ => quote s | Abs _ => quote s | _ => s) end;
+    val written =
+      (case term R of
+        Abs (x, T, Abs (y, U, body)) =>
+          Envir.eta_contract (Abs (x, T, Abs (y, U, HOLogic.dest_Trueprop body)))
+      | R' => R');
+  in
+    error ("This fact is about the relation " ^ text (term t) ^ ", not about the relation " ^
+      text written ^ ":\n" ^ Thm.string_of_thm ctxt' th')
+  end;
+
+(*the rules of the relation t of th declared*)
+fun register th equiv t context =
+  let
+    fun apply att rule = Thm.attribute_declaration att rule;
+    fun derived rule = th RS rule;
+    (*a replayed copy whose rule cannot be derived is left out, as a copy that fails a check*)
+    fun cong context' =
+      let val ctxt' = Context.proof_of context' in
+        (case
+            if Cong_Entailment.written_by_user context' then SOME (own_cong ctxt' th)
+            else try (own_cong ctxt') th of
+          SOME rule => apply (Simplifier.cong_named t) rule context'
+        | NONE => context')
+      end;
+  in
+    (*the transitivity rule before the registration, which would warn of its absence*)
+    if equiv then
+      context
+      |> apply Calculation.trans_add (derived @{thm equivp_transp})
+      |> apply Calculation.sym_add (derived @{thm equivp_symp})
+      |> apply (Simplifier.cong_named t) (derived @{thm equivp_reflp})
+      |> cong
+    else
+      context
+      |> apply Calculation.trans_add (derived @{thm partial_preordering.trans})
+      |> apply (Simplifier.cong_named t) (derived @{thm partial_preordering.refl})
+  end;
+
+(*[simplifier_relation], [simplifier_relation "R"]; a replayed copy that fails a check is left
+  out*)
+fun declare opt_R th context =
   (case dest_fact th of
     NONE => if Cong_Entailment.written_by_user context then refused th context else context
   | SOME (equiv, t) =>
-      let
-        fun apply att rule = Thm.attribute_declaration att rule;
-        fun derived rule = th RS rule;
-        (*a replayed copy whose rule cannot be derived is left out, as a copy that fails a check*)
-        fun cong context' =
-          let val ctxt' = Context.proof_of context' in
-            (case
-                if Cong_Entailment.written_by_user context' then SOME (own_cong ctxt' th)
-                else try (own_cong ctxt') th of
-              SOME rule => apply (Simplifier.cong_named t) rule context'
-            | NONE => context')
-          end;
-      in
-        (*the transitivity rule before the registration, which would warn of its absence*)
-        if equiv then
-          context
-          |> apply Calculation.trans_add (derived @{thm equivp_transp})
-          |> apply Calculation.sym_add (derived @{thm equivp_symp})
-          |> apply (Simplifier.cong_named t) (derived @{thm equivp_reflp})
-          |> cong
-        else
-          context
-          |> apply Calculation.trans_add (derived @{thm partial_preordering.trans})
-          |> apply (Simplifier.cong_named t) (derived @{thm partial_preordering.refl})
-      end);
+      (case opt_R of
+        SOME R =>
+          if is_instance (Context.theory_of context) th R t then register th equiv t context
+          else if Cong_Entailment.written_by_user context then other_relation th R t context
+          else context
+      | NONE => register th equiv t context));
 
 end;
 \<close>
 
 attribute_setup simplifier_relation =
-  \<open>Scan.succeed (Thm.declaration_attribute Simplifier_Relation.declare)\<close>
+  \<open>Scan.option (Scan.peek (fn context =>
+      Args.named_term (Simplifier.read_cong_relation (Context.proof_of context)))) >>
+    (fn opt_R => Thm.declaration_attribute (Simplifier_Relation.declare opt_R))\<close>
   "register a relation with the simplifier by a fact equivp R or partial_preordering R"
 
 end
