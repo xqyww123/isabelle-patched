@@ -624,7 +624,8 @@ and ensure_const ctxt algbr eqngr permissive c =
      of SOME (tyco, _) => stmt_datatypecons tyco
       | NONE => (case Code.class_of_param thy c
          of SOME class => stmt_classparam class
-          | NONE => stmt_fun (Code_Preproc.cert eqngr c))
+          | NONE => fn program => stmt_fun (Code_Preproc.cert eqngr c) program)
+            (*lazy: processes all equations of c, but is needed only at its first occurrence*)
   in ensure_stmt Constant stmt_const c end
 and ensure_class ctxt (algbr as (_, algebra)) eqngr permissive class =
   let

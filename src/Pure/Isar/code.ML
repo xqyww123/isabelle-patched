@@ -42,6 +42,7 @@ sig
   val declare_default_eqns: (thm * bool) list -> local_theory -> local_theory
   val declare_default_eqns_global: (thm * bool) list -> theory -> theory
   val singleton_default_equation_attrib: Token.src
+  val set_prep_default_eqns: (theory -> (thm * bool) list -> (thm * bool) list) -> theory -> theory
   val declare_eqns: (thm * bool) list -> local_theory -> local_theory
   val declare_eqns_global: (thm * bool) list -> theory -> theory
   val declare_abstract_eqn: thm -> local_theory -> local_theory
@@ -863,13 +864,29 @@ fun canonize_thms thy = desymbolize_tvars thy #> same_arity thy #> map (desymbol
 
 (* preparation and classification of code equations *)
 
+(*preparation of default equations with premises, provided by the object-logic*)
+structure Prep_Default_Eqns = Theory_Data
+(
+  type T = (theory -> (thm * bool) list -> (thm * bool) list) option;
+  val empty = NONE;
+  val merge = merge_options;
+);
+
+val set_prep_default_eqns = Prep_Default_Eqns.put o SOME;
+
+fun prep_default_eqns thy eqns =
+  (case Prep_Default_Eqns.get thy of
+    SOME prep => if forall (Thm.no_prems o fst) eqns then eqns else prep thy eqns
+  | NONE => eqns);
+
 fun prep_eqn strictness thy =
   apfst (meta_rewrite thy)
   #> generic_assert_eqn strictness thy false
   #> Option.map (fn eqn => (const_eqn thy (fst eqn), eqn));
 
 fun prep_eqns strictness thy =
-  map_filter (prep_eqn strictness thy)
+  strictness = Silent ? prep_default_eqns thy
+  #> map_filter (prep_eqn strictness thy)
   #> AList.group (op =);
 
 fun prep_abs_eqn strictness thy =

@@ -931,6 +931,12 @@ code_printing
     and (Haskell) "!(error/ ::/ forall a./ String -> (() -> a) -> a)"
     and (Scala) "!{/ sys.error((_));/ ((_)).apply(())/ }"
 
+text \<open>Default code equations with conditions\<close>
+
+ML_file \<open>Tools/conditional_function_code.ML\<close>
+
+setup \<open>Code.set_prep_default_eqns Conditional_Function_Code.prep_default_eqns\<close>
+
 
 subsubsection \<open>Finally\<close>
 
