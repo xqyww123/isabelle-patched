@@ -171,6 +171,7 @@ sig
   exception SIMPLIFIER of string * thm list
   val simp_depth_limit: int Config.T
   val simp_trace_depth_limit: int Config.T
+  val simp_loop_detection: bool Config.T
   (*reset_simp_depth ctxt: ctxt with its simpset at simp depth 0, as outside any simplification,
     and a new exceeded flag.  A simplification started with it inside another one counts its
     depth from 0 again, so simp_depth_limit treats it as one started outside, and its tracing
@@ -1172,6 +1173,197 @@ fun mk_procrule ctxt thm =
   end;
 
 
+(* terms keyed by a hash *)
+
+(*a hash of t that the terms equal to t up to the names of bound variables share.  With SOME n
+  it reads t from the left and, unless that read all of it, from the right, no more than n nodes
+  each way: its cost does not grow with large arguments, and keys that differ near either end get
+  different hashes.  With NONE it reads all of t*)
+fun key_hash limit t =
+  let
+    fun name s =
+      let val n = size s in
+        if n = 0 then 0w0
+        else
+          Word.fromInt
+            (n + 64 * (Char.ord (String.sub (s, n - 1)) + 256 * Char.ord (String.sub (s, n div 2))))
+      end;
+    fun step h x = h * 0w1000003 + x;
+    fun walk left t (h, k) =
+      if k = 0 then (h, k)
+      else
+        (case t of
+          f $ u =>
+            if left then walk left u (walk left f (step h 0w6, k - 1))
+            else walk left f (walk left u (step h 0w6, k - 1))
+        | Abs (_, _, b) => walk left b (step h 0w5, k - 1)
+        | Const (c, _) => (step h (0w1 + name c), k - 1)
+        | Free (x, _) => (step h (0w2 + name x), k - 1)
+        | Var ((x, i), _) => (step h (0w3 + name x + Word.fromInt i), k - 1)
+        | Bound i => (step h (0w4 + Word.fromInt i), k - 1));
+    val n = the_default ~1 limit;  (*~1: k never reaches 0*)
+    val (h1, k) = walk true t (0w0, n);
+    val h2 = if k <> 0 then h1 else #1 (walk false t (h1, n));  (*k <> 0: all of t was read*)
+  in Word.toInt (Word.andb (h2, 0wx3FFFFFFF)) end;
+
+(*terms with a hash: two terms are compared only on equal hashes*)
+structure Hashed_Termtab =
+  Table(type key = int * term val ord = prod_ord int_ord Term_Ord.fast_term_ord);
+
+(*t with the hash of all of it*)
+fun hashed t = (key_hash NONE t, t);
+
+
+(* loop detection *)
+
+(*A rewrite step at the root of a term u (a rule or simproc instance applied by rewritec) is in
+  progress while the simplifier simplifies its result.  A step made at u while a step at u is in
+  progress, at the same relation and under the same simpset value, starts a computation that
+  contains itself, which does not end.  The steps from the earlier one on wait for each other.  If
+  they are all at one position, a cycle from u back to u, their least term in the simpset's term
+  order is left as it is and the simplification goes on; otherwise u recurs inside its own
+  result, which has no normal form: an error, after the open Simp_Steps counters are filled as
+  an endless run fills them.  Beta is no step, but a beta at the root continues the position.*)
+
+val simp_loop_detection = Config.declare_bool ("simp_loop_detection", \<^here>) (K true);
+
+datatype step_source = By_Beta | By_Rule of Thm_Name.T | By_Proc of string;
+
+(*a rewrite step in progress*)
+type loop_step =
+ {id: int,                (*the number of steps in progress below it*)
+  first: int,             (*the id of the first step in progress at its position*)
+  rel: term option,       (*the relation of the position; NONE: \<equiv>*)
+  term: term,             (*what rewritec was given, eta-contracted*)
+  source: step_source,
+  prop: unit -> term};    (*its statement, for the texts*)
+
+(*a call of rewrite_cterm: whether its warning is shown (its caller's context is visible) and
+  whether it was given; its steps in progress, newest first, which hold in contexts with the
+  simpset under which they were made; current: what a visit is given that continues the position
+  of the newest step*)
+structure Loop_Steps = Proof_Data
+(
+  type T =
+   {visible: bool, warned: bool Unsynchronized.ref,
+    simpset: simpset, steps: loop_step list, index: loop_step list Hashed_Termtab.table,
+    current: cterm option} option;
+  fun init _ = NONE;
+);
+
+(*ctxt at the beginning of a call; visible: its caller's context is*)
+fun start_loop_detection visible ctxt =
+  Loop_Steps.put
+    (if Config.get ctxt simp_loop_detection then
+      SOME {visible = visible, warned = Unsynchronized.ref false, simpset = simpset_of ctxt,
+        steps = [], index = Hashed_Termtab.empty, current = NONE}
+     else NONE) ctxt;
+
+exception LEAVE of int;  (*the id of the step whose term is left*)
+
+fun term_text ctxt t =
+  let val s = Syntax.string_of_term ctxt t
+  in (case t of _ $ _ => quote s | Abs _ => quote s | _ => s) end;
+
+fun step_line ctxt ({prop, source, ...}: loop_step) =
+  "  " ^ Syntax.string_of_term ctxt (prop ()) ^
+    (case source of
+      By_Rule name =>
+        (*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
+        if Thm_Name.is_empty name orelse name = ("??.unknown", 0) then ""
+        else "  (rule " ^ quote (Global_Theory.print_thm_name ctxt name) ^ ")"
+    | By_Proc name => "  (simproc " ^ quote name ^ ")"
+    | By_Beta => "");
+
+fun steps_text ctxt head steps =
+  cat_lines (head (length steps = 1) :: map (step_line ctxt) steps);
+
+(*the steps of a cycle (in the order of entry) left at the term of the step least: a text that
+  lists them from it, round to it*)
+fun leave_text ctxt (least: loop_step) steps =
+  let val (before, after) = chop_prefix (fn (s: loop_step) => #id s <> #id least) steps in
+    steps_text ctxt (fn one =>
+      "The simplifier leaves " ^ term_text ctxt (#term least) ^ " as it is, since " ^
+        (if one then "this rewrite step leads" else "these rewrite steps lead") ^ " back to it:")
+      (after @ before)
+  end;
+
+fun recur_text ctxt u steps =
+  steps_text ctxt (fn one =>
+    "The simplifier cannot simplify " ^ term_text ctxt u ^ ", since " ^
+      (if one then "this rewrite step needs " else "these rewrite steps need ") ^
+      term_text ctxt u ^ " simplified again:") steps;
+
+(*a rewrite step of rewritec from t1 (eta-contracted: the step's term) to t2 at the relation rel,
+  in a visit given t: continue with a context that has it in progress, which then simplifies t2
+  (the same cterm); leave (): what the visit gives if its step is not made*)
+fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
+  (case Loop_Steps.get ctxt of
+    NONE => continue ctxt
+  | SOME {visible, warned, simpset, steps, index, current} =>
+      let
+        val ss = simpset_of ctxt;
+        val (steps, index, current) =
+          if pointer_eq (simpset, ss) then (steps, index, current)
+          else ([], Hashed_Termtab.empty, NONE);
+        val continuing = (case current of SOME c => pointer_eq (c, t) | NONE => false);
+        fun put steps' index' current' =
+          Loop_Steps.put (SOME {visible = visible, warned = warned, simpset = ss,
+            steps = steps', index = index', current = SOME current'}) ctxt;
+      in
+        (case source of
+          By_Beta => if continuing then continue (put steps index t2) else continue ctxt
+        | _ =>
+            let
+              val key = hashed t1;
+              val found =
+                find_first (fn s => eq_option (op aconv) (#rel s, rel))
+                  (Hashed_Termtab.lookup_list index key);
+            in
+              (case found of
+                NONE =>
+                  let
+                    val id = length steps;
+                    val first = if continuing then #first (hd steps) else id;
+                    val step =
+                      {id = id, first = first, rel = rel, term = t1, source = source, prop = prop};
+                  in
+                    continue (put (step :: steps) (Hashed_Termtab.cons_list (key, step) index) t2)
+                      handle LEAVE i => if i = id then leave () else raise LEAVE i
+                  end
+              | SOME {id = id0, ...} =>
+                  let
+                    val waiting = rev (take_prefix (fn (s: loop_step) => #id s >= id0) steps);
+                    val Simpset (_, {term_ord, ...}) = ss;
+                    fun ord (s1: loop_step, s2: loop_step) =
+                      (case term_ord (#term s1, #term s2) of
+                        EQUAL => Term_Ord.fast_term_ord (#term s1, #term s2)
+                      | order => order);
+                  in
+                    if continuing andalso id0 >= #first (hd steps) then
+                      let
+                        val least =
+                          foldl1 (fn (s1, s2) => if is_less (ord (s2, s1)) then s2 else s1) waiting;
+                        val msg = leave_text ctxt least waiting;
+                      in
+                        cond_tracing ctxt (fn () => msg);
+                        if visible andalso not (! warned) then (warned := true; warning msg)
+                        else ();
+                        raise LEAVE (#id least)
+                      end
+                    else
+                      let val msg = recur_text ctxt t1 waiting in
+                        cond_tracing ctxt (fn () => msg);
+                        (case Simp_Steps.room ctxt of
+                          SOME n => Simp_Steps.charge (n + 1) ctxt
+                        | NONE => ());
+                        error msg
+                      end
+                  end)
+            end)
+      end);
+
+
 (* rewritec: conversion to apply the meta simpset to a term *)
 
 (*Since the rewriting strategy is bottom-up, we avoid re-normalizing already
@@ -1284,9 +1476,12 @@ fun rewritec (prover, maxt) ctxt t =
 
     (*a rule instance applied, given or made by a simproc, is one step of Simp_Steps*)
     fun rews [] = NONE
-      | rews (rrule :: rrules) =
-          let val opt = rew rrule handle Pattern.MATCH => NONE
-          in (case opt of NONE => rews rrules | some => (Simp_Steps.step ctxt; some)) end;
+      | rews ((rrule as {name, ...}: rrule) :: rrules) =
+          let val opt = rew rrule handle Pattern.MATCH => NONE in
+            (case opt of
+              NONE => rews rrules
+            | SOME (thm, skel) => (Simp_Steps.step ctxt; SOME (thm, skel, By_Rule name)))
+          end;
 
     fun sort_rrules rrs =
       let
@@ -1321,12 +1516,12 @@ fun rewritec (prover, maxt) ctxt t =
                          print_term ctxt ("IGNORED result of simproc " ^ quote name ^
                              " -- does not match") (Thm.term_of t));
                        proc_rews ps)
-                   | some => some))
+                   | SOME (thm, skel, _) => SOME (thm, skel, By_Proc name)))
               end))
           else proc_rews ps;
   in
     (case eta_t of
-      Abs _ $ _ => SOME (Thm.transitive eta_thm (Thm.beta_conversion false eta_t'), skel0)
+      Abs _ $ _ => SOME (Thm.transitive eta_thm (Thm.beta_conversion false eta_t'), skel0, By_Beta)
     | _ =>
       (case rews (sort_rrules (Net.match_term rules eta_t)) of
         NONE => proc_rews (Net.match_term simprocs eta_t)
@@ -1430,21 +1625,26 @@ fun transitive3 thm = transitive1 thm o SOME;
 
 fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) =
   let
+    (*the steps of rewritec go through rewrite_step: the loop detection*)
     fun botc skel ctxt t =
       if is_Var skel then NONE
       else
-        (case subc skel ctxt t of
-           some as SOME thm1 =>
-             (case rewritec (prover, maxidx) ctxt (Thm.rhs_of thm1) of
-                SOME (thm2, skel2) =>
-                  transitive2 (Thm.transitive thm1 thm2)
-                    (botc skel2 ctxt (Thm.rhs_of thm2))
-              | NONE => some)
-         | NONE =>
-             (case rewritec (prover, maxidx) ctxt t of
-                SOME (thm2, skel2) => transitive2 thm2
-                  (botc skel2 ctxt (Thm.rhs_of thm2))
-              | NONE => NONE))
+        let
+          val thm1 = subc skel ctxt t;
+          val t1 = (case thm1 of SOME th1 => Thm.rhs_of th1 | NONE => t);
+        in
+          (case rewritec (prover, maxidx) ctxt t1 of
+            SOME (thm2, skel2, source) =>
+              let
+                val t2 = Thm.rhs_of thm2;
+                val thm12 = (case thm1 of SOME th1 => Thm.transitive th1 thm2 | NONE => thm2);
+              in
+                rewrite_step ctxt NONE t (Envir.eta_contract (Thm.term_of t1)) t2 source
+                  (fn () => Thm.prop_of thm2)
+                  (fn ctxt' => transitive2 thm12 (botc skel2 ctxt' t2)) (fn () => thm1)
+              end
+          | NONE => thm1)
+        end
 
     and try_botc ctxt t =
       (case botc skel0 ctxt t of
@@ -1573,7 +1773,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) =
           in
             (case rewritec (prover, maxidx) ctxt' concl' of
               NONE => rebuild prems concl' rrss asms ctxt (dprem eq)
-            | SOME (eq', _) =>
+            | SOME (eq', _, _) =>
                 transitive2 (fold (disch false) prems (the (transitive3 (dprem eq) eq')))
                   (mut_impc0 (rev prems) (Thm.rhs_of eq') (rev rrss) (rev asms) ctxt))
           end
@@ -1672,6 +1872,7 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
       |> Variable.set_body true
       |> Context_Position.set_visible false
       |> inc_simp_depth
+      |> start_loop_detection (Context_Position.is_really_visible raw_ctxt)
       |> (fn ctxt => trace_invoke {depth = simp_depth ctxt, cterm = ct} ctxt);
 
     val _ =
