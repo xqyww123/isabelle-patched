@@ -82,6 +82,9 @@ sig
     and type state =
       (bool -> Syntax.mode -> (string * mixfix) list -> local_theory -> local_theory) option
   val notation_cmd: bool -> Syntax.mode -> (string * mixfix) list -> local_theory -> local_theory
+  structure Local_Const_Names: HOOKS
+    where type arg = local_theory
+    and type state = ((binding * mixfix) * term -> local_theory -> local_theory) option
   structure Local_Alias: HOOKS
     where type arg = local_theory * {kind: string, binding: binding, name: string}
     and type state = unit
@@ -434,6 +437,14 @@ fun notation_cmd add mode args lthy =
     SOME declare => declare add mode args lthy
   | NONE =>
       gen_notation (Proof_Context.read_const {proper = false, strict = false}) add mode args lthy);
+
+(*Packages that keep the short names of the constants of a local theory.  A package that keeps them
+  here answers with the function that registers a constant that another package declares in the
+  background theory: its binding and mixfix as written, and the constant; the mixfix is then the
+  registering package's, not declared with the constant*)
+structure Local_Const_Names =
+  Hooks(type arg = local_theory
+        type state = ((binding * mixfix) * term -> local_theory -> local_theory) option);
 
 end;
 

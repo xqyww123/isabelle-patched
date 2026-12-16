@@ -47,6 +47,9 @@ sig
   structure Printable_Const: HOOKS
     where type arg = Proof.context * string and type state = bool
   val printable_const: Proof.context -> string -> bool
+  structure Short_Name_Consts: HOOKS
+    where type arg = Proof.context * string and type state = string list
+  val short_name_consts: Proof.context -> string -> string list
   structure Printable_Type: HOOKS
     where type arg = Proof.context * string and type state = bool
   val printable_type: Proof.context -> string -> bool
@@ -441,6 +444,13 @@ fun printable_const ctxt x =
   is_none (lookup_free ctxt x) andalso
     not (Symset.member (exclude_consts_of ctxt) x) andalso
     Printable_Const.invoke (Context.Proof ctxt) (ctxt, x) true;
+
+(*the constants, in that package's order, that a package reading some short names in its own way
+  reads the short name x as here where x stands for no variable, as intern_const reads names; none
+  where no such package reads it*)
+structure Short_Name_Consts = Hooks(type arg = Proof.context * string type state = string list);
+
+fun short_name_consts ctxt x = Short_Name_Consts.invoke (Context.Proof ctxt) (ctxt, x) [];
 
 fun exclude_consts names2 =
   map_consts (fn (names1, consts, thy_consts) => (Symset.union names1 names2, consts, thy_consts));
