@@ -1323,7 +1323,7 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
               (case found of
                 NONE =>
                   let
-                    val id = length steps;
+                    val id = (case steps of [] => 0 | s :: _ => #id s + 1);
                     val first = if continuing then #first (hd steps) else id;
                     val step =
                       {id = id, first = first, rel = rel, term = t1, source = source, prop = prop};
