@@ -55,6 +55,13 @@ sig
   val full_rewrite: Proof.context -> conv
   val asm_lr_rewrite: Proof.context -> conv
   val asm_full_rewrite: Proof.context -> conv
+  (*extended_cong: the prover that the simplification tactics on ctxt (simp_tac,
+    asm_full_simp_tac and the others) give the simplifier: the subgoaler with the unsafe solvers
+    of ctxt, in their order*)
+  val simp_tac_prover: Proof.context -> Proof.context -> thm -> thm option
+  (*extended_cong: the first rewriting of asm_full_simp_tac ctxt on a subgoal prems ==> C without
+    parameters, up to C: Raw_Simplifier.rewrite_premises with simp_tac_prover ctxt*)
+  val asm_full_simp_premises: Proof.context -> cterm list -> thm * Proof.context option
   val cong_modifiers: Method.modifier parser list
   val simp_modifiers': Method.modifier parser list
   val simp_modifiers: Method.modifier parser list
@@ -389,7 +396,16 @@ fun generic_simp_tac safe mode ctxt =
       (solve_tac i ORELSE TRY ((loop_tac THEN_ALL_NEW simp_loop_tac) i));
   in PREFER_GOAL (simp_loop_tac 1) end;
 
-(*the prover of the simplification tactics: the subgoaler with the unsafe solvers of ctxt*)
+(*the prover that generic_simp_tac on ctxt gives the simplifier: the subgoaler with the unsafe
+  solvers of ctxt in their order, not reversed as in simp_prover*)
+fun simp_tac_prover ctxt = SINGLE o solve_all_tac (#1 (solvers ctxt));
+
+(*the first rewriting of asm_full_simp_tac ctxt on a subgoal prems ==> C without parameters, up
+  to C*)
+fun asm_full_simp_premises ctxt = rewrite_premises (simp_tac_prover ctxt) ctxt;
+
+(*the prover of simp_thm and simp_cterm, so of simplify and rewrite, and of the relation checks:
+  the subgoaler with the unsafe solvers of ctxt in the order they were added*)
 fun simp_prover ctxt =
   let
     val (unsafe_solvers, _) = solvers ctxt;
