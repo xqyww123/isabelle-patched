@@ -1294,9 +1294,9 @@ fun recur_text ctxt u steps =
       (if one then "this rewrite step needs " else "these rewrite steps need ") ^
       term_text ctxt u ^ " simplified again:") steps;
 
-(*a rewrite step of rewritec from t1 (eta-contracted: the step's term) to t2 at the relation rel,
-  in a visit given t: continue with a context that has it in progress, which then simplifies t2
-  (the same cterm); leave (): what the visit gives if its step is not made*)
+(*a rewrite step of rewritec from t1 to t2 at the relation rel, in a visit given t: continue with
+  a context that has it in progress, which then simplifies t2 (the same cterm); leave (): what the
+  visit gives if its step is not made*)
 fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
   (case Loop_Steps.get ctxt of
     NONE => continue ctxt
@@ -1315,7 +1315,8 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
           By_Beta => if continuing then continue (put steps index t2) else continue ctxt
         | _ =>
             let
-              val key = hashed t1;
+              val u = Envir.eta_contract (Thm.term_of t1);  (*the step's term*)
+              val key = hashed u;
               val found =
                 find_first (fn s => eq_option (op aconv) (#rel s, rel))
                   (Hashed_Termtab.lookup_list index key);
@@ -1326,7 +1327,7 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
                     val id = (case steps of [] => 0 | s :: _ => #id s + 1);
                     val first = if continuing then #first (hd steps) else id;
                     val step =
-                      {id = id, first = first, rel = rel, term = t1, source = source, prop = prop};
+                      {id = id, first = first, rel = rel, term = u, source = source, prop = prop};
                   in
                     continue (put (step :: steps) (Hashed_Termtab.cons_list (key, step) index) t2)
                       handle LEAVE i => if i = id then leave () else raise LEAVE i
@@ -1344,20 +1345,20 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
                       let
                         val least =
                           foldl1 (fn (s1, s2) => if is_less (ord (s2, s1)) then s2 else s1) waiting;
-                        val msg = leave_text ctxt least waiting;
+                        fun msg () = leave_text ctxt least waiting;
                       in
-                        cond_tracing ctxt (fn () => msg);
-                        if visible andalso not (! warned) then (warned := true; warning msg)
+                        cond_tracing ctxt msg;
+                        if visible andalso not (! warned) then (warned := true; warning (msg ()))
                         else ();
                         raise LEAVE (#id least)
                       end
                     else
-                      let val msg = recur_text ctxt t1 waiting in
-                        cond_tracing ctxt (fn () => msg);
+                      let fun msg () = recur_text ctxt u waiting in
+                        cond_tracing ctxt msg;
                         (case Simp_Steps.room ctxt of
                           SOME n => Simp_Steps.charge (n + 1) ctxt
                         | NONE => ());
-                        error msg
+                        error (msg ())
                       end
                   end)
             end)
@@ -1639,7 +1640,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) =
                 val t2 = Thm.rhs_of thm2;
                 val thm12 = (case thm1 of SOME th1 => Thm.transitive th1 thm2 | NONE => thm2);
               in
-                rewrite_step ctxt NONE t (Envir.eta_contract (Thm.term_of t1)) t2 source
+                rewrite_step ctxt NONE t t1 t2 source
                   (fn () => Thm.prop_of thm2)
                   (fn ctxt' => transitive2 thm12 (botc skel2 ctxt' t2)) (fn () => thm1)
               end
