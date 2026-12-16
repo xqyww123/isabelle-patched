@@ -203,6 +203,10 @@ sig
   val transitivity: Proof.context -> int -> term -> thm option
   val rewrite_cterm: bool * bool * bool ->
     (Proof.context -> thm -> thm option) -> Proof.context -> conv
+  (*extended_cong: the premises of an implication rewritten by rewrite_cterm (true, true, true)
+    before its conclusion; the context in which the conclusion would be rewritten*)
+  val rewrite_premises: (Proof.context -> thm -> thm option) -> Proof.context -> cterm list ->
+    thm * Proof.context option
   val rewrite_term: theory -> thm list -> (term -> term option) list -> term -> term
   val rewrite_thm: bool * bool * bool ->
     (Proof.context -> thm -> thm option) -> Proof.context -> thm -> thm
@@ -2043,7 +2047,10 @@ type run =
   prover: Proof.context -> thm -> thm option,   (*rewrite_cterm's prover*)
   maxidx: int,                                  (*of the term being simplified*)
   ext: ext_run option,                          (*exactly when the simpset has extended rules*)
-  stats: Simp_Stats.T option};                  (*the counters; NONE: not counting*)
+  stats: Simp_Stats.T option,                   (*the counters; NONE: not counting*)
+  observe: cterm list * cterm -> Proof.context -> unit};
+    (*told each step of mut_impc that rewrites the conclusion after the premises: the premises,
+      the last first, the conclusion, the context; nothing in a call of rewrite_cterm*)
 
 fun tick (run: run) counter = Simp_Stats.tick (#stats run) counter;
 
@@ -2055,7 +2062,7 @@ fun ext_of (run: run) =
 (*run with the prover given and the counters of ctxt*)
 fun run_with (run: run) prover ctxt : run =
   {mode = #mode run, prover = prover, maxidx = #maxidx run, ext = #ext run,
-    stats = Simp_Stats.get ctxt};
+    stats = Simp_Stats.get ctxt, observe = #observe run};
 
 fun cache_of run = #cache (ext_of run);
 
@@ -4823,11 +4830,11 @@ and mut_impc run [] concl cm [] [] [] prems' rrss' asms' ms' eqns ctxt changed k
          mut_impc run (rev prems') concl cm (rev rrss') (rev asms') (rev ms')
            [] [] [] [] [] ctxt ~1 changed
        else
-         let val Mark (s, e) = under_hyps cm in
-           rebuild run prems' ms' concl
-             (botc run NONE s e (add_rrules run (rev rrss', rev asms') ctxt) concl)
-             rrss' asms' ctxt
-         end)
+         let
+           val Mark (s, e) = under_hyps cm;
+           val ctxt' = add_rrules run (rev rrss', rev asms') ctxt;
+           val _ = #observe run (prems', concl) ctxt';
+         in rebuild run prems' ms' concl (botc run NONE s e ctxt' concl) rrss' asms' ctxt end)
 
   | mut_impc run (prem :: prems) concl cm (rrs :: rrss) (asm :: asms) (m :: ms)
       prems' rrss' asms' ms' eqns ctxt changed k =
@@ -4905,20 +4912,23 @@ and nonmut_impc run skel ext ct ctxt =
 
 (*one call: its run; with extended rules, eq_conv starts another traversal of this call, sharing
   its cache*)
-fun bottomc (mode, prover, maxidx) ctxt0 ct =
+fun bottomc (mode, prover, maxidx, observe) ctxt0 ct =
   let
     val stats = Simp_Stats.get ctxt0;
-    val _ = Simp_Stats.tick stats Simp_Stats.Simp_Calls;  (*rewrite_cterm is the only caller*)
+    (*rewrite_cterm_observed is the only caller*)
+    val _ = Simp_Stats.tick stats Simp_Stats.Simp_Calls;
   in
     if Congtab.is_empty (ext_table (simpset_of ctxt0)) then
-      try_botc {mode = mode, prover = prover, maxidx = maxidx, ext = NONE, stats = stats} ctxt0 ct
+      try_botc
+        {mode = mode, prover = prover, maxidx = maxidx, ext = NONE, stats = stats,
+          observe = observe} ctxt0 ct
     else
       let
         val id = serial ();
         val cache = new_cache ();
         val compare = Config.get ctxt0 extended_cong_compare_choices;
         fun run_of stats : run =
-          {mode = mode, prover = prover, maxidx = maxidx, stats = stats,
+          {mode = mode, prover = prover, maxidx = maxidx, stats = stats, observe = observe,
             ext = SOME {id = id, compare = compare, cache = cache,
               eq_conv = fn ctxt => try_botc (run_of (Simp_Stats.get ctxt)) ctxt,
               root_step = fn ctxt => closure_step (run_of (Simp_Stats.get ctxt)) ctxt}};
@@ -4937,7 +4947,7 @@ fun bottomc (mode, prover, maxidx) ctxt0 ct =
     prover: how to solve premises in conditional rewrites and congruences
 *)
 
-fun rewrite_cterm mode prover raw_ctxt raw_ct =
+fun rewrite_cterm_observed observe mode prover raw_ctxt raw_ct =
   let
     val ct = raw_ct
       |> Thm.transfer_cterm' raw_ctxt
@@ -4956,9 +4966,67 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
         print_term ctxt "SIMPLIFIER INVOKED ON THE FOLLOWING TERM:" (Thm.term_of ct));
   in
     ct
-    |> bottomc (mode, Option.map (Drule.flexflex_unique (SOME ctxt)) oo prover, maxidx) ctxt
+    |> bottomc
+      (mode, Option.map (Drule.flexflex_unique (SOME ctxt)) oo prover, maxidx, observe) ctxt
     |> Thm.solve_constraints
   end;
+
+fun rewrite_cterm mode = rewrite_cterm_observed (K (K ())) mode;
+
+(*The premises prems of an implication rewritten as rewrite_cterm (true, true, true) prover ctxt
+  rewrites them before its conclusion, and the context in which it would rewrite the conclusion.
+
+  Returned: the equation (prems ==> PROP ?X) == R of that call on prems ==> PROP ?X, ?X a
+  variable above those of prems, with the call's steps and counters.  Its left side is exactly
+  prems ==> PROP ?X, and it has no hypotheses from prems; a client may instantiate ?X.  With it,
+  SOME ctxt' or NONE.
+
+  SOME ctxt' where R is prems' ==> PROP ?X and the last step of mut_impc that rewrote ?X did so
+  under prems'.  ctxt' is ctxt with prems' assumed as the simplifier assumes them in that step
+  (add_rrules and the handlers): their rules, the premises in prems_of, and with extended rules
+  the slot of the assumed propositions.  Premises with schematic variables stay in prems' but
+  are not assumed.  ctxt' has the simp depth, the body mode and the visibility of ctxt; in the
+  new trace (Simplifier_Trace) it keeps the call as parent, so later calls show under it.
+
+  NONE: prems = []; or the conclusion of R is not ?X; or the premises of R are not those of the
+  last step that rewrote ?X.
+
+  Use: a conclusion C is rewritten in ctxt' only by a new call of rewrite_cterm, or a tactic that
+  makes one, on ctxt' or on a context made from it by changes that leave the simpset alone but
+  its solvers, subgoaler and loopers, and leave the slot alone; counters and other context data
+  may change.  A counter opened later counts there only where it is inherited.  One
+  simplification at a time, in one thread.
+
+  Then: such a call with the prover given here, mode (true, true, true), and the subgoaler, the
+  loopers and the options that the simplifier and that prover read from the context as ctxt has
+  them (simp_depth_limit is one) rewrites C at the depth at which the call on prems ==> C
+  rewrites it, and as under prems' there, up to variable indices, with two differences.  After a
+  rewrite of an implication restarted the premises, that call has also rewritten C under the
+  earlier premises.  Rules and procedures on an implication see prems' ==> PROP ?X, not
+  prems' ==> C: in HOL a premise False does not close C here, and a C that becomes True is not
+  collapsed with the premises.  With other changes that Use allows, the call is still sound but
+  need not rewrite C as that call does.  C must not be an implication: its premises belong in
+  prems.  Theorems made there may have premises of prems' among their hypotheses*)
+fun rewrite_premises prover ctxt prems =
+  let
+    val maxidx = fold (Integer.max o Thm.maxidx_of_cterm) prems ~1;
+    val x = Thm.cterm_of ctxt (Var (("X", maxidx + 1), propT));
+    val last = Unsynchronized.ref NONE;
+    fun observe (prems', concl) ctxt' =
+      if Thm.term_of concl aconv Thm.term_of x then last := SOME (prems', ctxt') else ();
+    val eq =
+      rewrite_cterm_observed observe (true, true, true) prover ctxt (Drule.list_implies (prems, x));
+    val Simpset ({depth, ...}, _) = simpset_of ctxt;
+    fun as_in_ctxt ctxt' =
+      ctxt'
+      |> map_ss1' (fn (rules, ths, _) => (rules, ths, depth))
+      |> Variable.restore_body ctxt
+      |> Context_Position.restore_visible ctxt;
+    fun of_step (prems', ctxt') =
+      if Thm.term_of (Thm.rhs_of eq) aconv
+        Logic.list_implies (rev (map Thm.term_of prems'), Thm.term_of x)
+      then SOME (as_in_ctxt ctxt') else NONE;
+  in (eq, Option.mapPartial of_step (! last)) end;
 
 (*extended_cong: a run of its own for the conditions (the relation solvers)*)
 fun prove_conditions prover ctxt th =
@@ -4973,7 +5041,7 @@ fun prove_conditions prover ctxt th =
         SOME {id = id, compare = Config.get ctxt extended_cong_compare_choices, cache = cache,
           eq_conv = rewrite_cterm (false, false, false) prover,
           root_step = fn ctxt' => closure_step (run_of (Simp_Stats.get ctxt')) ctxt'},
-      stats = stats};
+      stats = stats, observe = K (K ())};
   in
     discharge (run_of (Simp_Stats.get ctxt)) (install_root cache id ctxt) (Thm.nprems_of th) th
   end;
