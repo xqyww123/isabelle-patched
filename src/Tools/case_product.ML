@@ -87,21 +87,26 @@ fun combine ctxt thm1 thm2 =
     |> singleton (Variable.export ctxt' ctxt)
   end
 
-fun annotation_rule thm1 thm2 =
+(*unnamed cases are numbered by the rules' own premises (Concept)*)
+fun annotation_rule ctxt thm1 thm2 =
   let
-    val (cases1, cons1) = apfst (map fst) (Rule_Cases.get thm1)
-    val (cases2, cons2) = apfst (map fst) (Rule_Cases.get thm2)
+    fun get thm =
+      let val {cases, consumes, ...} = Rule_Cases.concept_get ctxt thm
+      in (map fst cases, consumes) end
+    val (cases1, cons1) = get thm1
+    val (cases2, cons2) = get thm2
     val names = map_product (fn (x, _) => fn (y, _) => x ^ "_" ^ y) cases1 cases2
   in
     Rule_Cases.name names o Rule_Cases.put_consumes (SOME (cons1 + cons2))
   end
 
 fun annotation thm1 thm2 =
-  Thm.rule_attribute [thm1, thm2] (K (annotation_rule thm1 thm2))
+  Thm.rule_attribute [thm1, thm2] (fn context =>
+    annotation_rule (Context.proof_of context) thm1 thm2)
 
 fun combine_annotated ctxt thm1 thm2 =
   combine ctxt thm1 thm2
-  |> annotation_rule thm1 thm2
+  |> annotation_rule ctxt thm1 thm2
 
 
 (* attribute setup *)

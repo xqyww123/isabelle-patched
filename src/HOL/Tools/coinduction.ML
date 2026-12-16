@@ -55,8 +55,16 @@ fun coinduction_context_tactic raw_vars opt_raw_thms prems =
             Pattern.matches thy (Thm.concl_of thm, concl)) raw_thms of
           SOME thm => thm
         | NONE => error "No matching coinduction rule found")
-      val skip = Integer.max 1 (Rule_Cases.get_consumes raw_thm) - 1;
-      val cases = Rule_Cases.get raw_thm |> fst;
+      val {cases, positions, own_consumes, ...} = Rule_Cases.concept_get ctxt raw_thm;
+      val skip = Integer.max 1 own_consumes - 1;
+      (*the concept premises, b of them, move right after the invariant, into the skipped block:
+        their subgoals come first and are not named*)
+      val b = length positions;
+      val (raw_thm, skip) =
+        if b = 0 then (raw_thm, skip)
+        else (Thm.permute_prems 1 (~ b) (Concept.move_prems_last positions raw_thm), skip + b);
+      fun drop_prems t =
+        Logic.list_implies (drop b (Logic.strip_imp_prems t), Logic.strip_imp_concl t);
     in
       ((Object_Logic.rulify_tac ctxt THEN'
         Method.insert_tac ctxt prems THEN'
@@ -121,7 +129,8 @@ fun coinduction_context_tactic raw_vars opt_raw_thms prems =
           end) ctxt) THEN'
         K (Simplifier.prune_params_tac ctxt)) i) st
       |> Seq.maps (fn st' =>
-        CONTEXT_CASES (Rule_Cases.make_common ctxt (Thm.prop_of st') cases) all_tac (ctxt, st'))
+        CONTEXT_CASES (Rule_Cases.make_common ctxt (drop_prems (Thm.prop_of st')) cases) all_tac
+          (ctxt, st'))
     end);
 
 fun coinduction_tac ctxt x1 x2 x3 x4 =

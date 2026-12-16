@@ -19,6 +19,7 @@ signature INDUCT =
 sig
   (*rule declarations*)
   val vars_of: term -> term list
+  val own_vars_of: Proof.context -> thm -> term -> term list
   val dest_rules: Proof.context ->
     {type_cases: (string * thm) list, pred_cases: (string * thm) list,
       type_induct: (string * thm) list, pred_induct: (string * thm) list,
@@ -71,11 +72,15 @@ sig
   val rotate_tac: int -> int -> int -> tactic
   val internalize: Proof.context -> int -> thm -> thm
   val guess_instance: Proof.context -> thm -> int -> thm -> thm Seq.seq
+  val cases_candidates: Proof.context -> thm list -> term option list list ->
+    {rule_fact: thm option, facts: thm list, candidates: thm list}
   val cases_context_tactic: bool -> term option list list -> thm option ->
     thm list -> int -> context_tactic
   val cases_tac: Proof.context -> bool -> term option list list -> thm option ->
     thm list -> int -> tactic
   val get_inductT: Proof.context -> term option list list -> thm list list
+  val induct_candidates: Proof.context -> Proof.context -> thm list -> term option list list ->
+    thm list list
   val gen_induct_context_tactic: ((Rule_Cases.info * int) * thm -> (Rule_Cases.info * int) * thm) ->
     bool -> (binding option * (term * bool)) option list list ->
     (string * typ) list list -> term option list -> thm list option ->
@@ -111,6 +116,14 @@ struct
 fun vars_of tm =
   rev (distinct (op =) (Term.fold_aterms (fn t as Var _ => cons t | _ => I) tm []));
 
+(*the variables of prem that occur in no concept premise of th*)
+fun own_vars_of ctxt th prem =
+  let
+    val concept_vars =
+      fold (Term.fold_aterms (fn t as Var _ => insert (op =) t | _ => I))
+        (Concept.concept_prems ctxt th) [];
+  in filter_out (member (op =) concept_vars) (vars_of prem) end;
+
 local
 
 val mk_var = Net.encode_type o #2 o Term.dest_Var;
@@ -122,6 +135,16 @@ in
 
 fun left_var_prem thm = mk_var (hd (vars_of (hd (Thm.take_prems_of 1 thm)))) handle List.Empty =>
   raise THM ("No variables in major premise of rule", 0, [thm]);
+
+(*the type of the first variable of the rule's first own premise that is not a concept variable;
+  left_var_prem without a concept premise, an own premise, or such a variable*)
+fun left_var_own_prem ctxt thm =
+  (case (Concept.concept_prems ctxt thm, Concept.own_prems ctxt thm) of
+    (_ :: _, prem :: _) =>
+      (case own_vars_of ctxt thm prem of
+        v :: _ => mk_var v
+      | [] => left_var_prem thm)
+  | _ => left_var_prem thm);
 
 val left_var_concl = concl_var hd;
 val right_var_concl = concl_var List.last;
@@ -205,18 +228,21 @@ fun rulify_defs_conv ctxt ct =
 
 (* rules *)
 
-type rules = (string * thm) Item_Net.T;
+(*each entry with its index, computed at registration, where the context is known*)
+type rules = ((string * thm) * term) Item_Net.T;
 
-fun init_rules index : rules =
+val init_rules : rules =
   Item_Net.init
-    (fn ((s1, th1), (s2, th2)) => s1 = s2 andalso Thm.eq_thm_prop (th1, th2))
-    (single o index);
+    (fn (((s1, th1), _), ((s2, th2), _)) => s1 = s2 andalso Thm.eq_thm_prop (th1, th2))
+    (single o #2);
+
+fun content_of (rs: rules) = map #1 (Item_Net.content rs);
 
 fun filter_rules (rs: rules) th =
-  filter (fn (_, th') => Thm.eq_thm_prop (th, th')) (Item_Net.content rs);
+  filter (fn ((_, th'), _) => Thm.eq_thm_prop (th, th')) (Item_Net.content rs);
 
 fun pretty_rules ctxt kind rs =
-  let val thms = map snd (Item_Net.content rs)
+  let val thms = map snd (content_of rs)
   in Pretty.big_list kind (map (Thm.pretty_thm_item ctxt) thms) end;
 
 
@@ -226,9 +252,9 @@ structure Data = Generic_Data
 (
   type T = (rules * rules) * (rules * rules) * (rules * rules) * simpset;
   val empty =
-    ((init_rules (left_var_prem o #2), init_rules (Thm.major_prem_of o #2)),
-     (init_rules (right_var_concl o #2), init_rules (Thm.major_prem_of o #2)),
-     (init_rules (left_var_concl o #2), init_rules (Thm.concl_of o #2)),
+    ((init_rules, init_rules),
+     (init_rules, init_rules),
+     (init_rules, init_rules),
      Simplifier.empty_ss |> Simplifier.simpset_map \<^context>
        (Simplifier.add_proc rearrange_eqs_simproc #> Simplifier.add_simp Drule.norm_hhf_eq));
   fun merge (((casesT1, casesP1), (inductT1, inductP1), (coinductT1, coinductP1), simpset1),
@@ -243,12 +269,12 @@ val get_local = Data.get o Context.Proof;
 
 fun dest_rules ctxt =
   let val ((casesT, casesP), (inductT, inductP), (coinductT, coinductP), _) = get_local ctxt in
-    {type_cases = Item_Net.content casesT,
-     pred_cases = Item_Net.content casesP,
-     type_induct = Item_Net.content inductT,
-     pred_induct = Item_Net.content inductP,
-     type_coinduct = Item_Net.content coinductT,
-     pred_coinduct = Item_Net.content coinductP}
+    {type_cases = content_of casesT,
+     pred_cases = content_of casesP,
+     type_induct = content_of inductT,
+     pred_induct = content_of inductP,
+     type_coinduct = content_of coinductT,
+     pred_coinduct = content_of coinductP}
   end;
 
 fun print_rules ctxt =
@@ -273,12 +299,12 @@ val _ =
 local
 
 fun lookup_rule which ctxt =
-  AList.lookup (op =) (Item_Net.content (which (get_local ctxt)))
+  AList.lookup (op =) (content_of (which (get_local ctxt)))
   #> Option.map (Thm.transfer' ctxt);
 
 fun find_rules which how ctxt x =
   Item_Net.retrieve (which (get_local ctxt)) (how x)
-  |> map (Thm.transfer' ctxt o snd);
+  |> map (Thm.transfer' ctxt o #2 o #1);
 
 in
 
@@ -298,19 +324,29 @@ val find_coinductP = find_rules (#2 o #3) I;
 
 end;
 
+(*the rules of the first chained fact that is neither a concept fact nor _*)
+fun rules_of_chained_facts find ctxt facts =
+  (case
+    find_first (fn fact =>
+      not (Rule_Cases.is_dummy_fact fact orelse Concept.is_concept_fact ctxt fact)) facts
+  of
+    SOME fact => find ctxt (Thm.concl_of fact)
+  | NONE => []);
+
 
 
 (** attributes **)
 
 local
 
-fun mk_att f g name =
+fun mk_att f index g name =
   Thm.mixed_attribute (fn (context, thm) =>
     let
-      val thm' = g thm;
+      val ctxt = Context.proof_of context;
+      val thm' = g ctxt thm;
       val context' =
         if Thm.is_free_dummy thm then context
-        else Data.map (f (name, Thm.trim_context thm')) context;
+        else Data.map (f ((name, Thm.trim_context thm'), index ctxt thm')) context;
     in (context', thm') end);
 
 fun del_att which =
@@ -324,21 +360,21 @@ fun add_inductP rule x = @{apply 4(2)} (apsnd (Item_Net.update rule)) x;
 fun add_coinductT rule x = @{apply 4(3)} (apfst (Item_Net.update rule)) x;
 fun add_coinductP rule x = @{apply 4(3)} (apsnd (Item_Net.update rule)) x;
 
-val consumes0 = Rule_Cases.default_consumes 0;
-val consumes1 = Rule_Cases.default_consumes 1;
+fun consumes0 ctxt = Rule_Cases.concept_default_consumes ctxt 0;
+fun consumes1 ctxt = Rule_Cases.concept_default_consumes ctxt 1;
 
 in
 
-val cases_type = mk_att add_casesT consumes0;
-val cases_pred = mk_att add_casesP consumes1;
+val cases_type = mk_att add_casesT left_var_own_prem consumes0;
+val cases_pred = mk_att add_casesP Concept.major_prem_key consumes1;
 val cases_del = del_att @{apply 4(1)};
 
-val induct_type = mk_att add_inductT consumes0;
-val induct_pred = mk_att add_inductP consumes1;
+val induct_type = mk_att add_inductT (K right_var_concl) consumes0;
+val induct_pred = mk_att add_inductP Concept.major_prem_key consumes1;
 val induct_del = del_att @{apply 4(2)};
 
-val coinduct_type = mk_att add_coinductT consumes0;
-val coinduct_pred = mk_att add_coinductP consumes1;
+val coinduct_type = mk_att add_coinductT (K left_var_concl) consumes0;
+val coinduct_pred = mk_att add_coinductP (K Thm.concl_of) consumes1;
 val coinduct_del = del_att @{apply 4(3)};
 
 fun map_simpset f context =
@@ -485,8 +521,36 @@ local
 fun get_casesT ctxt ((SOME t :: _) :: _) = find_casesT ctxt (Term.fastype_of t)
   | get_casesT _ _ = [];
 
-fun get_casesP ctxt (fact :: _) = find_casesP ctxt (Thm.concl_of fact)
-  | get_casesP _ _ = [];
+fun get_casesP ctxt = rules_of_chained_facts find_casesP ctxt;
+
+in
+
+(*the rules that cases tries without a rule given: the first fact where it is elim-shaped and
+  not _, that fact left out of the facts; else those of the facts and of the type*)
+fun cases_candidates ctxt facts insts =
+  let
+    fun by_facts_and_type () =
+      {rule_fact = NONE, facts = facts,
+       candidates = get_casesP ctxt facts @ get_casesT ctxt insts @ [Induct_Args.cases_default]};
+  in
+    (case facts of
+      th :: ths =>
+        if is_some (Object_Logic.elim_concl ctxt th) andalso not (Rule_Cases.is_dummy_fact th)
+        then {rule_fact = SOME th, facts = ths, candidates = [th]}
+        else by_facts_and_type ()
+    | [] => by_facts_and_type ())
+  end;
+
+end;
+
+local
+
+(*instantiations address the rule's own variables: the positions of concept variables are
+  skipped*)
+fun pad own (x :: xs) ts =
+      if member (op =) own x then (case ts of t :: ts' => t :: pad own xs ts' | [] => [])
+      else NONE :: pad own xs ts
+  | pad _ [] ts = ts;
 
 in
 
@@ -494,39 +558,40 @@ fun cases_context_tactic simp insts opt_rule facts i : context_tactic =
   fn (ctxt, st) =>
     let
       fun inst_rule r =
-        (if null insts then r
-         else
-           (align_left "Rule has fewer premises than arguments given" (Thm.prems_of r) insts
-             |> maps (prep_inst ctxt align_left I)
-             |> infer_instantiate ctxt) r)
-        |> simp ? mark_constraints (Rule_Cases.get_constraints r) ctxt
-        |> pair (Rule_Cases.get r);
-  
-      val (opt_rule', facts') =
-        (case (opt_rule, facts) of
-          (NONE, th :: ths) =>
-            if is_some (Object_Logic.elim_concl ctxt th) then (SOME th, ths)
-            else (opt_rule, facts)
-        | _ => (opt_rule, facts));
-  
-      val ruleq =
-        (case opt_rule' of
-          SOME r => Seq.single (inst_rule r)
+        let val {cases, positions, consumes, ...} = Rule_Cases.concept_get ctxt r in
+          (if null insts then r
+           else
+             (align_left "Rule has fewer premises than arguments given"
+                (Concept.own_prems ctxt r) insts
+               |> map (fn (prem, ts) => (prem, pad (own_vars_of ctxt r prem) (vars_of prem) ts))
+               |> maps (prep_inst ctxt align_left I)
+               |> infer_instantiate ctxt) r)
+          |> simp ? mark_constraints (Rule_Cases.get_constraints r) ctxt
+          |> pair (cases, {consumes = consumes, positions = positions})
+        end;
+
+      val (ruleq, facts') =
+        (case opt_rule of
+          SOME r => (Seq.single (inst_rule r), facts)
         | NONE =>
-            (get_casesP ctxt facts' @ get_casesT ctxt insts @ [Induct_Args.cases_default])
-            |> tap (trace_rules ctxt casesN)
-            |> Seq.of_list |> Seq.maps (Seq.try inst_rule));
+            (case cases_candidates ctxt facts insts of
+              {rule_fact = SOME r, facts = facts', ...} => (Seq.single (inst_rule r), facts')
+            | {facts = facts', candidates, ...} =>
+                (candidates
+                  |> tap (trace_rules ctxt casesN)
+                  |> Seq.of_list |> Seq.maps (Seq.try inst_rule), facts')));
     in
       ruleq
-      |> Seq.maps (Rule_Cases.consume ctxt [] facts')
-      |> Seq.maps (fn ((cases, (_, facts'')), rule) =>
+      |> Seq.maps (Rule_Cases.concept_consume ctxt [] facts')
+      |> Seq.maps (fn ((cases, {more_facts = facts'', moved, ...}), rule) =>
         let
           val rule' = rule
             |> simp ? (simplified_rule' ctxt #> unmark_constraints ctxt);
         in
           CONTEXT_CASES (Rule_Cases.make_common ctxt
               (Thm.prop_of (Rule_Cases.internalize_params rule')) cases)
-            ((Method.insert_tac ctxt facts'' THEN' resolve_tac ctxt [rule'] THEN_ALL_NEW
+            ((Method.insert_tac ctxt facts'' THEN'
+              resolve_tac ctxt [Drule.rotate_prems (~ moved) rule'] THEN_ALL_NEW
                 (if simp then TRY o trivial_tac ctxt else K all_tac)) i) (ctxt, st)
         end)
     end;
@@ -751,8 +816,12 @@ fun get_inductT ctxt insts =
         find_inductT ctxt)) [[]]
   |> filter_out (forall Rule_Cases.is_inner_rule);
 
-fun get_inductP ctxt (fact :: _) = map single (find_inductP ctxt (Thm.concl_of fact))
-  | get_inductP _ _ = [];
+fun get_inductP ctxt = map single o rules_of_chained_facts find_inductP ctxt;
+
+(*the rule lists that induct tries without a rule given, before they are joined: those of the
+  facts, then those of the types, renamed; defs_ctxt and insts as add_defs leaves them*)
+fun induct_candidates ctxt defs_ctxt facts insts =
+  get_inductP ctxt facts @ map (special_rename_params defs_ctxt insts) (get_inductT ctxt insts);
 
 fun gen_induct_context_tactic mod_cases simp def_insts arbitrary taking opt_rule facts =
   CONTEXT_SUBGOAL (fn (_, i) => fn (ctxt, st) =>
@@ -760,21 +829,29 @@ fun gen_induct_context_tactic mod_cases simp def_insts arbitrary taking opt_rule
       val ((insts, defs), defs_ctxt) = fold_map add_defs def_insts ctxt |>> split_list;
       val atomized_defs = map (map (Conv.fconv_rule (atomize_cterm defs_ctxt))) defs;
 
+      (*with concept premises, the hook gets the rule with them last and the own consumes, and
+        only its cases are taken*)
       fun inst_rule (concls, r) =
-        (if null insts then `Rule_Cases.get r
-         else (align_left "Rule has fewer conclusions than arguments given"
-            (map Logic.strip_imp_concl (Logic.dest_conjunctions (Thm.concl_of r))) insts
-          |> maps (prep_inst ctxt align_right (atomize_term ctxt))
-          |> infer_instantiate ctxt) r |> pair (Rule_Cases.get r))
-        |> mod_cases
-        |> (fn ((cases, consumes), th) => (((cases, concls), consumes), th));
+        let
+          val {cases, positions, consumes, own_consumes} = Rule_Cases.concept_get ctxt r;
+          val r' =
+            if null insts then r
+            else (align_left "Rule has fewer conclusions than arguments given"
+               (map Logic.strip_imp_concl (Logic.dest_conjunctions (Thm.concl_of r))) insts
+             |> maps (prep_inst ctxt align_right (atomize_term ctxt))
+             |> infer_instantiate ctxt) r;
+          val ((cases', consumes'), r'') =
+            if null positions then mod_cases ((cases, consumes), r')
+            else
+              ((#1 (#1 (mod_cases ((cases, own_consumes),
+                Concept.move_prems_last positions r'))), consumes), r');
+        in (((cases', concls), {consumes = consumes', positions = positions}), r'') end;
 
       val ruleq =
         (case opt_rule of
           SOME rs => Seq.single (inst_rule (Rule_Cases.strict_mutual_rule ctxt rs))
         | NONE =>
-            (get_inductP ctxt facts @
-              map (special_rename_params defs_ctxt insts) (get_inductT ctxt insts))
+            induct_candidates ctxt defs_ctxt facts insts
             |> map_filter (Rule_Cases.mutual_rule ctxt)
             |> tap (trace_rules ctxt inductN o map #2)
             |> Seq.of_list |> Seq.maps (Seq.try inst_rule));
@@ -789,8 +866,8 @@ fun gen_induct_context_tactic mod_cases simp def_insts arbitrary taking opt_rule
 
       fun context_tac _ _ =
         ruleq
-        |> Seq.maps (Rule_Cases.consume defs_ctxt (flat defs) facts)
-        |> Seq.maps (fn (((cases, concls), (more_consumes, more_facts)), rule) =>
+        |> Seq.maps (Rule_Cases.concept_consume defs_ctxt (flat defs) facts)
+        |> Seq.maps (fn (((cases, concls), {more_consumes, more_facts, moved}), rule) =>
           (PRECISE_CONJUNCTS (length concls) (ALLGOALS (fn j =>
             (CONJUNCTS (ALLGOALS
               let
@@ -813,7 +890,7 @@ fun gen_induct_context_tactic mod_cases simp def_insts arbitrary taking opt_rule
               |> Seq.map (rule_instance ctxt (burrow_options (Variable.polymorphic ctxt) taking))
               |> Seq.maps (fn rule' =>
                 CONTEXT_CASES (rule_cases ctxt rule' cases)
-                  (resolve_tac ctxt [rule'] i THEN
+                  (resolve_tac ctxt [Drule.rotate_prems (~ moved) rule'] i THEN
                     PRIMITIVE (singleton (Proof_Context.export defs_ctxt ctxt))) (ctxt, st'))));
     in
       (context_tac CONTEXT_THEN_ALL_NEW
@@ -847,8 +924,12 @@ fun get_coinductT ctxt (SOME t :: _) = find_coinductT ctxt (Term.fastype_of t)
 
 fun get_coinductP ctxt goal = find_coinductP ctxt (Logic.strip_assums_concl goal);
 
-fun main_prop_of th =
-  if Rule_Cases.get_consumes th > 0 then Thm.major_prem_of th else Thm.concl_of th;
+fun main_prop_of ctxt own_consumes th =
+  if own_consumes > 0 then
+    (case Concept.own_prems ctxt th of
+      P :: _ => Logic.strip_assums_concl P
+    | [] => Thm.major_prem_of th)
+  else Thm.concl_of th;
 
 in
 
@@ -856,10 +937,13 @@ fun coinduct_context_tactic inst taking opt_rule facts =
   CONTEXT_SUBGOAL (fn (goal, i) => fn (ctxt, st) =>
     let
       fun inst_rule r =
-        if null inst then `Rule_Cases.get r
-        else
-          infer_instantiate ctxt (prep_inst ctxt align_right I (main_prop_of r, inst)) r
-          |> pair (Rule_Cases.get r);
+        let val {cases, positions, consumes, own_consumes} = Rule_Cases.concept_get ctxt r in
+          (if null inst then r
+           else
+            infer_instantiate ctxt
+              (prep_inst ctxt align_right I (main_prop_of ctxt own_consumes r, inst)) r)
+          |> pair (cases, {consumes = consumes, positions = positions})
+        end;
     in
       (case opt_rule of
         SOME r => Seq.single (inst_rule r)
@@ -867,14 +951,16 @@ fun coinduct_context_tactic inst taking opt_rule facts =
           (get_coinductP ctxt goal @ get_coinductT ctxt inst)
           |> tap (trace_rules ctxt coinductN)
           |> Seq.of_list |> Seq.maps (Seq.try inst_rule))
-      |> Seq.maps (Rule_Cases.consume ctxt [] facts)
-      |> Seq.maps (fn ((cases, (_, more_facts)), rule) =>
+      |> Seq.maps (Rule_Cases.concept_consume ctxt [] facts)
+      |> Seq.maps (fn ((cases, {more_facts, moved, ...}), rule) =>
         guess_instance ctxt rule i st
         |> Seq.map (rule_instance ctxt (burrow_options (Variable.polymorphic ctxt) taking))
         |> Seq.maps (fn rule' =>
           CONTEXT_CASES (Rule_Cases.make_common ctxt
               (Thm.prop_of (Rule_Cases.internalize_params rule')) cases)
-            (Method.insert_tac ctxt more_facts i THEN resolve_tac ctxt [rule'] i) (ctxt, st)))
+            (Method.insert_tac ctxt more_facts i THEN
+              resolve_tac ctxt [Drule.rotate_prems (~ moved) rule'] i)
+            (ctxt, st)))
     end);
 
 fun coinduct_tac ctxt x1 x2 x3 x4 x5 =

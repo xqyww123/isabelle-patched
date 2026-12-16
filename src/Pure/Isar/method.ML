@@ -244,8 +244,33 @@ fun gen_rule_tac tac ctxt rules facts =
         (Drule.multi_resolves (SOME ctxt) facts rules))
   THEN_ALL_NEW Goal.norm_hhf_tac ctxt;
 
-fun gen_arule_tac tac ctxt j rules facts =
-  EVERY' (gen_rule_tac tac ctxt rules facts :: replicate j (assume_tac ctxt));
+(*a rule with concept premises (Concept): the facts filled in as stock, then the main premise
+  picked on the filled rule; the subgoals of the concept premises first*)
+fun concept_arule_tac (prep, tac) ctxt j r facts i st =
+  let
+    fun rule_tac r' =
+      EVERY' ((tac ctxt [r'] THEN_ALL_NEW Goal.norm_hhf_tac ctxt) :: replicate j (assume_tac ctxt));
+    val wrapped = Concept.prems_last_tac ctxt {major_prem_first = true} rule_tac;
+  in
+    (if null facts then Seq.single r else Drule.multi_resolve (SOME ctxt) facts r)
+    |> Seq.maps (fn r' => wrapped (prep r') i st)
+  end;
+
+(*prep makes the rule the tactic takes from the rule given (make_elim for drule and frule)*)
+fun gen_arule_tac (prep, tac) ctxt j rules facts =
+  let
+    fun stock_tac rules =
+      EVERY' (gen_rule_tac (fn ctxt => tac ctxt o map prep) ctxt rules facts ::
+        replicate j (assume_tac ctxt));
+    val plain = null o Concept.concept_positions ctxt;
+  in
+    if forall plain rules then stock_tac rules
+    else
+      fn i => fold_rev (fn r => fn rest =>
+          (if plain r then stock_tac [r] i else concept_arule_tac (prep, tac) ctxt j r facts i)
+          APPEND rest)
+        rules no_tac
+  end;
 
 fun gen_some_rule_tac tac ctxt arg_rules facts = SUBGOAL (fn (goal, i) =>
   let
@@ -264,9 +289,11 @@ val rule = meth rule_tac;
 val some_rule_tac = gen_some_rule_tac rule_tac;
 val some_rule = meth some_rule_tac;
 
-val erule = meth' (gen_arule_tac eresolve_tac);
-val drule = meth' (gen_arule_tac dresolve_tac);
-val frule = meth' (gen_arule_tac forward_tac);
+val erule = meth' (gen_arule_tac (I, eresolve_tac));
+val drule = meth' (gen_arule_tac (Tactic.make_elim, eresolve_tac));
+val frule =
+  meth' (gen_arule_tac
+    (Tactic.make_elim, fn ctxt => fn rules => resolve_tac ctxt rules THEN' assume_tac ctxt));
 
 end;
 

@@ -66,10 +66,11 @@ datatype rules = Rules of
 fun make_rules decls netpairs wrappers =
   Rules {decls = decls, netpairs = netpairs, wrappers = wrappers};
 
-fun add_rule kind opt_weight th (rules as Rules {decls, netpairs, wrappers}) =
+(*an elim or dest rule with concept premises gets its main premise first (Concept)*)
+fun add_rule context kind opt_weight th (rules as Rules {decls, netpairs, wrappers}) =
   let
     val th' = Thm.trim_context th;
-    val th'' = Thm.trim_context (Bires.kind_make_elim kind th);
+    val th'' = Thm.trim_context (Concept.kind_make_elim (Context.proof_of context) kind th);
     val decl' = init_decl kind opt_weight th'';
   in
     (case Bires.extend_decls (th', decl') decls of
@@ -180,7 +181,8 @@ val wrap = gen_wrap #2;
 val rule_del = Thm.declaration_attribute (Data.map o del_rule);
 
 fun rule_add k opt_w =
-  Thm.declaration_attribute (fn th => Data.map (add_rule k opt_w th o del_rule th));
+  Thm.declaration_attribute (fn th => fn context =>
+    Data.map (add_rule context k opt_w th o del_rule th) context);
 
 val intro_bang  = rule_add Bires.intro_bang_kind;
 val elim_bang   = rule_add Bires.elim_bang_kind;
