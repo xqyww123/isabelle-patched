@@ -357,18 +357,20 @@ val _ =
 
     fun prep_pats ctxt (ps : (string, binding * string option * mixfix) pattern list) =
       let
+        (*a binder whose name is no variable name, as a parse translation may make for a term
+          check to remove, is not a binder of the pattern: it is not fixed, and the hole is looked
+          for below it*)
         fun add_constrs ctxt n (Abs (x, T, t)) =
-            let
-              val (x', ctxt') = yield_singleton Proof_Context.add_fixes (mk_fix x) ctxt
-            in
+            (case try (yield_singleton Proof_Context.add_fixes (mk_fix x)) ctxt of
+              NONE => Option.map (apsnd (fn t' => Abs (x, T, t'))) (add_constrs ctxt n t)
+            | SOME (x', ctxt') =>
               (case add_constrs ctxt' (n+1) t of
                 NONE => NONE
               | SOME ((ctxt'', n', xs), t') =>
                   let
                     val U = Type_Infer.mk_param n []
                     val u = Type.constraint (U --> dummyT) (Abs (x, T, t'))
-                  in SOME ((ctxt'', n', (x', U) :: xs), u) end)
-            end
+                  in SOME ((ctxt'', n', (x', U) :: xs), u) end))
           | add_constrs ctxt n (l $ r) =
             (case add_constrs ctxt n l of
               SOME (c, l') => SOME (c, l' $ r)

@@ -131,18 +131,20 @@ sig
     (term list list * (indexname * term) list * (term * Position.T) list)
   val read_propp: Proof.context -> (string * string list) list list ->
     (term list list * (indexname * term) list * (term * Position.T) list)
-  type mark = {term: term, pos: Position.T, consts: Consts.T, type_space: Name_Space.T}
+  type mark =
+    {term: term, pos: Position.T, proposition: bool, consts: Consts.T, type_space: Name_Space.T}
   val marks_of: Proof.context -> {block: mark list, outer: mark list, statement: mark list}
   val add_marks: (term * Position.T) list -> Proof.context -> Proof.context
   val merge_marks: Proof.context -> Proof.context
-  val add_statement_marks: (term * Position.T) list -> Proof.context -> Proof.context
+  val add_statement_marks: {term: term, pos: Position.T, proposition: bool} list ->
+    Proof.context -> Proof.context
   val marks_refused: Proof.context -> bool
   val refuse_marks: Proof.context -> Proof.context
   val implicit_structureN: string
   val implicit_structure_scopeN: string
   val implicit_structure_annotationN: string
   val structure_mark: Position.T -> term -> term
-  val parsed_marks: term list -> (term * Position.T) list
+  val parsed_marks: term list -> {term: term, pos: Position.T, proposition: bool} list
   structure Implicit_Structure_Type: HOOKS
     where type arg = Proof.context * typ and type state = bool
   val structure_text: string -> Position.T -> string
@@ -1148,12 +1150,17 @@ end;
 
 (*a stored mark, with the constants and the type names of the context where it took effect;
   its term is checked in the block and outer parts of the slot, parsed in the statement part
-  and in the bracket of a command*)
-type mark = {term: term, pos: Position.T, consts: Consts.T, type_space: Name_Space.T};
+  and in the bracket of a command.  proposition: the term is the proposition after which the mark
+  is written, not a structure; only a mark of the statement part can be one.*)
+type mark =
+  {term: term, pos: Position.T, proposition: bool, consts: Consts.T, type_space: Name_Space.T};
+
+fun stored_mark ctxt {term, pos, proposition} : mark =
+  {term = term, pos = pos, proposition = proposition, consts = consts_of ctxt,
+    type_space = type_space ctxt};
 
 fun stored_marks ctxt : (term * Position.T) list -> mark list =
-  map (fn (t, pos) =>
-    {term = t, pos = pos, consts = consts_of ctxt, type_space = type_space ctxt});
+  map (fn (t, pos) => stored_mark ctxt {term = t, pos = pos, proposition = false});
 
 (*the marks that govern the whole statement: of the current proof block, in writing order; of
   the outer statements and blocks, inner first; and of the statement being read, its head so far*)
@@ -1172,7 +1179,7 @@ val merge_marks = Marks.map (fn {block, outer, statement} =>
   {block = [], outer = block @ outer, statement = statement});
 
 fun add_statement_marks marks ctxt = ctxt |> Marks.map (fn {block, outer, statement} =>
-  {block = block, outer = outer, statement = statement @ stored_marks ctxt marks});
+  {block = block, outer = outer, statement = statement @ map (stored_mark ctxt) marks});
 
 (*a reading that does not accept marks that govern the whole statement: a term check refuses
   them; variables keep their (structure)*)
@@ -1194,20 +1201,24 @@ fun mark_head pos c =
 
 fun structure_mark pos t = mark_head pos implicit_structureN $ t;
 
-(*marks around parsed terms outside any binder, in writing order*)
+(*marks around parsed terms outside any binder, in writing order: one at the top of a term is
+  written as a structure, another after a proposition*)
 fun parsed_marks ts =
   let
     fun head_positions (Const ("_type_constraint_", Type ("fun", [T, _])) $ t) =
           Option.map (append (Term_Position.decode_positionT T)) (head_positions t)
       | head_positions (Const (c, _)) = if c = implicit_structureN then SOME [] else NONE
       | head_positions _ = NONE;
-    fun marks (u $ t) =
+    fun marks top (u $ t) =
           (case head_positions u of
             SOME ps =>
-              cons (t, (case ps of {pos, ...} :: _ => pos | [] => Position.none)) #> marks t
-          | NONE => marks u #> marks t)
-      | marks _ = I;
-  in rev (fold marks ts []) end;
+              cons
+                {term = t, pos = (case ps of {pos, ...} :: _ => pos | [] => Position.none),
+                  proposition = not top}
+              #> marks false t
+          | NONE => marks false u #> marks false t)
+      | marks _ _ = I;
+  in rev (fold (marks true) ts []) end;
 
 (*whether a written type -- parsed, not checked -- is the type of an implicit structure*)
 structure Implicit_Structure_Type = Hooks(type arg = Proof.context * typ type state = bool);
@@ -1224,11 +1235,10 @@ fun check_written_mark ctxt msg =
 fun structure_text raw_t pos =
   "The structure " ^ quote (Input.string_of (Syntax.read_input raw_t)) ^ Position.here pos;
 
-(*"t" :: "T": the structure under its type, with the position of the structure*)
-fun read_structure_mark ctxt (raw_t, raw_T) =
+(*"t" :: T, with T parsed: the structure under its type, with the position of the structure*)
+fun typed_structure_mark ctxt (raw_t, T) =
   let
     val pos = Syntax.read_input_pos raw_t;
-    val T = Option.map (Syntax.parse_typ ctxt) raw_T;
     val _ =
       check_written_mark ctxt (fn () =>
         structure_text raw_t pos ^
@@ -1240,6 +1250,10 @@ fun read_structure_mark ctxt (raw_t, raw_T) =
               quote (Syntax.string_of_typ ctxt U)
         | NONE => " must be annotated with a concept type"));
   in (fold Type.constraint (the_list T) (Syntax.parse_term ctxt raw_t), pos) end;
+
+(*"t" :: "T": the structure under its type, with the position of the structure*)
+fun read_structure_mark ctxt (raw_t, raw_T) =
+  typed_structure_mark ctxt (raw_t, Option.map (Syntax.parse_typ ctxt) raw_T);
 
 (*a parsed proposition with (structure) after it, read as if the mark were written inside the
   judgment*)
@@ -1295,9 +1309,15 @@ structure Bracket = Proof_Data (type T = mark list fun init _ = []);
 
 val bracket_of = Bracket.get;
 
+(*the type of a mark is read with the marks before it, as a type in a statement is read with the
+  structures before it*)
 fun read_bracket raw_marks ctxt =
-  let val ctxt' = Bracket.put [] ctxt
-  in Bracket.put (stored_marks ctxt' (map (read_structure_mark ctxt') raw_marks)) ctxt' end;
+  let
+    val ctxt' = Bracket.put [] ctxt;
+    fun read (raw_t, raw_T) marks =
+      let val T = Option.map (Syntax.parse_typ (Bracket.put marks ctxt')) raw_T
+      in marks @ stored_marks ctxt' [typed_structure_mark ctxt' (raw_t, T)] end;
+  in Bracket.put (fold read raw_marks []) ctxt' end;
 
 val restore_bracket = Bracket.put o Bracket.get;
 
@@ -1318,8 +1338,9 @@ fun merge_bracket ctxt =
           #2 (Syntax.check_terms_marks ctxt'
             (map (fn {term, pos, ...}: mark => structure_mark pos term) bracket));
         val marks =
-          map2 (fn {pos, consts, type_space, ...}: mark => fn (t, _) =>
-            {term = t, pos = pos, consts = consts, type_space = type_space}) bracket checked
+          map2 (fn {pos, proposition, consts, type_space, ...}: mark => fn (t, _) =>
+            {term = t, pos = pos, proposition = proposition, consts = consts,
+              type_space = type_space}) bracket checked
           |> filter (fn {term, ...} =>
               forall (Variable.is_fixed ctxt') (Term.add_free_names term []));
       in
