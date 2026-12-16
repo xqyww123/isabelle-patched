@@ -404,7 +404,8 @@ fun simp_tac_prover ctxt = SINGLE o solve_all_tac (#1 (solvers ctxt));
   to C*)
 fun asm_full_simp_premises ctxt = rewrite_premises (simp_tac_prover ctxt) ctxt;
 
-(*the prover of the simplification tactics: the subgoaler with the unsafe solvers of ctxt*)
+(*the prover of simp_thm and simp_cterm, so of simplify and rewrite, and of the relation checks:
+  the subgoaler with the unsafe solvers of ctxt in the order they were added*)
 fun simp_prover ctxt =
   let
     val (unsafe_solvers, _) = solvers ctxt;
