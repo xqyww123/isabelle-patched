@@ -584,9 +584,25 @@ fun resolve_default_qualifiers ctxt find xname =
         fun own name =
           is_some (Long_Name.dest_local name) orelse
           find (qualify Long_Name.localN) = SOME name;
+        (*q.xname; else xname under a shorter suffix of q, if that reads a name under q: no
+          access that keeps the theory name drops an optional section and keeps a later one.  A
+          relative name that several theories of the chain store is read by the name space there,
+          not by the order of the chain*)
+        fun under q =
+          let
+            val qs = Long_Name.explode q;
+            val below = String.isPrefix (q ^ Long_Name.separator);
+            fun shorter i =
+              let val x = qualify (Long_Name.implode (drop i qs)) in
+                if (case find x of SOME name => below name | NONE => false) then SOME x else NONE
+              end;
+          in
+            if is_some (find (qualify q)) then SOME (qualify q)
+            else get_first shorter (1 upto length qs - 1)
+          end;
       in
         if (case find xname of SOME name => own name | NONE => false) then xname
-        else the_default xname (find_first (is_some o find) (map qualify qualifiers))
+        else the_default xname (get_first under qualifiers)
       end);
 
 fun resolve_default_fact_qualifiers ctxt xname =
