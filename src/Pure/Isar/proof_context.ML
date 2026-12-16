@@ -1124,33 +1124,6 @@ fun maybe_bind_term (xi, t) ctxt =
 val bind_term = maybe_bind_term o apsnd SOME;
 
 
-(* propositions with patterns *)
-
-local
-
-fun prep_propp prep_props ctxt raw_args =
-  let
-    val (props, marks) = prep_props ctxt (maps (map fst) raw_args);
-    val props_ctxt = fold Variable.declare_term props ctxt;
-    val patss = maps (map (#1 o prep_props (set_mode mode_pattern props_ctxt) o snd)) raw_args;
-
-    val propps = unflat raw_args (props ~~ patss);
-    val binds = (maps o maps) (simult_matches props_ctxt) propps;
-  in (map (map fst) propps, binds, marks) end;
-
-(*the propositions, and the marks that govern the whole statement*)
-fun read_props_marks ctxt =
-  grouped 10 Par_List.map_independent (Syntax.parse_prop ctxt) #>
-  map (Type.constraint propT) #> Syntax.check_terms_marks ctxt;
-
-in
-
-val cert_propp = prep_propp (fn ctxt => rpair [] o map (cert_prop ctxt));
-val read_propp = prep_propp read_props_marks;
-
-end;
-
-
 
 (** marks of implicit structures **)
 
@@ -1190,6 +1163,35 @@ val merge_marks = Marks.map (fn {block, outer, statement} =>
 
 fun add_statement_marks marks ctxt = ctxt |> Marks.map (fn {block, outer, statement} =>
   {block = block, outer = outer, statement = statement @ map (stored_mark ctxt) marks});
+
+
+(* propositions with patterns *)
+
+local
+
+(*the patterns are read with the marks of the propositions that govern the whole statement*)
+fun prep_propp prep_props ctxt raw_args =
+  let
+    val (props, marks) = prep_props ctxt (maps (map fst) raw_args);
+    val props_ctxt = fold Variable.declare_term props ctxt;
+    val pats_ctxt = props_ctxt |> add_marks marks |> set_mode mode_pattern;
+    val patss = maps (map (#1 o prep_props pats_ctxt o snd)) raw_args;
+
+    val propps = unflat raw_args (props ~~ patss);
+    val binds = (maps o maps) (simult_matches props_ctxt) propps;
+  in (map (map fst) propps, binds, marks) end;
+
+(*the propositions, and the marks that govern the whole statement*)
+fun read_props_marks ctxt =
+  grouped 10 Par_List.map_independent (Syntax.parse_prop ctxt) #>
+  map (Type.constraint propT) #> Syntax.check_terms_marks ctxt;
+
+in
+
+val cert_propp = prep_propp (fn ctxt => rpair [] o map (cert_prop ctxt));
+val read_propp = prep_propp read_props_marks;
+
+end;
 
 (*a reading that does not accept marks that govern the whole statement: a term check refuses
   them; variables keep their (structure)*)
