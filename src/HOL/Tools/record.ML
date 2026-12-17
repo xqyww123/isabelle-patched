@@ -29,6 +29,10 @@ sig
   val get_hierarchy: theory -> (string * typ list) -> (string * ((string * sort) * typ) list) list
   val add_record: {overloaded: bool} -> (string * sort) list * binding ->
     (typ list * string) option -> (binding * typ * mixfix) list -> theory -> theory
+  val local_add_record: {overloaded: bool} -> (string * sort) list * binding ->
+    (typ list * string) option -> (binding * typ * mixfix) list -> local_theory -> local_theory
+  val add_record_cmd: {overloaded: bool} -> (string * string option) list * binding ->
+    string option -> (binding * string * mixfix) list -> local_theory -> local_theory
 
   val last_extT: typ -> (string * typ list) option
   val dest_recTs: typ -> (string * typ list) list
@@ -614,18 +618,36 @@ end;
 
 (** concrete syntax for records **)
 
+(* field names *)
+
+(*the field that a bare name stands for here, as read by the package that keeps the short names
+  of the context (Proof_Context.short_name_consts)*)
+fun block_field ctxt name =
+  find_first (is_some o get_fieldext (Proof_Context.theory_of ctxt))
+    (Proof_Context.short_name_consts ctxt name);
+
+fun intern_field ctxt name =
+  (case block_field ctxt name of
+    SOME c => c
+  | NONE => Proof_Context.intern_const ctxt name);
+
+fun extern_field ctxt c =
+  let val x = Long_Name.base_name c
+  in if block_field ctxt x = SOME c then x else Proof_Context.extern_const ctxt c end;
+
+
 (* parse translations *)
 
 local
 
-fun split_args (field :: fields) ((name, arg) :: fargs) =
-      if can (unsuffix name) field then
-        let val (args, rest) = split_args fields fargs
+fun split_args ctxt (field :: fields) ((name, arg) :: fargs) =
+      if intern_field ctxt name = field orelse can (unsuffix name) field then
+        let val (args, rest) = split_args ctxt fields fargs
         in (arg :: args, rest) end
       else raise Fail ("expecting field " ^ quote field ^ " but got " ^ quote name)
-  | split_args [] (fargs as (_ :: _)) = ([], fargs)
-  | split_args (_ :: _) [] = raise Fail "expecting more fields"
-  | split_args _ _ = ([], []);
+  | split_args _ [] (fargs as (_ :: _)) = ([], fargs)
+  | split_args _ (_ :: _) [] = raise Fail "expecting more fields"
+  | split_args _ _ _ = ([], []);
 
 fun field_type_tr ((Const (\<^syntax_const>\<open>_field_type\<close>, _) $ Const (name, _) $ arg)) =
       (name, arg)
@@ -641,14 +663,14 @@ fun record_field_types_tr more ctxt t =
     fun err msg = raise TERM ("Error in record-type input: " ^ msg, [t]);
 
     fun mk_ext (fargs as (name, _) :: _) =
-          (case get_fieldext thy (Proof_Context.intern_const ctxt name) of
+          (case get_fieldext thy (intern_field ctxt name) of
             SOME (ext, alphas) =>
               (case get_extfields thy ext of
                 SOME fields =>
                   let
                     val (fields', _) = split_last fields;
                     val types = map snd fields';
-                    val (args, rest) = split_args (map fst fields') fargs
+                    val (args, rest) = split_args ctxt (map fst fields') fargs
                       handle Fail msg => err msg;
                     val argtypes = Syntax.check_typs ctxt (map Syntax_Phases.decode_typ args);
                     val varifyT = varifyT (fold Term.maxidx_typ argtypes ~1 + 1);
@@ -691,12 +713,12 @@ fun record_fields_tr more ctxt t =
     fun err msg = raise TERM ("Error in record input: " ^ msg, [t]);
 
     fun mk_ext (fargs as (name, _) :: _) =
-          (case get_fieldext thy (Proof_Context.intern_const ctxt name) of
+          (case get_fieldext thy (intern_field ctxt name) of
             SOME (ext, _) =>
               (case get_extfields thy ext of
                 SOME fields =>
                   let
-                    val (args, rest) = split_args (map fst (fst (split_last fields))) fargs
+                    val (args, rest) = split_args ctxt (map fst (fst (split_last fields))) fargs
                       handle Fail msg => err msg;
                     val more' = mk_ext rest;
                   in list_comb (Syntax.const (Lexicon.mark_const (ext ^ extN)), args @ [more']) end
@@ -712,23 +734,29 @@ fun record_scheme_tr ctxt [t, more] = record_fields_tr more ctxt t
   | record_scheme_tr _ ts = raise TERM ("record_scheme_tr", ts);
 
 
-fun field_update_tr (Const (\<^syntax_const>\<open>_field_update\<close>, _) $ Const (name, _) $ arg) =
-      Syntax.const (suffix updateN name) $ Abs (Name.uu_, dummyT, arg)
-  | field_update_tr t = raise TERM ("field_update_tr", [t]);
+fun field_update_tr ctxt
+      (Const (\<^syntax_const>\<open>_field_update\<close>, _) $ Const (name, _) $ arg) =
+      let
+        val upd =
+          (case block_field ctxt name of
+            SOME c => Lexicon.mark_const (suffix updateN c)
+          | NONE => suffix updateN name);
+      in Syntax.const upd $ Abs (Name.uu_, dummyT, arg) end
+  | field_update_tr _ t = raise TERM ("field_update_tr", [t]);
 
-fun field_updates_tr (Const (\<^syntax_const>\<open>_field_updates\<close>, _) $ t $ u) =
-      field_update_tr t :: field_updates_tr u
-  | field_updates_tr t = [field_update_tr t];
+fun field_updates_tr ctxt (Const (\<^syntax_const>\<open>_field_updates\<close>, _) $ t $ u) =
+      field_update_tr ctxt t :: field_updates_tr ctxt u
+  | field_updates_tr ctxt t = [field_update_tr ctxt t];
 
-fun record_update_tr [t, u] = fold (curry op $) (field_updates_tr u) t
-  | record_update_tr ts = raise TERM ("record_update_tr", ts);
+fun record_update_tr ctxt [t, u] = fold (curry op $) (field_updates_tr ctxt u) t
+  | record_update_tr _ ts = raise TERM ("record_update_tr", ts);
 
 in
 
 val _ =
   Theory.setup
    (Sign.parse_translation
-     [(\<^syntax_const>\<open>_record_update\<close>, K record_update_tr),
+     [(\<^syntax_const>\<open>_record_update\<close>, record_update_tr),
       (\<^syntax_const>\<open>_record\<close>, record_tr),
       (\<^syntax_const>\<open>_record_scheme\<close>, record_scheme_tr),
       (\<^syntax_const>\<open>_record_type\<close>, record_type_tr),
@@ -770,7 +798,7 @@ fun record_type_tr' ctxt t =
                      (let
                         val (f :: fs, _) = split_last fields;
                         val fields' =
-                          apfst (Proof_Context.extern_const ctxt) f ::
+                          apfst (extern_field ctxt) f ::
                             map (apfst Long_Name.base_name) fs;
                         val (args', more) = split_last args;
                         val alphavars = map varifyT (#1 (split_last alphas));
@@ -862,7 +890,7 @@ fun record_tr' ctxt t =
                 SOME fields =>
                  (let
                     val (f :: fs, _) = split_last (map fst fields);
-                    val fields' = Proof_Context.extern_const ctxt f :: map Long_Name.base_name fs;
+                    val fields' = extern_field ctxt f :: map Long_Name.base_name fs;
                     val (args', more) = split_last args;
                   in (fields' ~~ args') @ strip_fields more end
                   handle ListPair.UnequalLengths => [("", t)])
@@ -894,7 +922,13 @@ local
 
 fun dest_update ctxt c =
   (case try Lexicon.unmark_const c of
-    SOME d => try (unsuffix updateN) (Proof_Context.extern_const ctxt d)
+    SOME d =>
+      (case try (unsuffix updateN) d of
+        SOME field =>
+          if is_some (block_field ctxt (Long_Name.base_name field))
+          then SOME (extern_field ctxt field)
+          else try (unsuffix updateN) (Proof_Context.extern_const ctxt d)
+      | NONE => try (unsuffix updateN) (Proof_Context.extern_const ctxt d))
   | NONE => NONE);
 
 fun field_updates_tr' ctxt (tm as Const (c, _) $ k $ u) =
@@ -1838,7 +1872,8 @@ fun add_spec_rule rule =
 
 (* definition *)
 
-fun definition overloaded (alphas, binding) parent (parents: parent_info list) raw_fields thy0 =
+fun definition overloaded (alphas, binding) parent (parents: parent_info list) raw_fields used
+    thy0 =
   let
     val ctxt0 = Proof_Context.init_global thy0;
 
@@ -1878,7 +1913,8 @@ fun definition overloaded (alphas, binding) parent (parents: parent_info list) r
     val all_vars = parent_vars @ vars;
     val all_named_vars = (parent_names ~~ parent_vars) @ named_vars;
 
-    val zeta = (singleton (Name.variant_list (map #1 alphas)) "'z", \<^sort>\<open>type\<close>);
+    val zeta =
+      (singleton (Name.variants (fold (Name.declare o #1) alphas used)) "'z", \<^sort>\<open>type\<close>);
     val moreT = TFree zeta;
     val more = Free (moreN, moreT);
     val full_moreN = full (Binding.name moreN);
@@ -2288,7 +2324,16 @@ fun definition overloaded (alphas, binding) parent (parents: parent_info list) r
       |> fold add_spec_rule (sel_convs' @ upd_convs' @ derived_defs')
       |> Sign.restore_naming thy0;
 
-  in final_thy end;
+    (*the facts that note_thmss gave attributes, with them*)
+    val attributed =
+      [([induct_scheme'], induct_type_global (suffix schemeN name)),
+       ([induct'], induct_type_global name),
+       ([cases_scheme'], cases_type_global (suffix schemeN name)),
+       ([cases'], cases_type_global name),
+       (simps', [Simplifier.simp_add]),
+       (iffs', [iff_add])];
+    val selectors = map (Const o mk_selC rec_schemeT0) fields;
+  in ((zeta, selectors, attributed), final_thy) end;
 
 
 (* add_record *)
@@ -2308,12 +2353,46 @@ fun read_fields raw_fields ctxt =
     val ctxt' = fold Variable.declare_typ Ts ctxt;
   in (fields, ctxt') end;
 
+(*the short names of the types of a record in lthy, as Typedecl gives them: registered by the
+  package that keeps the short names of the local theory, the parameters with empty sorts as
+  give_short_name gives them, the block-fixed type variables (extras) with their sorts as further
+  arguments of the meaning as abbrev gives them; aliases otherwise*)
+fun type_short_names binding (params, extras, zeta) name lthy =
+  let
+    val scheme_binding = Binding.suffix_name schemeN binding;
+    val declared = map #1 params;
+    val args = map (fn (a, _) => TFree (a, [])) params @ map TFree extras;
+  in
+    (case Typedecl.Local_Type_Names.invoke (Context.Proof lthy) (lthy, map #1 extras) NONE of
+      SOME register =>
+        lthy
+        |> register (binding, declared, NoSyn, Type (name, args))
+        |> register (scheme_binding, declared @ [#1 zeta], NoSyn,
+            Type (suffix schemeN name, args @ [TFree (#1 zeta, [])]))
+    | NONE =>
+        lthy
+        |> Local_Theory.type_alias binding name
+        |> Local_Theory.type_alias scheme_binding (suffix schemeN name))
+  end;
+
+(*the stored facts with their attributes, and the typedef and Ctr_Sugar entries of the background
+  theory, in every open context*)
+fun update_contexts attributed =
+  Local_Theory.map_contexts (fn _ => fn ctxt =>
+    let val thy = Proof_Context.theory_of ctxt in
+      ctxt
+      |> Proof_Context.note_thmss ""
+        (map (fn (thms, atts) => ((Binding.empty, atts), [(thms, [])])) attributed) |> #2
+      |> Typedef.transfer_info thy
+      |> Ctr_Sugar.transfer_ctr_sugars thy
+    end);
+
 in
 
-fun add_record overloaded (params, binding) raw_parent raw_fields thy =
+fun local_add_record overloaded (params, binding) raw_parent raw_fields lthy =
   let
-    val ctxt = Proof_Context.init_global thy;
-    fun cert_typ T = Type.no_tvars (Proof_Context.cert_typ ctxt T)
+    val thy = Proof_Context.theory_of lthy;
+    fun cert_typ T = Type.no_tvars (Proof_Context.cert_typ lthy T)
       handle TYPE (msg, _, _) => error msg;
 
 
@@ -2333,17 +2412,33 @@ fun add_record overloaded (params, binding) raw_parent raw_fields thy =
 
     (* errors *)
 
-    val name = Sign.full_name thy binding;
+    val name = Local_Theory.full_name lthy binding;
     val err_dup_record =
       if is_none (get_info thy name) then []
       else ["Duplicate definition of record " ^ quote name];
 
+    fun fixed v = not (null (Typedecl.fixed_names lthy (TFree v)));
+
+    val err_fixed_params =
+      (case map #1 (filter fixed params) of
+        [] => []
+      | [a] =>
+          ["The type parameter " ^ quote a ^ " is fixed in this context\n\
+            \Please use another name if you mean a type variable other than the fixed one"]
+      | names =>
+          ["The type parameters " ^ implode_space (Try.serial_commas "and" (map quote names)) ^
+            " are fixed in this context\n\
+            \Please use other names if you mean type variables other than the fixed ones"]);
+
+    (*block-fixed type variables that are not declared become parameters of the record*)
     val spec_frees = fold Term.add_tfreesT (parent_args @ map #2 bfields) [];
+    val (fixed_frees, extra_frees) = List.partition fixed (subtract (op =) params spec_frees);
+    val extra_params = TFrees.keys (TFrees.make_set fixed_frees);
     val err_extra_frees =
-      (case subtract (op =) params spec_frees of
+      (case extra_frees of
         [] => []
       | extras => ["Extra free type variable(s) " ^
-          commas (map (Syntax.string_of_typ ctxt o TFree) extras)]);
+          commas (map (Syntax.string_of_typ lthy o TFree) extras)]);
 
     val err_no_fields = if null bfields then ["No fields present"] else [];
 
@@ -2357,22 +2452,42 @@ fun add_record overloaded (params, binding) raw_parent raw_fields thy =
       else ["Illegal field name " ^ quote moreN];
 
     val errs =
-      err_dup_record @ err_extra_frees @ err_no_fields @ err_dup_fields @ err_bad_fields;
+      err_dup_record @ err_fixed_params @ err_extra_frees @ err_no_fields @ err_dup_fields @
+        err_bad_fields;
     val _ = if null errs then () else error (cat_lines errs);
+
+
+    (* definition *)
+
+    (*a package that keeps the short names of the constants takes the field selectors with their
+      mixfixes*)
+    val register = Local_Theory.Local_Const_Names.invoke (Context.Proof lthy) lthy NONE;
+    val fields = bfields |> is_some register ? map (fn (x, T, _) => (x, T, NoSyn));
+    val ((zeta, selectors, attributed), lthy') =
+      lthy |> Local_Theory.background_theory_result
+        (definition overloaded (params @ extra_params, binding) parent parents fields
+          (Variable.names_of lthy));
   in
-    thy |> definition overloaded (params, binding) parent parents bfields
+    lthy'
+    |> type_short_names binding (params, extra_params, zeta) name
+    |> (case register of
+          SOME f => fold2 (fn (b, _, mx) => fn c => f ((b, mx), c)) bfields selectors
+        | NONE => I)
+    |> update_contexts attributed
   end
   handle ERROR msg => cat_error msg ("Failed to define record " ^ Binding.print binding);
 
-fun add_record_cmd overloaded (raw_params, binding) raw_parent raw_fields thy =
+fun add_record overloaded spec raw_parent raw_fields =
+  Named_Target.theory_map (local_add_record overloaded spec raw_parent raw_fields);
+
+fun add_record_cmd overloaded (raw_params, binding) raw_parent raw_fields lthy =
   let
-    val ctxt = Proof_Context.init_global thy;
-    val params = map (apsnd (Typedecl.read_constraint ctxt)) raw_params;
-    val ctxt1 = fold (Variable.declare_typ o TFree) params ctxt;
+    val params = map (apsnd (Typedecl.read_constraint lthy)) raw_params;
+    val ctxt1 = fold (Variable.declare_typ o TFree) params lthy;
     val (parent, ctxt2) = read_parent raw_parent ctxt1;
     val (fields, ctxt3) = read_fields raw_fields ctxt2;
     val params' = map (Proof_Context.check_tfree ctxt3) params;
-  in thy |> add_record overloaded (params', binding) parent fields end;
+  in lthy |> local_add_record overloaded (params', binding) parent fields end;
 
 end;
 
@@ -2424,12 +2539,12 @@ fun pretty_record_cmd ctxt s =
 (* outer syntax *)
 
 val _ =
-  Outer_Syntax.command \<^command_keyword>\<open>record\<close> "define extensible record"
+  Outer_Syntax.local_theory \<^command_keyword>\<open>record\<close> "define extensible record"
     (Parse_Spec.overloaded -- (Parse.type_args_constrained -- Parse.binding) --
       (\<^keyword>\<open>=\<close> |-- Scan.option (Parse.typ --| \<^keyword>\<open>+\<close>) --
         Scan.repeat1 Parse.const_binding)
     >> (fn ((overloaded, x), (y, z)) =>
-        Toplevel.theory (add_record_cmd {overloaded = overloaded} x y z)));
+        Local_Theory.global_form (add_record_cmd {overloaded = overloaded} x y z)));
 
 val opt_modes =
   Scan.optional (\<^keyword>\<open>(\<close> |-- Parse.!!! (Scan.repeat1 Parse.name --| \<^keyword>\<open>)\<close>)) []
