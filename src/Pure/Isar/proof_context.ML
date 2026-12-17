@@ -585,9 +585,9 @@ fun resolve_default_qualifiers ctxt find xname =
           is_some (Long_Name.dest_local name) orelse
           find (qualify Long_Name.localN) = SOME name;
         (*q.xname; else xname under a shorter suffix of q, if that reads a name under q: no
-          access that keeps the theory name drops an optional section and keeps a later one.  A
-          relative name that several theories of the chain store is read by the name space there,
-          not by the order of the chain*)
+          access that keeps the theory name drops an optional name component and keeps a later
+          optional one.  A suffix drops the theory name, so where other theories store the same
+          name, the name space decides which one it reads*)
         fun under q =
           let
             val qs = Long_Name.explode q;
