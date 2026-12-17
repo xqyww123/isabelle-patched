@@ -319,7 +319,7 @@ fun inc_bound (a, T) ctxt =
 
 fun next_bound a ctxt =
   let val (x as Free (b, _), ctxt') = inc_bound a ctxt
-  in if Name.is_declared (names_of ctxt') b then inc_bound a ctxt' else (x, ctxt') end;
+  in if Name.is_declared (names_of ctxt') b then next_bound a ctxt' else (x, ctxt') end;
 
 fun revert_bounds ctxt t =
   (case #2 (#bounds (rep_data ctxt)) of

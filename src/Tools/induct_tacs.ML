@@ -26,6 +26,10 @@ fun check_type ctxt (t, pos) =
         quote (Syntax.string_of_term ctxt u) ^ Position.here pos);
   in (u, U) end;
 
+(*a rule with concept premises: their subgoals come first*)
+fun concept_res_inst_tac ctxt insts fixes =
+  Concept.prems_last_tac ctxt {major_prem_first = false} (Rule_Insts.res_inst_tac ctxt insts fixes);
+
 fun case_tac ctxt s fixes opt_rule = SUBGOAL (fn (goal, i) =>
   let
     val rule =
@@ -44,9 +48,13 @@ fun case_tac ctxt s fixes opt_rule = SUBGOAL (fn (goal, i) =>
             | [] => @{thm case_split})
           end);
     val _ = Method.trace ctxt [rule];
+    val vars =
+      (case Concept.own_prems ctxt rule of
+        prem :: _ => Induct.own_vars_of ctxt rule prem
+      | [] => []);
   in
-    (case Induct.vars_of (Thm.term_of (Thm.cprem_of rule 1)) handle THM _ => [] of
-      Var (xi, _) :: _ => Rule_Insts.res_inst_tac ctxt [((xi, Position.none), s)] fixes rule i
+    (case vars of
+      Var (xi, _) :: _ => concept_res_inst_tac ctxt [((xi, Position.none), s)] fixes rule i
     | _ => no_tac)
   end);
 
@@ -106,7 +114,7 @@ fun induct_tac ctxt varss opt_rules i st =
     val concls = Logic.dest_conjunctions (Thm.concl_of rule);
     val insts = maps prep_inst (concls ~~ varss) handle ListPair.UnequalLengths =>
       error "Induction rule has different numbers of variables";
-  in Rule_Insts.res_inst_tac ctxt insts [] rule' i st end
+  in concept_res_inst_tac ctxt insts [] rule' i st end
   handle THM _ => Seq.empty;
 
 end;

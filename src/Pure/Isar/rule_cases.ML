@@ -20,6 +20,7 @@ sig
   val make_common: Proof.context -> term -> info -> cases
   val make_nested: Proof.context -> term -> term -> info -> cases
   val apply: term list -> T -> T
+  val is_dummy_fact: thm -> bool
   val consume: Proof.context -> thm list -> thm list -> ('a * int) * thm ->
     (('a * (int * thm list)) * thm) Seq.seq
   val get_consumes: thm -> int
@@ -44,6 +45,12 @@ sig
   val params: string list list -> attribute
   val mutual_rule: Proof.context -> thm list -> (int list * thm) option
   val strict_mutual_rule: Proof.context -> thm list -> int list * thm
+  val concept_default_consumes: Proof.context -> int -> thm -> thm
+  val concept_get: Proof.context -> thm ->
+    {cases: info, positions: int list, consumes: int, own_consumes: int}
+  val concept_consume: Proof.context -> thm list -> thm list ->
+    ('a * {consumes: int, positions: int list}) * thm ->
+    (('a * {more_consumes: int, more_facts: thm list, moved: int}) * thm) Seq.seq
 end;
 
 structure Rule_Cases: RULE_CASES =
@@ -180,6 +187,9 @@ end;
 
 (* consume facts *)
 
+(*_ as a chained fact*)
+fun is_dummy_fact th = Thm.eq_thm_prop (th, Drule.asm_rl);
+
 local
 
 fun unfold_prems ctxt n defs th =
@@ -195,13 +205,14 @@ fun unfold_prems_concls ctxt defs th =
 
 in
 
+(*surplus facts written _ are dropped*)
 fun consume ctxt defs facts ((a, n), th) =
   let val m = Int.min (length facts, n) in
     th
     |> unfold_prems ctxt n defs
     |> unfold_prems_concls ctxt defs
     |> Drule.multi_resolve (SOME ctxt) (take m facts)
-    |> Seq.map (pair (a, (n - m, drop m facts)))
+    |> Seq.map (pair (a, (n - m, filter_out is_dummy_fact (drop m facts))))
   end;
 
 end;
@@ -230,7 +241,25 @@ fun default_consumes n th =
 
 val save_consumes = put_consumes o lookup_consumes;
 
-fun consumes n = Thm.mixed_attribute (apsnd (put_consumes (SOME n)));
+(*the stored consumes of a rule with concept premises: the premises before its (n+1)-th own
+  premise, all premises when it has fewer own premises; otherwise, and for a negative n, n*)
+fun position_consumes ctxt n th =
+  (case Concept.concept_positions ctxt th of
+    [] => n
+  | ps =>
+      if n < 0 then n
+      else
+        (case drop n (subtract (op =) ps (1 upto Thm.nprems_of th)) of
+          p :: _ => p - 1
+        | [] => Thm.nprems_of th));
+
+fun concept_default_consumes ctxt n th =
+  if is_some (lookup_consumes th) then th
+  else put_consumes (SOME (position_consumes ctxt n th)) th;
+
+fun consumes n =
+  Thm.mixed_attribute (fn (context, th) =>
+    (context, put_consumes (SOME (position_consumes (Context.proof_of context) n th)) th));
 
 
 (* equality constraints *)
@@ -387,19 +416,37 @@ fun save th =
   save_inner_rule th #>
   save_cases_open th;
 
-fun get th =
+(*unnamed cases are numbered 1 .. m*)
+fun get_cases th m =
   let
-    val n = get_consumes th;
     val cases =
       (case lookup_case_names th of
-        NONE => map (rpair [] o Library.string_of_int) (1 upto (Thm.nprems_of th - n))
+        NONE => map (rpair [] o Library.string_of_int) (1 upto m)
       | SOME names => map (fn name => (name, get_case_concls th name)) names);
     val cases_hyps =
       (case lookup_cases_hyp_names th of
         NONE => replicate (length cases) []
       | SOME names => names);
     fun regroup (name, concls) hyps = ((name, hyps), concls);
-  in (map2 regroup cases cases_hyps, n) end;
+  in map2 regroup cases cases_hyps end;
+
+fun get th =
+  let val n = get_consumes th
+  in (get_cases th (Thm.nprems_of th - n), n) end;
+
+(*a rule with its concept premises (Concept): positions, theirs; consumes, the positions that it
+  consumes, an untagged rule read as written consumes 0; own_consumes, the own premises among
+  them; cases, those of the own premises after them, the unnamed ones numbered*)
+fun concept_get ctxt th =
+  let
+    val ps = Concept.concept_positions ctxt th;
+    val k =
+      (case lookup_consumes th of
+        SOME k => k
+      | NONE => position_consumes ctxt 0 th);
+    val k_own = k - length (filter (fn p => p <= k) ps);
+    val m = Thm.nprems_of th - length ps - k_own;
+  in {cases = get_cases th m, positions = ps, consumes = k, own_consumes = k_own} end;
 
 
 (* params *)
@@ -409,7 +456,43 @@ fun rename_params xss th =
   |> fold_index (fn (i, xs) => Thm.rename_params_rule (xs, i + 1)) xss
   |> save th;
 
-fun params xss = Thm.rule_attribute [] (K (rename_params xss));
+(*the i-th list renames the i-th own premise*)
+fun rename_own_params ctxt xss th =
+  let
+    val own = subtract (op =) (Concept.concept_positions ctxt th) (1 upto Thm.nprems_of th);
+    fun position i = if i < length own then nth own i else Thm.nprems_of th + 1 + i - length own;
+  in
+    th
+    |> fold_index (fn (i, xs) => Thm.rename_params_rule (xs, position i)) xss
+    |> save th
+  end;
+
+fun params xss =
+  Thm.rule_attribute [] (fn context => rename_own_params (Context.proof_of context) xss);
+
+
+(** concept premises **)
+
+(*consume, then the concept premises no fact filled (filled with _, not given, beyond consumes)
+  moved behind the others; more_consumes counts the own premises; moved, how many moved*)
+fun concept_consume ctxt defs facts ((a, {consumes = k, positions = ps}), th) =
+  consume ctxt defs facts ((a, k), th)
+  |> Seq.map (fn ((a', (rest, facts')), th') =>
+    let
+      val used = take (k - rest) facts;
+      val m = length used;
+      (*the premises each filled position leaves: the fact's premises, one for _*)
+      val widths = map Thm.nprems_of used;
+      fun now p =
+        if p > m then SOME (Integer.sum widths + p - m)
+        else if is_dummy_fact (nth used (p - 1)) then SOME (Integer.sum (take (p - 1) widths) + 1)
+        else NONE;
+      val left = map_filter (fn p => Option.map (pair p) (now p)) ps;
+      val more = rest - length (filter (fn p => m < p andalso p <= k) ps);
+    in
+      ((a', {more_consumes = more, more_facts = facts', moved = length left}),
+        Concept.move_prems_last (map #2 left) th')
+    end);
 
 
 
@@ -420,21 +503,27 @@ local
 fun equal_cterms ts us =
   is_equal (list_ord Thm.fast_term_ord (ts, us));
 
-fun prep_rule n th =
+(*the premises at positions ps move into the conclusion*)
+fun prep_rule ps th =
   let
-    val th' = Thm.permute_prems 0 n th;
+    val n = length ps;
+    val th' = Concept.move_prems_last ps th;
     val prems = Thm.take_cprems_of (Thm.nprems_of th' - n) th';
     val th'' = Drule.implies_elim_list th' (map Thm.assume prems);
   in (prems, (n, th'')) end;
 
 in
 
+(*the rule's own premises among the first consumes positions move into the conclusions; the
+  others, concept premises among them, stay shared, in order*)
 fun mutual_rule _ [] = NONE
   | mutual_rule _ [th] = SOME ([0], th)
   | mutual_rule ctxt (ths as th :: _) =
       let
         val ((_, ths'), ctxt') = Variable.import true ths ctxt;
-        val rules as (prems, _) :: _ = map (prep_rule (get_consumes th)) ths';
+        val k = #consumes (concept_get ctxt th);
+        fun consumed th = subtract (op =) (Concept.concept_positions ctxt th) (1 upto k);
+        val rules as (prems, (n, _)) :: _ = map (fn th => prep_rule (consumed th) th) ths';
         val (ns, rls) = split_list (map #2 rules);
       in
         if not (forall (equal_cterms prems o #1) rules) then NONE
@@ -445,7 +534,7 @@ fun mutual_rule _ [] = NONE
             |> Drule.implies_intr_list prems
             |> singleton (Variable.export ctxt' ctxt)
             |> save th
-            |> put_consumes (SOME 0))
+            |> put_consumes (SOME (k - n)))
       end;
 
 end;

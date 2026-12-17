@@ -1,9 +1,10 @@
 (*  Title:      Pure/concept.ML
 
 Concepts as Pure sees them: the table from the predicate constant of each concept to the
-concept, the hooks by which the attribute xOF fills concept premises, and what the cache of
-the searches for concept facts needs from outside session Concept: the entries of simp and of
-tactics, and the calls that share one table.
+concept; the concept premises of a rule as proof methods treat them (no method discharges them:
+they go behind the other premises, and their subgoals in front); the hooks by which the attribute
+xOF fills concept premises; and what the cache of the searches for concept facts needs from
+outside session Concept: the entries of simp and of tactics, and the calls that share one table.
 Loaded before ML_Antiquotations: no antiquotations.
 *)
 
@@ -13,6 +14,16 @@ sig
   val concept_of_predicate: theory -> string -> string option
   val concept_of_prop: Proof.context -> term -> string option
   val is_concept_prop: Proof.context -> term -> bool
+  val concept_positions: Proof.context -> thm -> int list
+  val concept_prems: Proof.context -> thm -> term list
+  val own_prems: Proof.context -> thm -> term list
+  val is_concept_fact: Proof.context -> thm -> bool
+  val major_prem_position: Proof.context -> thm -> int
+  val kind_make_elim: Proof.context -> Bires.kind -> thm -> thm
+  val major_prem_key: Proof.context -> thm -> term
+  val move_prems_last: int list -> thm -> thm
+  val prems_last_tac: Proof.context -> {major_prem_first: bool} ->
+    (thm -> int -> tactic) -> thm -> int -> tactic
   type fill = {context: Proof.context, fact: thm, i: int, pos: Position.T}
   structure Fill_Premise: HOOKS where type arg = fill and type state = thm
   structure Copy_Rule: HOOKS where type arg = fill and type state = thm
@@ -56,6 +67,110 @@ fun concept_of_prop ctxt t =
   | _ => NONE);
 
 val is_concept_prop = is_some oo concept_of_prop;
+
+
+(* the concept premises of a rule *)
+
+(*A concept premise is a premise for which is_concept_prop holds, at any position, unless one
+  of its premises does too; the rule's own premises are the others.  Positions count from 1.
+  NONE on an empty table, where every reader below behaves as stock*)
+fun concept_test ctxt =
+  if Symtab.is_empty (Data.get (Proof_Context.theory_of ctxt)) then NONE
+  else
+    let val test = is_concept_prop ctxt
+    in SOME (fn P => test P andalso not (exists test (Logic.strip_assums_hyp P))) end;
+
+fun concept_positions ctxt th =
+  (case concept_test ctxt of
+    NONE => []
+  | SOME test =>
+      map_filter I (map_index (fn (i, P) => if test P then SOME (i + 1) else NONE)
+        (Thm.prems_of th)));
+
+fun concept_prems ctxt th =
+  (case concept_test ctxt of
+    NONE => []
+  | SOME test => filter test (Thm.prems_of th));
+
+fun own_prems ctxt th =
+  (case concept_test ctxt of
+    NONE => Thm.prems_of th
+  | SOME test => filter_out test (Thm.prems_of th));
+
+fun is_concept_fact ctxt th = Thm.nprems_of th = 0 andalso is_concept_prop ctxt (Thm.prop_of th);
+
+
+(* the main premise *)
+
+(*the first eligible own premise -- for an elim-shaped rule one whose HHF conclusion is not the
+  rule's conclusion variable, otherwise any -- else the last concept premise; 1 for a rule
+  without concept premises, as stock*)
+fun major_prem_position ctxt th =
+  (case concept_positions ctxt th of
+    [] => 1
+  | ps =>
+      let
+        val concl = Thm.concl_of th;
+        val elim = is_some (Object_Logic.elim_concl ctxt th);
+        fun eligible (i, P) =
+          not (member (op =) ps i) andalso
+            not (elim andalso Logic.strip_assums_concl P aconv concl);
+      in
+        (case find_first eligible (map_index (apfst (Integer.add 1)) (Thm.prems_of th)) of
+          SOME (i, _) => i
+        | NONE => List.last ps)
+      end);
+
+(*the others keep their order; th itself when nothing moves*)
+fun put_major_prem_first ctxt th =
+  (case major_prem_position ctxt th of
+    1 => th
+  | i => Drule.rearrange_prems [i - 1] th);
+
+fun kind_make_elim ctxt kind =
+  Bires.kind_is_elim kind ? put_major_prem_first ctxt #> Bires.kind_make_elim kind;
+
+(*the index of a rule by its main premise: the HHF conclusion of its first own premise;
+  Thm.major_prem_of when there is none, or when that conclusion has a schematic head (such a key
+  would match every fact)*)
+fun major_prem_key ctxt th =
+  (case own_prems ctxt th of
+    P :: _ =>
+      let val C = Logic.strip_assums_concl P in
+        if is_Var (Term.head_of (Object_Logic.drop_judgment ctxt C)) then Thm.major_prem_of th
+        else C
+      end
+  | [] => Thm.major_prem_of th);
+
+
+(* concept premises last in a rule, their subgoals first *)
+
+(*the premises at positions ps (increasing) move behind the others, which keep their order;
+  th itself when nothing moves*)
+fun move_prems_last ps th =
+  let
+    val n = Thm.nprems_of th;
+    val others = subtract (op =) ps (1 upto n);
+  in
+    if ps = (n - length ps + 1 upto n) then th
+    else if others = (length ps + 1 upto n) then Thm.permute_prems 0 (length ps) th
+    else Drule.rearrange_prems (map (fn i => i - 1) (others @ ps)) th
+  end;
+
+(*tac applies one rule to subgoal i.  A rule with concept premises: they go last (the main
+  premise first, if asked), tac runs on subgoal i alone, and the subgoals they leave move in
+  front of those the rule made.  A rule without concept premises gets tac alone*)
+fun prems_last_tac ctxt {major_prem_first} tac r =
+  (case concept_positions ctxt r of
+    [] => tac r
+  | _ =>
+      let
+        val r' = if major_prem_first then put_major_prem_first ctxt r else r;
+        val ps = concept_positions ctxt r' |> major_prem_first ? remove (op =) 1;
+      in
+        SELECT_GOAL
+          (tac (move_prems_last ps r') 1 THEN PRIMITIVE (Drule.rotate_prems (~ (length ps))))
+      end);
 
 
 (* filling premises by xOF *)

@@ -278,20 +278,23 @@ fun restore_elem (Fixes fixes, css) =
   | restore_elem (Structures marks, css) =
       (marks ~~ css) |> map (fn ((_, T), [c]) => (dest_term c, T)) |> Structures;
 
-fun prep (_, pats) (ctxt, t :: ts) =
+(*the patterns are read with the marks that govern the whole statement*)
+fun prep marks (_, pats) (ctxt, t :: ts) =
   let val ctxt' = Proof_Context.augment t ctxt
   in
-    ((t, Syntax.check_props (Proof_Context.set_mode Proof_Context.mode_pattern ctxt') pats),
+    ((t, Syntax.check_props
+        (Proof_Context.set_mode Proof_Context.mode_pattern (Proof_Context.add_marks marks ctxt'))
+        pats),
       (ctxt', ts))
   end;
 
-fun check cs (ctxt, marks) =
+fun check cs ctxt =
   let
-    val (ts, marks') =
+    val (ts, marks) =
       Syntax.check_terms_marks (Proof_Context.set_mode Proof_Context.mode_schematic ctxt)
         (map fst cs);
-    val (cs', (ctxt', _)) = fold_map prep cs (ctxt, ts);
-  in (cs', (ctxt', marks @ marks')) end;
+    val (cs', (ctxt', _)) = fold_map (prep marks) cs (ctxt, ts);
+  in (cs', (ctxt', marks)) end;
 
 in
 
@@ -304,7 +307,7 @@ fun check_autofix insts eqnss elems concl ctxt =
     val concl_cs = (map o map) mk_propp (map snd concl);
     (* Type inference *)
     val (inst_cs' :: eqns_cs' :: css', (ctxt', marks)) =
-      (fold_burrow o fold_burrow) check (inst_cs :: eqns_cs :: elem_css @ [concl_cs]) (ctxt, []);
+      (fold_burrow o fold_burrow) check (inst_cs :: eqns_cs :: elem_css @ [concl_cs]) ctxt;
     val (elem_css', [concl_cs']) = chop (length elem_css) css';
   in
     ((map restore_inst (insts ~~ inst_cs'),

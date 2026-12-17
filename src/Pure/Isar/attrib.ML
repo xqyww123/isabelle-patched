@@ -639,6 +639,7 @@ val _ = Theory.setup
   register_config_bool Unify.unify_trace_types #>
   register_config_int Raw_Simplifier.simp_depth_limit #>
   register_config_int Raw_Simplifier.simp_trace_depth_limit #>
+  register_config_bool Raw_Simplifier.simp_loop_detection #>
   register_config_bool Raw_Simplifier.simp_debug #>
   register_config_bool Raw_Simplifier.simp_trace #>
   register_config_bool Local_Defs.unfold_abs_def);

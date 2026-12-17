@@ -33,7 +33,7 @@ fun inst_mutual_rule ctxt insts avoiding rules =
   let
     val (nconcls, joined_rule) = Rule_Cases.strict_mutual_rule ctxt rules;
     val concls = Logic.dest_conjunctions (Thm.concl_of joined_rule);
-    val (cases, consumes) = Rule_Cases.get joined_rule;
+    val {cases, positions, consumes, ...} = Rule_Cases.concept_get ctxt joined_rule;
 
     val l = length rules;
     val _ =
@@ -56,7 +56,8 @@ fun inst_mutual_rule ctxt insts avoiding rules =
        map2 subst insts concls |> flat |> distinct (op =)
        |> map (fn (t, u) => (#1 (dest_Var t), Thm.cterm_of ctxt u));
   in 
-    (((cases, nconcls), consumes), infer_instantiate ctxt substs joined_rule) 
+    (((cases, nconcls), {consumes = consumes, positions = positions}),
+      infer_instantiate ctxt substs joined_rule)
   end;
 
 fun rename_params_rule internal xs rule =
@@ -98,8 +99,8 @@ fun nominal_induct_tac simp def_insts avoiding fixings rules facts i (ctxt, st) 
     fun context_tac _ _ =
       rules
       |> inst_mutual_rule ctxt insts avoiding
-      |> Rule_Cases.consume ctxt (flat defs) facts
-      |> Seq.maps (fn (((cases, concls), (more_consumes, more_facts)), rule) =>
+      |> Rule_Cases.concept_consume ctxt (flat defs) facts
+      |> Seq.maps (fn (((cases, concls), {more_consumes, more_facts, moved}), rule) =>
         (PRECISE_CONJUNCTS (length concls) (ALLGOALS (fn j =>
           (CONJUNCTS (ALLGOALS
             let
@@ -120,9 +121,11 @@ fun nominal_induct_tac simp def_insts avoiding fixings rules facts i (ctxt, st) 
             Induct.guess_instance ctxt
               (finish_rule (Induct.internalize ctxt more_consumes rule)) i st'
             |> Seq.maps (fn rule' =>
-              CONTEXT_CASES (rule_cases ctxt rule' cases)
-                (resolve_tac ctxt [rename_params_rule false [] rule'] i THEN
-                  PRIMITIVE (singleton (Proof_Context.export defs_ctxt ctxt))) (ctxt, st'))));
+              let val rule_first = Drule.rotate_prems (~ moved) rule' in
+                CONTEXT_CASES (rule_cases ctxt rule' cases)
+                  (resolve_tac ctxt [rename_params_rule false [] rule_first] i THEN
+                    PRIMITIVE (singleton (Proof_Context.export defs_ctxt ctxt))) (ctxt, st')
+              end)));
   in
     (context_tac CONTEXT_THEN_ALL_NEW
       ((if simp then Induct.simplify_tac ctxt THEN' (TRY o Induct.trivial_tac ctxt)
