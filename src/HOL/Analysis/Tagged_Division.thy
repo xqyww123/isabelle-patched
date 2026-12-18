@@ -2047,9 +2047,9 @@ proposition covering_lemma:
 proof -
   have aibi: "\<And>i. i \<in> Basis \<Longrightarrow> a \<bullet> i \<le> b \<bullet> i" and normab: "0 < norm(b - a)"
     using \<open>box a b \<noteq> {}\<close> box_eq_empty box_idem by fastforce+
-  let ?K0 = "\<lambda>(n, f::'a\<Rightarrow>nat).
-                    cbox (\<Sum>i \<in> Basis. (a \<bullet> i + (f i / 2^n) * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i)
-                         (\<Sum>i \<in> Basis. (a \<bullet> i + ((f i + 1) / 2^n) * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i)"
+  let ?K0 = "\<lambda>(n, x::'a\<Rightarrow>nat).
+                    cbox (\<Sum>i \<in> Basis. (a \<bullet> i + (x i / 2^n) * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i)
+                         (\<Sum>i \<in> Basis. (a \<bullet> i + ((real (x i) + 1) / 2^n) * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i)"
   let ?D0 = "?K0 ` (SIGMA n:UNIV. Pi\<^sub>E Basis (\<lambda>i::'a. lessThan (2^n)))"
   obtain \<D>0 where count: "countable \<D>0"
              and sub: "\<Union>\<D>0 \<subseteq> cbox a b"
@@ -2200,8 +2200,8 @@ proof -
       using nonempty_Basis by blast
     have "finite {L \<in> ?D0. ?K0(n,f) \<subseteq> L}" if "f \<in> Basis \<rightarrow>\<^sub>E {..<2 ^ n}" for n f
     proof (rule finite_subset)
-      let ?B = "(\<lambda>(n, f::'a\<Rightarrow>nat). cbox (\<Sum>i\<in>Basis. (a \<bullet> i + (f i) / 2^n * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i)
-                                        (\<Sum>i\<in>Basis. (a \<bullet> i + ((f i) + 1) / 2^n * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i))
+      let ?B = "(\<lambda>(n, x::'a\<Rightarrow>nat). cbox (\<Sum>i\<in>Basis. (a \<bullet> i + (x i) / 2^n * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i)
+                                        (\<Sum>i\<in>Basis. (a \<bullet> i + (real (x i) + 1) / 2^n * (b \<bullet> i - a \<bullet> i)) *\<^sub>R i))
                 ` (SIGMA m:atMost n. Pi\<^sub>E Basis (\<lambda>i::'a. lessThan (2^m)))"
       have "?K0(m,g) \<in> ?B" if "g \<in> Basis \<rightarrow>\<^sub>E {..<2 ^ m}" "?K0(n,f) \<subseteq> ?K0(m,g)" for m g
       proof -

@@ -1412,7 +1412,7 @@ where
 | "simplicial_subdivision (Suc p) =
      frag_extend
       (\<lambda>f. simplicial_cone p
-            (\<lambda>i. (\<Sum>j\<le>Suc p. simplicial_vertex j f i) / (p + 2))
+            (\<lambda>i. (\<Sum>j\<le>Suc p. simplicial_vertex j f i) / (real p + 2))
             (simplicial_subdivision p (chain_boundary (Suc p) (frag_of f))))"
 
 

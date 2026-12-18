@@ -2632,7 +2632,7 @@ lemma scale_measure_1 [simp]: "scale_measure 1 M = M"
 lemma scale_measure_0[simp]: "scale_measure 0 M = null_measure M"
   by(rule measure_eqI) simp_all
 
-lemma measure_scale_measure [simp]: "0 \<le> r \<Longrightarrow> measure (scale_measure r M) A = r * measure M A"
+lemma measure_scale_measure [simp]: "0 \<le> (r::real) \<Longrightarrow> measure (scale_measure r M) A = r * measure M A"
   using emeasure_scale_measure[of r M A]
     emeasure_eq_ennreal_measure[of M A]
     measure_eq_emeasure_eq_ennreal[of _ "scale_measure r M" A]

@@ -150,13 +150,13 @@ lemma cos_eq_periodic_intro:
   by (smt (verit, best) assms cos_eq_neg_periodic_intro cos_minus_pi cos_periodic_pi)
 
 lemma cos_eq_arccos_Ex:
-  "cos x = y \<longleftrightarrow> -1\<le>y \<and> y\<le>1 \<and> (\<exists>k::int. x = arccos y + 2*k*pi \<or> x = - arccos y + 2*k*pi)" (is "?L=?R")
+  "cos x = y \<longleftrightarrow> -1\<le>y \<and> y\<le>1 \<and> (\<exists>xa::int. x = arccos y + 2*real_of_int xa*pi \<or> x = - arccos y + 2*real_of_int xa*pi)" (is "?L=?R")
 proof
   assume ?R then show "cos x = y"
     by (metis cos.plus_of_int cos_arccos cos_minus id_apply mult.assoc mult.left_commute of_real_eq_id)
 next
   assume L: ?L
-  let ?goal = "(\<exists>k::int. x = arccos y + 2*k*pi \<or> x = - arccos y + 2*k*pi)"
+  let ?goal = "(\<exists>xa::int. x = arccos y + 2*real_of_int xa*pi \<or> x = - arccos y + 2*real_of_int xa*pi)"
   obtain k::int where k: "-pi < x - k*(2*pi)" "x - k*(2*pi) \<le> pi"
     using ceiling_divide_lower [of "2*pi" "x-pi"] ceiling_divide_upper [of "2*pi" "x-pi"] 
     by (simp add: divide_simps algebra_simps) (metis mult.commute)

@@ -648,7 +648,7 @@ lemma local_lipschitz_compact_implies_lipschitz:
   obtains L where "\<And>t. t \<in> T \<Longrightarrow> L-lipschitz_on X (f t)"
 proof -
   {
-    assume *: "\<And>n::nat. \<not>(\<forall>t\<in>T. n-lipschitz_on X (f t))"
+    assume *: "\<And>x::nat. \<not>(\<forall>t\<in>T. x-lipschitz_on X (f t))"
     {
       fix n::nat
       from *[of n] have "\<exists>x y t. t \<in> T \<and> x \<in> X \<and> y \<in> X \<and> dist (f t y) (f t x) > n * dist y x"

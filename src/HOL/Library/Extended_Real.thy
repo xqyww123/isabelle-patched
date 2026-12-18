@@ -144,7 +144,7 @@ qed
 
 lemma open_enat_iff:
   fixes A :: "enat set"
-  shows "open A \<longleftrightarrow> (\<infinity> \<in> A \<longrightarrow> (\<exists>n::nat. {n <..} \<subseteq> A))"
+  shows "open A \<longleftrightarrow> (\<infinity> \<in> A \<longrightarrow> (\<exists>x::nat. {x <..} \<subseteq> A))"
 proof safe
   assume "\<infinity> \<notin> A"
   then have "A = (\<Union>n\<in>{n. enat n \<in> A}. {enat n})"
@@ -165,7 +165,7 @@ next
   assume "open A" "\<infinity> \<in> A"
   then have "generate_topology (range lessThan \<union> range greaterThan) A" "\<infinity> \<in> A"
     unfolding open_enat_def by auto
-  then show "\<exists>n::nat. {n <..} \<subseteq> A"
+  then show "\<exists>x::nat. {x <..} \<subseteq> A"
   proof induction
     case (Int A B)
     then obtain n m where "{enat n<..} \<subseteq> A" "{enat m<..} \<subseteq> B"
@@ -1879,7 +1879,7 @@ lemma uminus_image_real_of_ereal_image_greaterThanLessThan:
     ereal_uminus_less_reorder intro: image_eqI[where x="-x" for x])
 
 lemma add_image_real_of_ereal_image_greaterThanLessThan:
-  "(+) c ` real_of_ereal ` {l <..< u} = real_of_ereal ` {c + l <..< c + u}"
+  "(+) (c::real) ` real_of_ereal ` {l <..< u} = real_of_ereal ` {c + l <..< c + u}"
   apply safe
   subgoal for x
     using ereal_less_add[of c]
@@ -1895,7 +1895,7 @@ lemma add2_image_real_of_ereal_image_greaterThanLessThan:
   by (metis add.commute image_cong)
 
 lemma minus_image_real_of_ereal_image_greaterThanLessThan:
-  "(-) c ` real_of_ereal ` {l <..< u} = real_of_ereal ` {c - u <..< c - l}"
+  "(-) (c::real) ` real_of_ereal ` {l <..< u} = real_of_ereal ` {c - u <..< c - l}"
   (is "?l = ?r")
 proof -
   have "?l = (+) c ` uminus ` real_of_ereal ` {l <..< u}" by auto
@@ -2715,7 +2715,7 @@ proof safe
   assume "open S" "-\<infinity> \<in> S"
   from open_MInfty[OF this] obtain B where "{..<ereal B} \<subseteq> S" ..
   moreover
-  assume "\<forall>r::real. eventually (\<lambda>z. f z < r) F"
+  assume "\<forall>x::real. eventually (\<lambda>z. f z < x) F"
   then have "eventually (\<lambda>z. f z \<in> {..< B}) F"
     by auto
   ultimately show "eventually (\<lambda>z. f z \<in> S) F"

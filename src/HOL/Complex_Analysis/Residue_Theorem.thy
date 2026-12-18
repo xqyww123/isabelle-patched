@@ -805,7 +805,7 @@ corollary fps_coeff_residues_bigo:
   assumes "f holomorphic_on A - S" "S \<subseteq> ball 0 r" "finite S" "0 \<notin> S"
   assumes g: "eventually (\<lambda>n. g n = -(\<Sum>z\<in>S. residue (\<lambda>z. f z / z ^ Suc n) z)) sequentially"
                 (is "eventually (\<lambda>n. _ = -?g' n) _")
-  shows   "(\<lambda>n. (deriv ^^ n) f 0 / fact n - g n) \<in> O(\<lambda>n. 1 / r ^ n)" (is "(\<lambda>n. ?c n - _) \<in> O(_)")
+  shows   "(\<lambda>n. (deriv ^^ n) f 0 / fact n - g n) \<in> O(\<lambda>x. 1 / r ^ x)" (is "(\<lambda>n. ?c n - _) \<in> O(_)")
 proof -
   from assms have "compact (f ` sphere 0 r)"
     by (intro compact_continuous_image holomorphic_on_imp_continuous_on
@@ -838,7 +838,7 @@ corollary fps_coeff_residues_bigo':
   assumes "f holomorphic_on A - S" "S \<subseteq> ball 0 r" "finite S" "0 \<notin> S"
   assumes "eventually (\<lambda>n. g n = -(\<Sum>z\<in>S. residue (\<lambda>z. f z / z ^ Suc n) z)) sequentially"
              (is "eventually (\<lambda>n. _ = -?g' n) _")
-  shows   "(\<lambda>n. fps_nth F n - g n) \<in> O(\<lambda>n. 1 / r ^ n)" (is "(\<lambda>n. ?c n - _) \<in> O(_)")
+  shows   "(\<lambda>n. fps_nth F n - g n) \<in> O(\<lambda>x. 1 / r ^ x)" (is "(\<lambda>n. ?c n - _) \<in> O(_)")
 proof -
   have "fps_nth F = (\<lambda>n. (deriv ^^ n) f 0 / fact n)"
     using fps_nth_fps_expansion[OF exp] by (intro ext) simp_all

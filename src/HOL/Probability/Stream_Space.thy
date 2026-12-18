@@ -208,7 +208,7 @@ qed
 
 lemma (in prob_space) prob_stream_space:
   assumes P[measurable]: "{x\<in>space (stream_space M). P x} \<in> sets (stream_space M)"
-  shows "\<P>(x in stream_space M. P x) = (\<integral>\<^sup>+t. \<P>(x in stream_space M. P (t ## x)) \<partial>M)"
+  shows "\<P>(x in stream_space M. P x) = (\<integral>\<^sup>+x. \<P>(xa in stream_space M. P (x ## xa)) \<partial>M)"
 proof -
   interpret S: prob_space "stream_space M"
     by (rule prob_space_stream_space)

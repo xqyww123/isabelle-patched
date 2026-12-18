@@ -296,7 +296,7 @@ proof (rule tendsto_unique)
   note * = this
 
   let ?F = "interval_measure F"
-  show "((\<lambda>a. F b - F a) \<longlongrightarrow> emeasure ?F {a..b}) (at_left a)"
+  show "((\<lambda>x. F b - F x) \<longlongrightarrow> emeasure ?F {a..b}) (at_left a)"
   proof (rule tendsto_at_left_sequentially)
     show "a - 1 < a" by simp
     fix X assume X: "\<And>n. X n < a" "incseq X" "X \<longlonglongrightarrow> a"
@@ -309,9 +309,9 @@ proof (rule tendsto_unique)
       apply (rule LIMSEQ_le_const2[OF \<open>X \<longlonglongrightarrow> a\<close>])
       using less_eq_real_def apply presburger
       using X(1) order_less_le_trans by blast
-    also have "(\<lambda>n. emeasure ?F {X n<..b}) = (\<lambda>n. F b - F (X n))"
+    also have "(\<lambda>n. emeasure ?F {X n<..b}) = (\<lambda>x. F b - F (X x))"
       using \<open>\<And>n. X n < a\<close> \<open>a \<le> b\<close> by (subst *) (auto intro: less_imp_le less_le_trans)
-    finally show "(\<lambda>n. F b - F (X n)) \<longlonglongrightarrow> emeasure ?F {a..b}" .
+    finally show "(\<lambda>x. F b - F (X x)) \<longlonglongrightarrow> emeasure ?F {a..b}" .
   qed
   show "((\<lambda>a. ennreal (F b - F a)) \<longlongrightarrow> F b - F a) (at_left a)"
     by (rule continuous_on_tendsto_compose[where g="\<lambda>x. x" and s=UNIV])
@@ -901,7 +901,7 @@ lemma\<^marker>\<open>tag important\<close> lborel_affine_euclidean:
   fixes c :: "'a::euclidean_space \<Rightarrow> real" and t
   defines "T x \<equiv> t + (\<Sum>j\<in>Basis. (c j * (x \<bullet> j)) *\<^sub>R j)"
   assumes c: "\<And>j. j \<in> Basis \<Longrightarrow> c j \<noteq> 0"
-  shows "lborel = density (distr lborel borel T) (\<lambda>_. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))" (is "_ = ?D")
+  shows "lborel = density (distr lborel borel T) (\<lambda>x. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))" (is "_ = ?D")
 proof (rule lborel_eqI)
   let ?B = "Basis :: 'a set"
   fix l u assume le: "\<And>b. b \<in> ?B \<Longrightarrow> l \<bullet> b \<le> u \<bullet> b"
@@ -919,7 +919,7 @@ qed simp
 
 lemma lborel_affine:
   fixes t :: "'a::euclidean_space"
-  shows "c \<noteq> 0 \<Longrightarrow> lborel = density (distr lborel borel (\<lambda>x. t + c *\<^sub>R x)) (\<lambda>_. \<bar>c\<bar>^DIM('a))"
+  shows "c \<noteq> 0 \<Longrightarrow> lborel = density (distr lborel borel (\<lambda>x. t + c *\<^sub>R x)) (\<lambda>x. \<bar>c\<bar>^DIM('a))"
   using lborel_affine_euclidean[where c="\<lambda>_::'a. c" and t=t]
   unfolding scaleR_scaleR[symmetric] scaleR_sum_right[symmetric] euclidean_representation prod_constant by simp
 
@@ -1012,13 +1012,13 @@ lemma
   fixes c :: "'a::euclidean_space \<Rightarrow> real" and t
   assumes c: "\<And>j. j \<in> Basis \<Longrightarrow> c j \<noteq> 0"
   defines "T == (\<lambda>x. t + (\<Sum>j\<in>Basis. (c j * (x \<bullet> j)) *\<^sub>R j))"
-  shows lebesgue_affine_euclidean: "lebesgue = density (distr lebesgue lebesgue T) (\<lambda>_. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))" (is "_ = ?D")
+  shows lebesgue_affine_euclidean: "lebesgue = density (distr lebesgue lebesgue T) (\<lambda>x. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))" (is "_ = ?D")
     and lebesgue_affine_measurable: "T \<in> lebesgue \<rightarrow>\<^sub>M lebesgue"
 proof -
   have T_borel[measurable]: "T \<in> borel \<rightarrow>\<^sub>M borel"
     by (auto simp: T_def[abs_def])
   { fix A :: "'a set" assume A: "A \<in> sets borel"
-    then have "emeasure lborel A = 0 \<longleftrightarrow> emeasure (density (distr lborel borel T) (\<lambda>_. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))) A = 0"
+    then have "emeasure lborel A = 0 \<longleftrightarrow> emeasure (density (distr lborel borel T) (\<lambda>x. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))) A = 0"
       unfolding T_def using c by (subst lborel_affine_euclidean[symmetric]) auto
     also have "\<dots> \<longleftrightarrow> emeasure (distr lebesgue lborel T) A = 0"
       using A c by (simp add: distr_completion emeasure_density nn_integral_cmult prod_nonneg cong: distr_cong)
@@ -1029,13 +1029,13 @@ proof -
   show "T \<in> lebesgue \<rightarrow>\<^sub>M lebesgue"
     by (simp add: completion.measurable_completion2 eq measurable_completion)
 
-  have "lebesgue = completion (density (distr lborel borel T) (\<lambda>_. (\<Prod>j\<in>Basis. \<bar>c j\<bar>)))"
+  have "lebesgue = completion (density (distr lborel borel T) (\<lambda>x. (\<Prod>j\<in>Basis. \<bar>c j\<bar>)))"
     using c by (subst lborel_affine_euclidean[of c t]) (simp_all add: T_def[abs_def])
-  also have "\<dots> = density (completion (distr lebesgue lborel T)) (\<lambda>_. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))"
+  also have "\<dots> = density (completion (distr lebesgue lborel T)) (\<lambda>x. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))"
     using c by (auto intro!: always_eventually prod_pos completion_density_eq simp: distr_completion cong: distr_cong)
-  also have "\<dots> = density (distr lebesgue lebesgue T) (\<lambda>_. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))"
+  also have "\<dots> = density (distr lebesgue lebesgue T) (\<lambda>x. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))"
     by (subst completion.completion_distr_eq) (auto simp: eq measurable_completion)
-  finally show "lebesgue = density (distr lebesgue lebesgue T) (\<lambda>_. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))" .
+  finally show "lebesgue = density (distr lebesgue lebesgue T) (\<lambda>x. (\<Prod>j\<in>Basis. \<bar>c j\<bar>))" .
 qed
 
 corollary lebesgue_real_affine:
@@ -1146,23 +1146,23 @@ lemma lborel_distr_uminus: "distr lborel borel uminus = (lborel :: real measure)
 
 lemma lborel_distr_mult:
   assumes "(c::real) \<noteq> 0"
-  shows "distr lborel borel ((*) c) = density lborel (\<lambda>_. inverse \<bar>c\<bar>)"
+  shows "distr lborel borel ((*) c) = density lborel (\<lambda>x. inverse \<bar>c\<bar>)"
 proof-
   have "distr lborel borel ((*) c) = distr lborel lborel ((*) c)" by (simp cong: distr_cong)
-  also from assms have "... = density lborel (\<lambda>_. inverse \<bar>c\<bar>)"
+  also from assms have "... = density lborel (\<lambda>x. inverse \<bar>c\<bar>)"
     by (subst lborel_real_affine[of "inverse c" 0]) (auto simp: o_def distr_density_distr)
   finally show ?thesis .
 qed
 
 lemma lborel_distr_mult':
   assumes "(c::real) \<noteq> 0"
-  shows "lborel = density (distr lborel borel ((*) c)) (\<lambda>_. \<bar>c\<bar>)"
+  shows "lborel = density (distr lborel borel ((*) c)) (\<lambda>x. \<bar>c\<bar>)"
 proof-
   have "lborel = density lborel (\<lambda>_. 1)" by (rule density_1[symmetric])
-  also from assms have "(\<lambda>_. 1 :: ennreal) = (\<lambda>_. inverse \<bar>c\<bar> * \<bar>c\<bar>)" by (intro ext) simp
-  also have "density lborel ... = density (density lborel (\<lambda>_. inverse \<bar>c\<bar>)) (\<lambda>_. \<bar>c\<bar>)"
+  also from assms have "(\<lambda>_. 1 :: ennreal) = (\<lambda>x. inverse \<bar>c\<bar> * \<bar>c\<bar>)" by (intro ext) simp
+  also have "density lborel ... = density (density lborel (\<lambda>x. inverse \<bar>c\<bar>)) (\<lambda>x. \<bar>c\<bar>)"
     by (subst density_density_eq) (auto simp: ennreal_mult)
-  also from assms have "density lborel (\<lambda>_. inverse \<bar>c\<bar>) = distr lborel borel ((*) c)"
+  also from assms have "density lborel (\<lambda>x. inverse \<bar>c\<bar>) = distr lborel borel ((*) c)"
     by (rule lborel_distr_mult[symmetric])
   finally show ?thesis .
 qed
@@ -1592,7 +1592,7 @@ proposition outer_regular_lborel_le:
   obtains U where "open U" "B \<subseteq> U" and "emeasure lborel (U - B) \<le> e"
 proof -
   let ?\<mu> = "emeasure lborel"
-  let ?B = "\<lambda>n::nat. ball 0 n :: 'a set"
+  let ?B = "\<lambda>x::nat. ball 0 x :: 'a set"
   let ?e = "\<lambda>n. e*((1/2)^Suc n)"
   have "\<forall>n. \<exists>U. open U \<and> ?B n \<inter> B \<subseteq> U \<and> ?\<mu> (U - B) < ?e n"
   proof

@@ -1061,7 +1061,7 @@ lemma has_derivative_cis [derivative_intros]:
   assumes "(f has_derivative d) (at x within A)"
   shows   "((\<lambda>x. cis (f x)) has_derivative (\<lambda>t. d t *\<^sub>R (\<i> * cis (f x)))) (at x within A)"
 proof (rule has_derivative_compose[OF assms])
-  have cis_eq: "cis = (\<lambda>x. cos x + \<i> * sin x)"
+  have cis_eq: "cis = (\<lambda>x. cos (complex_of_real x) + \<i> * sin (complex_of_real x))"
     by (auto simp: complex_eq_iff cos_of_real sin_of_real)
   have "(cis has_vector_derivative (\<i> * cis (f x))) (at (f x))"
     unfolding cis_eq by (auto intro!: derivative_eq_intros simp: cos_of_real sin_of_real algebra_simps)

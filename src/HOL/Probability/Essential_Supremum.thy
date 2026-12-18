@@ -99,7 +99,7 @@ lemma esssup_AE_cong:
 lemma esssup_const: "emeasure M (space M) \<noteq> 0 \<Longrightarrow> esssup M (\<lambda>x. c) = c"
   by (simp add: esssup_def Limsup_const ae_filter_eq_bot_iff)
 
-lemma esssup_cmult: assumes "c > (0::real)" shows "esssup M (\<lambda>x. c * f x::ereal) = c * esssup M f"
+lemma esssup_cmult: assumes "c > (0::real)" shows "esssup M (\<lambda>x. ereal c * f x::ereal) = c * esssup M f"
 proof -
   have "(\<lambda>x. ereal c * f x) \<in> M \<rightarrow>\<^sub>M borel \<Longrightarrow> f \<in> M \<rightarrow>\<^sub>M borel"
   proof (subst measurable_cong)

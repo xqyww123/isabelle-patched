@@ -73,9 +73,9 @@ next
     using \<open>finite A\<close> by (subst nn_integral_indicator) auto
   also have "\<dots> = (\<integral>\<^sup>+ y. indicator {0..t} y * (t - y) ^ card A / ennreal (fact (card A)) \<partial>lborel)"
     using insert.IH by (intro nn_integral_cong) (auto simp: indicator_def divide_ennreal)
-  also have "\<dots> = (\<integral>\<^sup>+ y. indicator {0..t} y * (t - y) ^ card A \<partial>lborel) / ennreal (fact (card A))"
+  also have "\<dots> = (\<integral>\<^sup>+ x. indicator {0..t} x * (t - x) ^ card A \<partial>lborel) / ennreal (fact (card A))"
     using \<open>finite A\<close> by (subst nn_integral_divide) auto
-  also have "(\<integral>\<^sup>+ y. indicator {0..t} y * (t - y) ^ card A \<partial>lborel) = 
+  also have "(\<integral>\<^sup>+ x. indicator {0..t} x * (t - x) ^ card A \<partial>lborel) = 
                (\<integral>\<^sup>+y\<in>{0..t}. ennreal ((t - y) ^ (n - 1)) \<partial>lborel)"
     by (intro nn_integral_cong) (auto simp: indicator_def n_def)
   also have "((\<lambda>x. - ((t - x) ^ n / n)) has_real_derivative (t - x) ^ (n - 1)) (at x)" 

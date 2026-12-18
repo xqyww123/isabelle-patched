@@ -107,31 +107,31 @@ proof -
     then have "\<bar>F x\<bar> \<le> M" by auto }
   moreover have "(\<lambda>n. f (d n) x) \<longlonglongrightarrow> F x" if cts: "continuous (at x) F" for x
   proof (rule limsup_le_liminf_real)
-    show "limsup (\<lambda>n. f (d n) x) \<le> F x"
+    show "limsup (\<lambda>xa. f (d xa) x) \<le> F x"
     proof (rule tendsto_lowerbound)
       show "(F \<longlongrightarrow> ereal (F x)) (at_right x)"
         using cts unfolding continuous_at_split by (auto simp: continuous_within)
-      show "\<forall>\<^sub>F i in at_right x. limsup (\<lambda>n. f (d n) x) \<le> F i"
+      show "\<forall>\<^sub>F i in at_right x. limsup (\<lambda>xa. f (d xa) x) \<le> F i"
         unfolding eventually_at_right[OF less_add_one]
       proof (rule, rule, rule less_add_one, safe)
         fix y assume y: "x < y"
         with dense_r obtain N where "x < r N" "r N < y" by auto
         have *: "y < r n' \<Longrightarrow> lim (?f N) \<le> lim (?f n')" for n'
           using \<open>r N < y\<close> by (intro LIMSEQ_le[OF lim_f lim_f]) (auto intro!: mono[THEN monoD])
-        have "limsup (\<lambda>n. f (d n) x) \<le> limsup (?f N)"
+        have "limsup (\<lambda>xa. f (d xa) x) \<le> limsup (?f N)"
           using \<open>x < r N\<close> by (auto intro!: Limsup_mono always_eventually mono[THEN monoD])
         also have "\<dots> = lim (\<lambda>n. ereal (?f N n))"
           using rat_cnv[of N] by (force intro!: convergent_limsup_cl simp: convergent_def)
         also have "\<dots> \<le> F y"
           by (auto intro!: INF_greatest * simp: convergent_real_imp_convergent_ereal rat_cnv F_eq)
-        finally show "limsup (\<lambda>n. f (d n) x) \<le> F y" .
+        finally show "limsup (\<lambda>xa. f (d xa) x) \<le> F y" .
       qed
     qed simp
-    show "F x \<le> liminf (\<lambda>n. f (d n) x)"
+    show "F x \<le> liminf (\<lambda>xa. f (d xa) x)"
     proof (rule tendsto_upperbound)
       show "(F \<longlongrightarrow> ereal (F x)) (at_left x)"
         using cts unfolding continuous_at_split by (auto simp: continuous_within)
-      show "\<forall>\<^sub>F i in at_left x. F i \<le> liminf (\<lambda>n. f (d n) x)"
+      show "\<forall>\<^sub>F i in at_left x. F i \<le> liminf (\<lambda>xa. f (d xa) x)"
         unfolding eventually_at_left[OF minus_one_less]
       proof (rule, rule, rule minus_one_less, safe)
         fix y assume y: "y < x"
@@ -139,9 +139,9 @@ proof -
         have "F y \<le> liminf (?f N)"
           using \<open>y < r N\<close> by (auto simp: F_eq convergent_real_imp_convergent_ereal
             rat_cnv convergent_liminf_cl intro!: INF_lower2)
-        also have "\<dots> \<le> liminf (\<lambda>n. f (d n) x)"
+        also have "\<dots> \<le> liminf (\<lambda>xa. f (d xa) x)"
           using \<open>r N < x\<close> by (auto intro!: Liminf_mono monoD[OF mono] always_eventually)
-        finally show "F y \<le> liminf (\<lambda>n. f (d n) x)" .
+        finally show "F y \<le> liminf (\<lambda>xa. f (d xa) x)" .
       qed
     qed simp
   qed

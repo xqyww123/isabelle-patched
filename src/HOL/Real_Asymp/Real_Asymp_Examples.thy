@@ -438,13 +438,13 @@ lemma "(\<lambda>x. 1 - (1 - 1 / x powr a) powr x) \<sim> (\<lambda>x. x powr (1
 real_limit "\<lambda>x. (1 - (1 - 1 / x powr a) powr x) * x powr (a - 1)"
   facts: a
 
-lemma "(\<lambda>n. log 2 (real ((n + 3) choose 3) / 4) + 1) \<sim> (\<lambda>n. 3 / ln 2 * ln n)"
+lemma "(\<lambda>n. log 2 (real ((n + 3) choose 3) / 4) + 1) \<sim> (\<lambda>x. 3 / ln 2 * ln x)"
 proof -
   have "(\<lambda>n. log 2 (real ((n + 3) choose 3) / 4) + 1) =
           (\<lambda>n. log 2 ((real n + 1) * (real n + 2) * (real n + 3) / 24) + 1)"
     by (subst binomial_gbinomial) 
        (simp add: gbinomial_pochhammer' numeral_3_eq_3 pochhammer_Suc add_ac)
-  moreover have "\<dots> \<sim> (\<lambda>n. 3 / ln 2 * ln n)"
+  moreover have "\<dots> \<sim> (\<lambda>x. 3 / ln 2 * ln x)"
     by (real_asymp simp: field_split_simps)
   ultimately show ?thesis by simp
 qed
@@ -717,11 +717,11 @@ lemma "(\<lambda>n. real_of_int \<lfloor>n\<rfloor>) \<sim>[at_top] (\<lambda>n.
   by real_asymp+
 
 lemma
-  "c > 1 \<Longrightarrow> (\<lambda>n::nat. 2 ^ (n div c) :: int) \<in> o(\<lambda>n. 2 ^ n)"
+  "c > 1 \<Longrightarrow> (\<lambda>x::nat. 2 ^ (x div c) :: int) \<in> o(\<lambda>n. 2 ^ n)"
   by (real_asymp simp: field_simps)
 
 lemma
-  "c > 1 \<Longrightarrow> (\<lambda>n::nat. 2 ^ (n div c) :: nat) \<in> o(\<lambda>n. 2 ^ n)"
+  "c > 1 \<Longrightarrow> (\<lambda>x::nat. 2 ^ (x div c) :: nat) \<in> o(\<lambda>n. 2 ^ n)"
   by (real_asymp simp: field_simps)
 
 end

@@ -262,7 +262,7 @@ lemma main_nat: "(a + b) * valid_countings a b = (a - b) * all_countings a b"
 
 lemma main_real:
   assumes "b < a"
-  shows "valid_countings a b = (a - b) / (a + b) * all_countings a b"
+  shows "valid_countings a b = (real a - real b) / (real a + real b) * all_countings a b"
 using assms
 proof -
   from main_nat[of a b] \<open>b < a\<close> have
@@ -273,7 +273,7 @@ proof -
 qed
 
 lemma
-  "valid_countings a b = (if a \<le> b then (if b = 0 then 1 else 0) else (a - b) / (a + b) * all_countings a b)"
+  "valid_countings a b = (if a \<le> b then (if b = 0 then 1 else 0) else (real a - real b) / (real a + real b) * all_countings a b)"
 proof (cases "a \<le> b")
   case False
     from this show ?thesis by (simp add: main_real)

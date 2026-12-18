@@ -29,7 +29,7 @@ lemma moebius_inverse':
   by (auto simp: algebra_simps)
 
 lemma cmod_add_real_less:
-  assumes "Im z \<noteq> 0" "r\<noteq>0"
+  assumes "Im z \<noteq> 0" "(r::real)\<noteq>0"
     shows "cmod (z + r) < cmod z + \<bar>r\<bar>"
 proof (cases z)
   case (Complex x y)
@@ -44,7 +44,7 @@ proof (cases z)
     done
 qed
 
-lemma cmod_diff_real_less: "Im z \<noteq> 0 \<Longrightarrow> x\<noteq>0 \<Longrightarrow> cmod (z - x) < cmod z + \<bar>x\<bar>"
+lemma cmod_diff_real_less: "Im z \<noteq> 0 \<Longrightarrow> (x::real)\<noteq>0 \<Longrightarrow> cmod (z - x) < cmod z + \<bar>x\<bar>"
   using cmod_add_real_less [of z "-x"]
   by simp
 
@@ -312,7 +312,7 @@ qed
 
 lemma cmod_add_squared:
   fixes r1 r2::real
-  shows "(cmod (r1 * exp (\<i> * \<theta>1) + r2 * exp (\<i> * \<theta>2)))\<^sup>2 = r1\<^sup>2 + r2\<^sup>2 + 2 * r1 * r2 * cos (\<theta>1 - \<theta>2)" (is "(cmod (?z1 + ?z2))\<^sup>2 = ?rhs")
+  shows "(cmod (r1 * exp (\<i> * (\<theta>1::real)) + r2 * exp (\<i> * (\<theta>2::real))))\<^sup>2 = r1\<^sup>2 + r2\<^sup>2 + 2 * r1 * r2 * cos (\<theta>1 - \<theta>2)" (is "(cmod (?z1 + ?z2))\<^sup>2 = ?rhs")
 proof -
   have "(cmod (?z1 + ?z2))\<^sup>2 = (?z1 + ?z2) * cnj (?z1 + ?z2)"
     by (rule complex_norm_square)
@@ -328,13 +328,13 @@ qed
 
 lemma cmod_diff_squared:
   fixes r1 r2::real
-  shows "(cmod (r1 * exp (\<i> * \<theta>1) - r2 * exp (\<i> * \<theta>2)))\<^sup>2 = r1\<^sup>2 + r2\<^sup>2 - 2*r1*r2*cos (\<theta>1 - \<theta>2)" 
+  shows "(cmod (r1 * exp (\<i> * (\<theta>1::real)) - r2 * exp (\<i> * (\<theta>2::real))))\<^sup>2 = r1\<^sup>2 + r2\<^sup>2 - 2*r1*r2*cos (\<theta>1 - \<theta>2)" 
   using cmod_add_squared [of r1 _ "-r2"] by simp
 
 lemma polar_convergence:
   fixes R::real
-  assumes "\<And>j. r j > 0" "R > 0"
-  shows "((\<lambda>j. r j * exp (\<i> * \<theta> j)) \<longlonglongrightarrow> (R * exp (\<i> * \<Theta>))) \<longleftrightarrow>
+  assumes "\<And>j. (r::nat \<Rightarrow> real) j > 0" "R > 0"
+  shows "((\<lambda>j. r j * exp (\<i> * (\<theta>::nat \<Rightarrow> real) j)) \<longlonglongrightarrow> (R * exp (\<i> * (\<Theta>::real)))) \<longleftrightarrow>
          (r \<longlonglongrightarrow> R) \<and> (\<exists>k. (\<lambda>j. \<theta> j - of_int (k j) * (2 * pi)) \<longlonglongrightarrow> \<Theta>)"    (is "(?z \<longlonglongrightarrow> ?Z) = ?rhs")
 proof
   assume L: "?z \<longlonglongrightarrow> ?Z"
@@ -382,34 +382,34 @@ lemma exp_i_ne_1:
 
 lemma sin_eq_0:
   fixes z::complex
-  shows "sin z = 0 \<longleftrightarrow> (\<exists>n::int. z = of_real(n * pi))"
+  shows "sin z = 0 \<longleftrightarrow> (\<exists>x::int. z = of_real(x * pi))"
   by (simp add: sin_exp_eq exp_eq)
 
 lemma cos_eq_0:
   fixes z::complex
-  shows "cos z = 0 \<longleftrightarrow> (\<exists>n::int. z = complex_of_real(n * pi) + of_real pi/2)"
+  shows "cos z = 0 \<longleftrightarrow> (\<exists>x::int. z = complex_of_real(x * pi) + of_real pi/2)"
   using sin_eq_0 [of "z - of_real pi/2"]
   by (simp add: sin_diff algebra_simps)
 
 lemma cos_eq_1:
   fixes z::complex
-  shows "cos z = 1 \<longleftrightarrow> (\<exists>n::int. z = complex_of_real(2 * n * pi))"
+  shows "cos z = 1 \<longleftrightarrow> (\<exists>x::int. z = complex_of_real(2 * real_of_int x * pi))"
   by (metis Re_complex_of_real cos_of_real cos_one_2pi_int cos_one_sin_zero mult.commute of_real_1 sin_eq_0)
 
 lemma csin_eq_1:
   fixes z::complex
-  shows "sin z = 1 \<longleftrightarrow> (\<exists>n::int. z = of_real(2 * n * pi) + of_real pi/2)"
+  shows "sin z = 1 \<longleftrightarrow> (\<exists>x::int. z = of_real(2 * real_of_int x * pi) + of_real pi/2)"
   using cos_eq_1 [of "z - of_real pi/2"]
   by (simp add: cos_diff algebra_simps)
 
 lemma csin_eq_minus1:
   fixes z::complex
-  shows "sin z = -1 \<longleftrightarrow> (\<exists>n::int. z = complex_of_real(2 * n * pi) + 3/2*pi)"
+  shows "sin z = -1 \<longleftrightarrow> (\<exists>x::int. z = complex_of_real(2 * real_of_int x * pi) + 3/2*pi)"
         (is "_ = ?rhs")
 proof -
   have "sin z = -1 \<longleftrightarrow> sin (-z) = 1"
     by (simp add: equation_minus_iff)
-  also have "\<dots> \<longleftrightarrow> (\<exists>n::int. z = - of_real(2 * n * pi) - of_real pi/2)"
+  also have "\<dots> \<longleftrightarrow> (\<exists>x::int. z = - of_real(2 * real_of_int x * pi) - of_real pi/2)"
     by (metis (mono_tags, lifting) add_uminus_conv_diff csin_eq_1 equation_minus_iff minus_add_distrib)
   also have "\<dots> = ?rhs"
     apply safe
@@ -422,39 +422,39 @@ qed
 
 lemma ccos_eq_minus1:
   fixes z::complex
-  shows "cos z = -1 \<longleftrightarrow> (\<exists>n::int. z = complex_of_real(2 * n * pi) + pi)"
+  shows "cos z = -1 \<longleftrightarrow> (\<exists>x::int. z = complex_of_real(2 * real_of_int x * pi) + pi)"
   using csin_eq_1 [of "z - of_real pi/2"]
   by (simp add: sin_diff algebra_simps equation_minus_iff)
 
-lemma sin_eq_1: "sin x = 1 \<longleftrightarrow> (\<exists>n::int. x = (2 * n + 1 / 2) * pi)"
+lemma sin_eq_1: "sin x = 1 \<longleftrightarrow> (\<exists>xa::int. x = (2 * real_of_int xa + 1 / 2) * pi)"
                 (is "_ = ?rhs")
 proof -
   have "sin x = 1 \<longleftrightarrow> sin (complex_of_real x) = 1"
     by (metis of_real_1 one_complex.simps(1) real_sin_eq sin_of_real)
-  also have "\<dots> \<longleftrightarrow> (\<exists>n::int. x = of_real(2 * n * pi) + of_real pi/2)"
+  also have "\<dots> \<longleftrightarrow> (\<exists>xa::int. x = of_real(2 * real_of_int xa * pi) + of_real pi/2)"
     by (metis csin_eq_1 Re_complex_of_real id_apply of_real_add of_real_divide of_real_eq_id of_real_numeral)
   also have "\<dots> = ?rhs"
     by (auto simp: algebra_simps)
   finally show ?thesis .
 qed
 
-lemma sin_eq_minus1: "sin x = -1 \<longleftrightarrow> (\<exists>n::int. x = (2*n + 3/2) * pi)"  (is "_ = ?rhs")
+lemma sin_eq_minus1: "sin x = -1 \<longleftrightarrow> (\<exists>xa::int. x = (2*real_of_int xa + 3/2) * pi)"  (is "_ = ?rhs")
 proof -
   have "sin x = -1 \<longleftrightarrow> sin (complex_of_real x) = -1"
     by (metis Re_complex_of_real of_real_def scaleR_minus1_left sin_of_real)
-  also have "\<dots> \<longleftrightarrow> (\<exists>n::int. x = of_real(2 * n * pi) + 3/2*pi)"
+  also have "\<dots> \<longleftrightarrow> (\<exists>xa::int. x = of_real(2 * real_of_int xa * pi) + 3/2*pi)"
     by (metis Re_complex_of_real csin_eq_minus1 id_apply of_real_add of_real_eq_id)
   also have "\<dots> = ?rhs"
     by (auto simp: algebra_simps)
   finally show ?thesis .
 qed
 
-lemma cos_eq_minus1: "cos x = -1 \<longleftrightarrow> (\<exists>n::int. x = (2*n + 1) * pi)"
+lemma cos_eq_minus1: "cos x = -1 \<longleftrightarrow> (\<exists>xa::int. x = (2*real_of_int xa + 1) * pi)"
                       (is "_ = ?rhs")
 proof -
   have "cos x = -1 \<longleftrightarrow> cos (complex_of_real x) = -1"
     by (metis Re_complex_of_real of_real_def scaleR_minus1_left cos_of_real)
-  also have "\<dots> \<longleftrightarrow> (\<exists>n::int. x = of_real(2 * n * pi) + pi)"
+  also have "\<dots> \<longleftrightarrow> (\<exists>xa::int. x = of_real(2 * real_of_int xa * pi) + pi)"
     by (metis ccos_eq_minus1 id_apply of_real_add of_real_eq_id of_real_eq_iff)
   also have "\<dots> = ?rhs"
     by (auto simp: algebra_simps)
@@ -1287,7 +1287,7 @@ proof -
   moreover
   have "x / ln x \<le> y / ln y"
     if "Re (y / Ln y) - Re (x / Ln x) = (Re (1 / Ln u) - Re (1 / (Ln u)\<^sup>2)) * (y - x)"
-    and x: "x \<le> u" "u \<le> y" for u
+    and x: "x \<le> u" "u \<le> y" for u::real
   proof -
     have eq: "y / ln y = (1 / ln u - 1 / (ln u)\<^sup>2) * (y - x) + x / ln x"
       using that \<open>3 \<le> x\<close> by (auto simp: Ln_Reals_eq in_Reals_norm group_add_class.diff_eq_eq)
@@ -1553,7 +1553,7 @@ corollary\<^marker>\<open>tag unimportant\<close> Ln_times_simple:
   by (simp add: Ln_times)
 
 corollary\<^marker>\<open>tag unimportant\<close> Ln_times_of_real:
-    "\<lbrakk>r > 0; z \<noteq> 0\<rbrakk> \<Longrightarrow> Ln(of_real r * z) = ln r + Ln(z)"
+    "\<lbrakk>r > 0; z \<noteq> 0\<rbrakk> \<Longrightarrow> Ln(of_real r * z) = ln (of_real r) + Ln(z)"
   using mpi_less_Im_Ln Im_Ln_le_pi
   by (force simp: Ln_times)
 
@@ -1986,7 +1986,7 @@ lemma Arg_unique_lemma:
 lemma complex_norm_eq_1_exp_eq: "norm z = 1 \<longleftrightarrow> exp(\<i> * (Arg z)) = z"
   by (metis Arg2pi_eq Arg_eq complex_norm_eq_1_exp norm_eq_zero norm_exp_i_times)
 
-lemma Arg_unique: "\<lbrakk>of_real r * exp(\<i> * a) = z; 0 < r; -pi < a; a \<le> pi\<rbrakk> \<Longrightarrow> Arg z = a"
+lemma Arg_unique: "\<lbrakk>of_real r * exp(\<i> * (a::real)) = z; 0 < r; -pi < a; a \<le> pi\<rbrakk> \<Longrightarrow> Arg z = a"
   by (rule Arg_unique_lemma [unfolded is_Arg_def, OF _ Arg_eq])
      (use mpi_less_Arg Arg_le_pi in \<open>auto simp: norm_mult\<close>)
 
@@ -2866,18 +2866,18 @@ proof -
     using lim_Ln_over_power [of "of_real s", THEN filterlim_sequentially_Suc [THEN iffD2]] assms
     by (simp add: lim_sequentially dist_norm Ln_Reals_eq norm_powr_real_powr norm_divide)
   then show ?thesis
-    using filterlim_sequentially_Suc[of "\<lambda>n::nat. ln n / n powr s"] by auto
+    using filterlim_sequentially_Suc[of "\<lambda>x::nat. ln x / x powr s"] by auto
 qed
 
 lemma lim_ln_over_n [tendsto_intros]: "((\<lambda>n. ln(real_of_nat n) / of_nat n) \<longlongrightarrow> 0) sequentially"
   using lim_ln_over_power [of 1] by auto
 
 lemma lim_log_over_n [tendsto_intros]:
-  "(\<lambda>n. log k n/n) \<longlonglongrightarrow> 0"
+  "(\<lambda>x. log k x/x) \<longlonglongrightarrow> 0"
 proof -
   have *: "log k n/n = (1/ln k) * (ln n / n)" for n
     unfolding log_def by auto
-  have "(\<lambda>n. (1/ln k) * (ln n / n)) \<longlonglongrightarrow> (1/ln k) * 0"
+  have "(\<lambda>x. (1/ln k) * (ln x / x)) \<longlonglongrightarrow> (1/ln k) * 0"
     by (intro tendsto_intros)
   then show ?thesis
     unfolding * by auto

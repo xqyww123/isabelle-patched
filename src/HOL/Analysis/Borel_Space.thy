@@ -1022,7 +1022,7 @@ proof (rule borel_eq_sigmaI4[OF borel_eq_halfspace_le])
       by (auto intro!: exI[of _ k])
   qed
   have "{x::'a. x\<bullet>i \<le> a} = UNIV - {x::'a. a < x\<bullet>i}" by auto
-  also have *: "{x::'a. a < x\<bullet>i} = (\<Union>k::nat. {x. (\<Sum>n\<in>Basis. (if n = i then a else -k) *\<^sub>R n) <e x})" 
+  also have *: "{x::'a. a < x\<bullet>i} = (\<Union>x::nat. {xa. (\<Sum>n\<in>Basis. (if n = i then a else - real x) *\<^sub>R n) <e xa})" 
     using i ** by (force simp add: eucl_less_def split: if_split_asm)
   finally have eq: "{x. x \<bullet> i \<le> a} = UNIV - (\<Union>x. {xa. (\<Sum>n\<in>Basis. (if n = i then a else - real x) *\<^sub>R n) <e xa})" .
   show "{x. x\<bullet>i \<le> a} \<in> ?SIGMA"
@@ -1108,7 +1108,7 @@ qed
 lemma borel_sigma_sets_Ioc: "borel = sigma UNIV (range (\<lambda>(a, b). {a <.. b::real}))"
 proof (rule borel_eq_sigmaI5[OF borel_eq_atMost])
   fix i :: real
-  have "{..i} = (\<Union>j::nat. {-j <.. i})"
+  have "{..i} = (\<Union>x::nat. {- real x <.. i})"
     by (auto simp: minus_less_iff reals_Archimedean2)
   also have "\<dots> \<in> sets (sigma UNIV (range (\<lambda>(i, j). {i<..j})))"
     by (intro sets.countable_nat_UN) auto

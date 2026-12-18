@@ -68,7 +68,7 @@ qed
 
 instance\<^marker>\<open>tag unimportant\<close> ereal :: second_countable_topology
 proof (standard, intro exI conjI)
-  let ?B = "(\<Union>r\<in>\<rat>. {{..< r}, {r <..}} :: ereal set set)"
+  let ?B = "(\<Union>x\<in>\<rat>. {{..< x}, {x <..}} :: ereal set set)"
   show "countable ?B"
     by (auto intro: countable_rat)
   show "open = generate_topology ?B"
@@ -100,7 +100,7 @@ text \<open>This is a copy from \<open>ereal :: second_countable_topology\<close
 topological spaces where the rational numbers are densely embedded ?\<close>
 instance ennreal :: second_countable_topology
 proof (standard, intro exI conjI)
-  let ?B = "(\<Union>r\<in>\<rat>. {{..< r}, {r <..}} :: ennreal set set)"
+  let ?B = "(\<Union>x\<in>\<rat>. {{..< x}, {x <..}} :: ennreal set set)"
   show "countable ?B"
     by (auto intro: countable_rat)
   show "open = generate_topology ?B"
@@ -737,7 +737,7 @@ proof -
 qed
 
 lemma id_nat_ereal_tendsto_PInf [tendsto_intros]:
-  "(\<lambda> n::nat. real n) \<longlonglongrightarrow> \<infinity>"
+  "(\<lambda> x::nat. real x) \<longlonglongrightarrow> \<infinity>"
 by (simp add: filterlim_real_sequentially tendsto_PInfty_eq_at_top)
 
 lemma tendsto_at_top_pseudo_inverse [tendsto_intros]:
@@ -803,7 +803,7 @@ qed
 
 lemma ereal_truncation_top [tendsto_intros]:
   fixes x::ereal
-  shows "(\<lambda>n::nat. min x n) \<longlonglongrightarrow> x"
+  shows "(\<lambda>xa::nat. min x xa) \<longlonglongrightarrow> x"
 proof (cases x)
   case (real r)
   then obtain K::nat where "K>0" "K > abs(r)" using reals_Archimedean2 gr0I by auto
@@ -823,14 +823,14 @@ qed
 lemma ereal_truncation_real_top [tendsto_intros]:
   fixes x::ereal
   assumes "x \<noteq> - \<infinity>"
-  shows "(\<lambda>n::nat. real_of_ereal(min x n)) \<longlonglongrightarrow> x"
+  shows "(\<lambda>xa::nat. real_of_ereal(min x xa)) \<longlonglongrightarrow> x"
 proof (cases x)
   case (real r)
   then obtain K::nat where "K>0" "K > abs(r)" using reals_Archimedean2 gr0I by auto
   then have "min x n = x" if "n \<ge> K" for n apply (subst real, subst real, auto) using that eq_iff by fastforce
   then have "real_of_ereal(min x n) = r" if "n \<ge> K" for n using real that by auto
   then have "eventually (\<lambda>n. real_of_ereal(min x n) = r) sequentially" using eventually_at_top_linorder by blast
-  then have "(\<lambda>n. real_of_ereal(min x n)) \<longlonglongrightarrow> r" by (simp add: tendsto_eventually)
+  then have "(\<lambda>xa. real_of_ereal(min x xa)) \<longlonglongrightarrow> r" by (simp add: tendsto_eventually)
   then show ?thesis using real by auto
 next
   case (PInf)
@@ -862,7 +862,7 @@ qed
 lemma ereal_truncation_real_bottom [tendsto_intros]:
   fixes x::ereal
   assumes "x \<noteq> \<infinity>"
-  shows "(\<lambda>n::nat. real_of_ereal(max x (- real n))) \<longlonglongrightarrow> x"
+  shows "(\<lambda>xa::nat. real_of_ereal(max x (- real xa))) \<longlonglongrightarrow> x"
 proof (cases x)
   case (real r)
   then obtain K::nat where "K>0" "K > abs(r)" using reals_Archimedean2 gr0I by auto

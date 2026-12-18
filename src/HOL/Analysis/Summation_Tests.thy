@@ -529,7 +529,7 @@ proof (rule root_test_convergence')
   also have "... \<le> l" unfolding l_def by (intro Limsup_mono) (simp_all add: real_root_ge_zero)
   finally have l_nonneg: "l \<ge> 0" .
 
-  have "limsup (\<lambda>n. root n (norm (f n * z^n))) = l * ereal (norm z)" unfolding l_def
+  have "limsup (\<lambda>x. root x (norm (f x * z^x))) = l * ereal (norm z)" unfolding l_def
     by (rule limsup_root_powser)
   also from l_nonneg consider "l = 0" | "l = \<infinity>" | "\<exists>l'. l = ereal l' \<and> l' > 0"
     by (cases "l") (auto simp: less_le)
@@ -928,7 +928,7 @@ qed
 
 lemma le_conv_radius_iff:
   fixes a :: "nat \<Rightarrow> 'a::{real_normed_div_algebra,banach}"
-  shows "r \<le> conv_radius a \<longleftrightarrow> (\<forall>x. norm (x-\<xi>) < r \<longrightarrow> summable (\<lambda>i. a i * (x - \<xi>) ^ i))"
+  shows "(r::real) \<le> conv_radius a \<longleftrightarrow> (\<forall>x. norm (x-\<xi>) < r \<longrightarrow> summable (\<lambda>i. a i * (x - \<xi>) ^ i))"
 apply (intro iffI allI impI summable_in_conv_radius conv_radius_geI_ex)
 apply (meson less_ereal.simps(1) not_le order_trans)
 apply (rule_tac x="of_real ra" in exI, simp)

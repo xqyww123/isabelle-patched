@@ -149,14 +149,14 @@ proof -
          Si (T * abs (x - a)) - sgn (x - b) * Si (T * abs (x - b)))))" .
   } note main_eq2 = this
 
-  have "(\<lambda>T :: nat. LINT x | M. (2 * (sgn (x - a) *
-         Si (T * abs (x - a)) - sgn (x - b) * Si (T * abs (x - b))))) \<longlonglongrightarrow>
+  have "(\<lambda>x :: nat. LINT xa | M. (2 * (sgn (xa - a) *
+         Si (x * abs (xa - a)) - sgn (xa - b) * Si (x * abs (xa - b))))) \<longlonglongrightarrow>
        (LINT x | M. 2 * pi * indicator {a<..b} x)"
   proof (rule integral_dominated_convergence [where w="\<lambda>x. 4 * B"])
     show "integrable M (\<lambda>x. 4 * B)"
       by (rule integrable_const_bound [of _ "4 * B"]) auto
   next
-    let ?S = "\<lambda>n::nat. \<lambda>x. sgn (x - a) * Si (n * \<bar>x - a\<bar>) - sgn (x - b) * Si (n * \<bar>x - b\<bar>)"
+    let ?S = "\<lambda>x::nat. \<lambda>xa. sgn (xa - a) * Si (x * \<bar>xa - a\<bar>) - sgn (xa - b) * Si (x * \<bar>xa - b\<bar>)"
     { fix n x
       have "norm (?S n x) \<le> norm (sgn (x - a) * Si (n * \<bar>x - a\<bar>)) + norm (sgn (x - b) * Si (n * \<bar>x - b\<bar>))"
         by (rule norm_triangle_ineq4)
@@ -171,12 +171,12 @@ proof -
     then show "AE x in M. (\<lambda>n. 2 * ?S n x) \<longlonglongrightarrow> 2 * pi * indicator {a<..b} x"
     proof eventually_elim
       fix x assume x: "x \<noteq> a" "x \<noteq> b"
-      then have "(\<lambda>n. 2 * (sgn (x - a) * Si (\<bar>x - a\<bar> * n) - sgn (x - b) * Si (\<bar>x - b\<bar> * n)))
+      then have "(\<lambda>xa. 2 * (sgn (x - a) * Si (\<bar>x - a\<bar> * xa) - sgn (x - b) * Si (\<bar>x - b\<bar> * xa)))
           \<longlonglongrightarrow> 2 * (sgn (x - a) * (pi / 2) - sgn (x - b) * (pi / 2))"
         by (intro tendsto_intros filterlim_compose[OF Si_at_top]
             filterlim_tendsto_pos_mult_at_top[OF tendsto_const] filterlim_real_sequentially)
            auto
-      also have "(\<lambda>n. 2 * (sgn (x - a) * Si (\<bar>x - a\<bar> * n) - sgn (x - b) * Si (\<bar>x - b\<bar> * n))) = (\<lambda>n. 2 * ?S n x)"
+      also have "(\<lambda>xa. 2 * (sgn (x - a) * Si (\<bar>x - a\<bar> * xa) - sgn (x - b) * Si (\<bar>x - b\<bar> * xa))) = (\<lambda>n. 2 * ?S n x)"
         by (auto simp: ac_simps)
       also have "2 * (sgn (x - a) * (pi / 2) - sgn (x - b) * (pi / 2)) = 2 * pi * indicator {a<..b} x"
         using x \<open>a \<le> b\<close> by (auto split: split_indicator)
@@ -185,8 +185,8 @@ proof -
   qed simp_all
   also have "(LINT x | M. 2 * pi * indicator {a<..b} x) = 2 * pi * \<mu> {a<..b}"
     by (simp add: \<mu>_def)
-  finally have "(\<lambda>T. LINT x | M. (2 * (sgn (x - a) *
-         Si (T * abs (x - a)) - sgn (x - b) * Si (T * abs (x - b))))) \<longlonglongrightarrow>
+  finally have "(\<lambda>x. LINT xa | M. (2 * (sgn (xa - a) *
+         Si (x * abs (xa - a)) - sgn (xa - b) * Si (x * abs (xa - b))))) \<longlonglongrightarrow>
        2 * pi * \<mu> {a<..b}" .
   with main_eq2 show ?thesis
     by (auto intro!: tendsto_eq_intros)

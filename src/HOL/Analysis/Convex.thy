@@ -1165,7 +1165,7 @@ lemma mono_on_prod:
   by (induction I rule: infinite_finite_induct)
      (auto simp: mono_on_const Pi_iff prod_nonneg mono_on_mul mono_onI)
 
-lemma convex_gchoose_aux: "convex_on {k-1..} (\<lambda>a. prod (\<lambda>i. a - of_nat i) {0..<k})"
+lemma convex_gchoose_aux: "convex_on {real k-1..} (\<lambda>a. prod (\<lambda>i. a - of_nat i) {0..<k})"
 proof (induction k)
   case 0
   then show ?case 
@@ -1186,7 +1186,7 @@ next
     by simp
 qed
 
-lemma convex_gchoose: "convex_on {k-1..} (\<lambda>x. x gchoose k)"
+lemma convex_gchoose: "convex_on {real k-1..} (\<lambda>x. x gchoose k)"
   by (simp add: gbinomial_prod_rev convex_on_cdiv convex_gchoose_aux)
 
 subsection \<open>Some inequalities: Applications of convexity\<close>

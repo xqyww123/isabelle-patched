@@ -462,13 +462,13 @@ lemma
   defines "n \<equiv> card I"
   shows   Hoeffding_ineq_ge':
             "prob {x\<in>space M. (\<Sum>i\<in>I. X i x) / n \<ge> \<mu> + \<epsilon>} \<le>
-               exp (-2 * n * \<epsilon>\<^sup>2 / (b - a)\<^sup>2)" (is ?ge)
+               exp (-2 * real n * \<epsilon>\<^sup>2 / (b - a)\<^sup>2)" (is ?ge)
     and   Hoeffding_ineq_le':
             "prob {x\<in>space M. (\<Sum>i\<in>I. X i x) / n \<le> \<mu> - \<epsilon>} \<le>
-               exp (-2 * n * \<epsilon>\<^sup>2 / (b - a)\<^sup>2)" (is ?le)
+               exp (-2 * real n * \<epsilon>\<^sup>2 / (b - a)\<^sup>2)" (is ?le)
     and   Hoeffding_ineq_abs_ge':
             "prob {x\<in>space M. \<bar>(\<Sum>i\<in>I. X i x) / n - \<mu>\<bar> \<ge> \<epsilon>} \<le>
-               2 * exp (-2 * n * \<epsilon>\<^sup>2 / (b - a)\<^sup>2)" (is ?abs_ge)
+               2 * exp (-2 * real n * \<epsilon>\<^sup>2 / (b - a)\<^sup>2)" (is ?abs_ge)
 proof -
   have "n > 0"
     using assms fin by (auto simp: field_simps)

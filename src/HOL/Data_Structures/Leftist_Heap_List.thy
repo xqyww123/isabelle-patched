@@ -101,7 +101,7 @@ by(induction ts rule: merge_adj.induct) (auto simp: size_merge)
 
 lemma T_merge_all:
  "\<lbrakk> \<forall>t \<in> set ts. ltree t; \<forall>t \<in> set ts. size t = n; length ts = 2^k \<rbrakk>
-  \<Longrightarrow> T_merge_all ts \<le> (\<Sum>i=1..k. 2^(k-i) * Tm(2 ^ (i-1) * n))"
+  \<Longrightarrow> T_merge_all ts \<le> (\<Sum>i=1..k. 2^(k-i) * Tm(2 ^ (i-1) * real n))"
 proof (induction ts arbitrary: k n rule: merge_all.induct)
   case 1 thus ?case by simp
 next

@@ -646,7 +646,7 @@ primcorec arctan_series_stream_aux :: "bool \<Rightarrow> real \<Rightarrow> rea
      MSSCons (if b then -inverse n else inverse n) (arctan_series_stream_aux (\<not>b) (n + 2))"
 
 lemma mssnth_arctan_series_stream_aux: 
-  "mssnth (arctan_series_stream_aux b n) m = (-1) ^ (if b then Suc m else m) / (2*m + n)"
+  "mssnth (arctan_series_stream_aux b n) m = (-1) ^ (if b then Suc m else m) / (2*real m + n)"
   by (induction m arbitrary: b n; subst arctan_series_stream_aux.code)
      (auto simp: field_simps split: if_splits)
 
@@ -654,7 +654,7 @@ definition arctan_series_stream where
   "arctan_series_stream = arctan_series_stream_aux False 1"
 
 lemma mssnth_arctan_series_stream:
-  "mssnth arctan_series_stream n = (-1) ^ n / (2 * n + 1)"
+  "mssnth arctan_series_stream n = (-1) ^ n / (2 * real n + 1)"
   by (simp add: arctan_series_stream_def mssnth_arctan_series_stream_aux)
 
 lemma summable_pre_arctan:

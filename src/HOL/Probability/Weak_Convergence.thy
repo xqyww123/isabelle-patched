@@ -149,7 +149,7 @@ proof -
   have Y_cts_cnv: "(\<lambda>n. \<mu>.I n \<omega>) \<longlonglongrightarrow> M.I \<omega>"
     if \<omega>: "\<omega> \<in> {0<..<1}" "isCont M.I \<omega>" for \<omega> :: real
   proof (intro limsup_le_liminf_real)
-    show "liminf (\<lambda>n. \<mu>.I n \<omega>) \<ge> M.I \<omega>"
+    show "liminf (\<lambda>x. \<mu>.I x \<omega>) \<ge> M.I \<omega>"
       unfolding le_Liminf_iff
     proof safe
       fix B :: ereal assume B: "B < M.I \<omega>"
@@ -172,7 +172,7 @@ proof -
       qed auto
     qed
 
-    have *: "limsup (\<lambda>n. \<mu>.I n \<omega>) \<le> M.I \<omega>'"
+    have *: "limsup (\<lambda>x. \<mu>.I x \<omega>) \<le> M.I \<omega>'"
       if \<omega>': "0 < \<omega>'" "\<omega>' < 1" "\<omega> < \<omega>'" for \<omega>' :: real
     proof (rule dense_ge_bounded)
       fix B' assume "ereal (M.I \<omega>') < B'" "B' < ereal (M.I \<omega>' + 1)"
@@ -191,14 +191,14 @@ proof -
         using order_tendstoD(1)[OF conv[OF y(3)] Fy_gt] by eventually_elim (rule less_imp_le)
       then have 2: "\<forall>\<^sub>F n in sequentially. \<mu>.I n \<omega> \<le> ereal y"
         by simp (subst \<mu>.pseudoinverse'[rule_format, OF \<omega>(1), symmetric])
-      then show "limsup (\<lambda>n. \<mu>.I n \<omega>) \<le> B'"
+      then show "limsup (\<lambda>x. \<mu>.I x \<omega>) \<le> B'"
         using \<open>y < B\<close>
         by (intro Limsup_bounded[rotated]) (auto intro: le_less_trans elim: eventually_mono)
     qed simp
 
     have **: "(M.I \<longlongrightarrow> ereal (M.I \<omega>)) (at_right \<omega>)"
       using \<omega>(2) by (auto intro: tendsto_within_subset simp: continuous_at)
-    show "limsup (\<lambda>n. \<mu>.I n \<omega>) \<le> M.I \<omega>"
+    show "limsup (\<lambda>x. \<mu>.I x \<omega>) \<le> M.I \<omega>"
       using \<omega>
       by (intro tendsto_lowerbound[OF **])
          (auto intro!: exI[of _ 1] * simp: eventually_at_right[of _ 1])
@@ -372,30 +372,30 @@ proof (clarsimp)
   hence left_cont: "continuous (at_left x) (cdf M)"
     unfolding continuous_at_split ..
   { fix y :: real assume [arith]: "x < y"
-    have "limsup (\<lambda>n. cdf (M_seq n) x) \<le> limsup (\<lambda>n. integral\<^sup>L (M_seq n) (cts_step x y))"
+    have "limsup (\<lambda>xa. cdf (M_seq xa) x) \<le> limsup (\<lambda>xa. integral\<^sup>L (M_seq xa) (cts_step x y))"
       by (auto intro!: Limsup_mono always_eventually real_distribution.cdf_cts_step)
     also have "\<dots> = integral\<^sup>L M (cts_step x y)"
       by (intro lim_imp_Limsup) (auto intro: integral_conv)
     also have "\<dots> \<le> cdf M y"
       by (simp add: cdf_cts_step)
-    finally have "limsup (\<lambda>n. cdf (M_seq n) x) \<le> cdf M y" .
+    finally have "limsup (\<lambda>xa. cdf (M_seq xa) x) \<le> cdf M y" .
   } note * = this
   { fix y :: real assume [arith]: "x > y"
     have "cdf M y \<le> ereal (integral\<^sup>L M (cts_step y x))"
       by (simp add: cdf_cts_step)
-    also have "\<dots> = liminf (\<lambda>n. integral\<^sup>L (M_seq n) (cts_step y x))"
+    also have "\<dots> = liminf (\<lambda>xa. integral\<^sup>L (M_seq xa) (cts_step y x))"
       by (intro lim_imp_Liminf[symmetric]) (auto intro: integral_conv)
-    also have "\<dots> \<le> liminf (\<lambda>n. cdf (M_seq n) x)"
+    also have "\<dots> \<le> liminf (\<lambda>xa. cdf (M_seq xa) x)"
       by (auto intro!: Liminf_mono always_eventually real_distribution.cdf_cts_step)
-    finally have "liminf (\<lambda>n. cdf (M_seq n) x) \<ge> cdf M y" .
+    finally have "liminf (\<lambda>xa. cdf (M_seq xa) x) \<ge> cdf M y" .
   } note ** = this
 
-  have "limsup (\<lambda>n. cdf (M_seq n) x) \<le> cdf M x"
+  have "limsup (\<lambda>xa. cdf (M_seq xa) x) \<le> cdf M x"
   proof (rule tendsto_lowerbound)
     show "\<forall>\<^sub>F i in at_right x. limsup (\<lambda>xa. ereal (cdf (M_seq xa) x)) \<le> ereal (cdf M i)"
       by (subst eventually_at_right[of _ "x + 1"]) (auto simp: * intro: exI [of _ "x+1"])
   qed (insert cdf_is_right_cont, auto simp: continuous_within)
-  moreover have "cdf M x \<le> liminf (\<lambda>n. cdf (M_seq n) x)"
+  moreover have "cdf M x \<le> liminf (\<lambda>xa. cdf (M_seq xa) x)"
   proof (rule tendsto_upperbound)
     show "\<forall>\<^sub>F i in at_left x. ereal (cdf M i) \<le> liminf (\<lambda>xa. ereal (cdf (M_seq xa) x))"
       by (subst eventually_at_left[of "x - 1"]) (auto simp: ** intro: exI [of _ "x-1"])

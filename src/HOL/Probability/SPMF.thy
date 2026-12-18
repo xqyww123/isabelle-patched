@@ -562,7 +562,7 @@ proof -
     by (simp add: measure_spmf_def integral_distr bind_spmf_def pmf_bind integral_restrict_space)
 qed
 
-lemma ennreal_spmf_bind: "ennreal (spmf (p \<bind> f) x) = \<integral>\<^sup>+ y. spmf (f y) x \<partial>measure_spmf p"
+lemma ennreal_spmf_bind: "ennreal (spmf (p \<bind> f) x) = \<integral>\<^sup>+ xa. spmf (f xa) x \<partial>measure_spmf p"
 proof -
   have "\<And>y. ennreal (spmf (case y of None \<Rightarrow> return_pmf None | Some x \<Rightarrow> f x) x) =
              ennreal (spmf (f (the y)) x) * indicator (range Some) y"
@@ -615,9 +615,9 @@ lemma spmf_bind_leI:
   and "0 \<le> r"
   shows "spmf (bind_spmf p f) x \<le> r"
 proof -
-  have "ennreal (spmf (bind_spmf p f) x) = \<integral>\<^sup>+ y. spmf (f y) x \<partial>measure_spmf p" 
+  have "ennreal (spmf (bind_spmf p f) x) = \<integral>\<^sup>+ xa. spmf (f xa) x \<partial>measure_spmf p" 
     by(rule ennreal_spmf_bind)
-  also have "\<dots> \<le> \<integral>\<^sup>+ y. r \<partial>measure_spmf p" 
+  also have "\<dots> \<le> \<integral>\<^sup>+ x. r \<partial>measure_spmf p" 
     by(rule nn_integral_mono_AE)(simp add: assms)
   also have "\<dots> \<le> r" 
     using assms measure_spmf.emeasure_space_le_1
@@ -1069,14 +1069,14 @@ proof(rule rel_pmf.intros)
      (is "_ = embed_pmf ?f")
   have nonneg: "\<And>xy. ?f xy \<ge> 0"
     by(clarsimp simp add: le field_simps split: option.split)
-  have integral: "(\<integral>\<^sup>+ xy. ?f xy \<partial>count_space UNIV) = 1" (is "nn_integral ?M _ = _")
+  have integral: "(\<integral>\<^sup>+ x. ?f x \<partial>count_space UNIV) = 1" (is "nn_integral ?M _ = _")
   proof -
-    have "(\<integral>\<^sup>+ xy. ?f xy \<partial>count_space UNIV) =
+    have "(\<integral>\<^sup>+ x. ?f x \<partial>count_space UNIV) =
       \<integral>\<^sup>+ xy. ennreal (?f xy) * indicator {(None, None)} xy +
              ennreal (?f xy) * indicator (range (\<lambda>x. (None, Some x))) xy +
              ennreal (?f xy) * indicator (range (\<lambda>x. (Some x, Some x))) xy \<partial>?M"
       by(rule nn_integral_cong)(auto split: split_indicator option.splits if_split_asm)
-    also have "\<dots> = (\<integral>\<^sup>+ xy. ?f xy * indicator {(None, None)} xy \<partial>?M) +
+    also have "\<dots> = (\<integral>\<^sup>+ x. ?f x * indicator {(None, None)} x \<partial>?M) +
         (\<integral>\<^sup>+ xy. ennreal (?f xy) * indicator (range (\<lambda>x. (None, Some x))) xy \<partial>?M) +
         (\<integral>\<^sup>+ xy. ennreal (?f xy) * indicator (range (\<lambda>x. (Some x, Some x))) xy \<partial>?M)"
       (is "_ = ?None + ?Some2 + ?Some")
@@ -1115,19 +1115,19 @@ proof(rule rel_pmf.intros)
     fix i :: "'a option"
     have bi: "bij_betw (Pair i) UNIV (fst -` {i})"
       by(auto simp: bij_betw_def inj_on_def)
-    have "ennreal (pmf (map_pmf fst pq) i) = (\<integral>\<^sup>+ y. pmf pq (i, y) \<partial>count_space UNIV)"
+    have "ennreal (pmf (map_pmf fst pq) i) = (\<integral>\<^sup>+ x. pmf pq (i, x) \<partial>count_space UNIV)"
       unfolding pq_def ennreal_pmf_map
       apply (simp add: embed_pmf.rep_eq[OF f] o_def emeasure_density flip: nn_integral_count_space_indicator)
       by (smt (verit, best) nn_integral_bij_count_space [OF bi] integral nn_integral_cong nonneg pmf_embed_pmf)
     also have "\<dots> = pmf p i"
     proof(cases i)
       case (Some x)
-      have "(\<integral>\<^sup>+ y. pmf pq (Some x, y) \<partial>count_space UNIV) = \<integral>\<^sup>+ y. pmf p (Some x) * indicator {Some x} y \<partial>count_space UNIV"
+      have "(\<integral>\<^sup>+ xa. pmf pq (Some x, xa) \<partial>count_space UNIV) = \<integral>\<^sup>+ xa. pmf p (Some x) * indicator {Some x} xa \<partial>count_space UNIV"
         by(rule nn_integral_cong)(simp add: pq_def pmf_embed_pmf[OF f] split: option.split)
       then show ?thesis using Some by simp
     next
       case None
-      have "(\<integral>\<^sup>+ y. pmf pq (None, y) \<partial>count_space UNIV) =
+      have "(\<integral>\<^sup>+ x. pmf pq (None, x) \<partial>count_space UNIV) =
             (\<integral>\<^sup>+ y. ennreal (pmf pq (None, Some (the y))) * indicator (range Some) y +
                    ennreal (pmf pq (None, None)) * indicator {None} y \<partial>count_space UNIV)"
         by(rule nn_integral_cong)(auto split: split_indicator)
@@ -1136,7 +1136,7 @@ proof(rule rel_pmf.intros)
       also have "\<dots> = (\<integral>\<^sup>+ y. ennreal (spmf q y) - ennreal (spmf p y) \<partial>count_space UNIV) + pmf q None"
         by(simp add: pq_def pmf_embed_pmf[OF f] embed_measure_count_space[symmetric] nn_integral_embed_measure measurable_embed_measure1 ennreal_minus)
       also have "(\<integral>\<^sup>+ y. ennreal (spmf q y) - ennreal (spmf p y) \<partial>count_space UNIV) =
-                 (\<integral>\<^sup>+ y. spmf q y \<partial>count_space UNIV) - (\<integral>\<^sup>+ y. spmf p y \<partial>count_space UNIV)"
+                 (\<integral>\<^sup>+ x. spmf q x \<partial>count_space UNIV) - (\<integral>\<^sup>+ x. spmf p x \<partial>count_space UNIV)"
         by(subst nn_integral_diff)(simp_all add: AE_count_space le nn_integral_spmf_neq_top split: split_indicator)
       also have "\<dots> = pmf p None - pmf q None"
         by(simp add: pmf_None_eq_weight_spmf weight_spmf_eq_nn_integral_spmf[symmetric] ennreal_minus)
