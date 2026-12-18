@@ -53,6 +53,8 @@ sig
   structure Printable_Type: HOOKS
     where type arg = Proof.context * string and type state = bool
   val printable_type: Proof.context -> string -> bool
+  structure Short_Type_Name: HOOKS
+    where type arg = Proof.context * string and type state = xstring option
   val exclude_consts: Symset.T -> Proof.context -> Proof.context
   val defs_context: Proof.context -> Defs.context
   val intern_class: Proof.context -> xstring -> string
@@ -461,6 +463,11 @@ structure Printable_Type = Hooks(type arg = Proof.context * string type state = 
 
 fun printable_type ctxt x = Printable_Type.invoke (Context.Proof ctxt) (ctxt, x) true;
 
+(*the short name by which a type constructor is written in a type here: a package that reads some
+  type names in its own way gives one that reads back as this type constructor with the same
+  arguments*)
+structure Short_Type_Name = Hooks(type arg = Proof.context * string type state = xstring option);
+
 
 (* name spaces *)
 
@@ -478,10 +485,21 @@ fun extern_type ctxt = Name_Space.extern_if (printable_type ctxt) ctxt (type_spa
 fun extern_const ctxt = Name_Space.extern_if (printable_const ctxt) ctxt (const_space ctxt);
 fun extern_fixed ctxt x = if Name.is_skolem x then Variable.revert_fixed ctxt x else x;
 
+(*a type constructor as a type is printed: by its short name where a package gives one, except
+  under names_long; otherwise as extern_type, which also serves where only the name of a type
+  constructor is read*)
+fun extern_type_syntax ctxt c =
+  (case
+    if Config.get ctxt Name_Space.names_long then NONE
+    else Short_Type_Name.invoke (Context.Proof ctxt) (ctxt, c) NONE
+   of
+    SOME x => x
+  | NONE => extern_type ctxt c);
+
 fun extern_entity ctxt =
   Lexicon.unmark_entity
    {case_class = extern_class ctxt,
-    case_type = extern_type ctxt,
+    case_type = extern_type_syntax ctxt,
     case_const = extern_const ctxt,
     case_fixed = extern_fixed ctxt,
     case_default = I};

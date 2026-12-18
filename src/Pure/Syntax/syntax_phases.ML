@@ -1184,11 +1184,12 @@ fun check_terms_marks ctxt raw_ts =
     val (ts_tys', check_ctxt) =
       apply_term_check (ctxt |> Positions.put ps |> Mark_Positions.put NONE) (ts @ tys);
     val (ts', tys') = chop (length ts) ts_tys';
+    (*the types print in the context that the checks hand on, as their messages do*)
     val typing_report =
       fold2 (fn ({pos, ...}, _) => fn ty =>
         if Position.is_reported pos then
           cons (Position.reported_text pos Markup.typing
-            (Syntax.string_of_typ ctxt (Logic.dest_type ty)))
+            (Syntax.string_of_typ check_ctxt (Logic.dest_type ty)))
         else I) ps tys' [];
 
     val _ =

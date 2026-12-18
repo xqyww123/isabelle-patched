@@ -18,8 +18,9 @@ sig
     local_theory -> typ * local_theory
   val typedecl_global: {final: bool} -> binding * (string * sort) list * mixfix ->
     theory -> typ * theory
-  (*the result is the name of the type; where a package of Local_Type_Names keeps the short name,
-    the name that the type would have had: the theory has no such type*)
+  (*the result is the name of the type; where abbrev offers the abbreviation to a package of
+    Local_Type_Names that keeps its short name, the name that the type would have had: the theory
+    has no such type*)
   val abbrev: binding * string list * mixfix -> typ -> local_theory -> string * local_theory
   val abbrev_cmd: binding * string list * mixfix -> string -> local_theory -> string * local_theory
   val abbrev_global: binding * string list * mixfix -> typ -> theory -> string * theory
@@ -39,7 +40,10 @@ fun read_constraint _ NONE = dummyS
 (*Packages that keep the short names of the types of a local theory.  Asked with the names of the
   block-fixed type variables that the meaning of a short name mentions; a package that keeps such
   names here answers with the function that registers one: binding, parameters, mixfix, meaning.
-  In the meaning, a type variable with the name of a parameter is that parameter*)
+  In the meaning, a type variable with the name of a parameter is that parameter.  The meaning of
+  the short name of a type that the theory gets is that type, named by the full name of the
+  binding in this local theory (Local_Theory.full_name); a type abbreviation that abbrev offers to
+  a package that keeps its short name gives the theory no type*)
 structure Local_Type_Names =
   Hooks(type arg = local_theory * string list
         type state = (binding * string list * mixfix * typ -> local_theory -> local_theory) option);
