@@ -166,9 +166,20 @@ type counts =
   first_use_taken: int Unsynchronized.ref,  (*a first-use type C0 takes*)
   first_use_visits: int Unsynchronized.ref,  (*a parameter of a region C0's test reads: walked by a
     sweep; in the incremental version, one next to a parameter whose summary it computes, or one
-    whose summary it drops*)
+    whose summary it drops; and a position the parameter stands at directly*)
   operator_rounds: int Unsynchronized.ref,  (*7.6 "when nothing else can move", step 2: a round
     among the waiting operators' types, or their default*)
+  pass_created: int Unsynchronized.ref,  (*a parameter a first-use pass creates*)
+  pass_stopped: int Unsynchronized.ref,  (*a point at which a first-use pass reaches the limit on
+    created parameters*)
+  pass_events: int Unsynchronized.ref,  (*an application a first-use pass enters or leaves*)
+  pass_entries: int Unsynchronized.ref,  (*an entry a first-use pass examines: a waiting bound
+    added, moved or read; a parameter settled; a comparison with a head found while it seeks the
+    extremal one; a waiting equality examined at a slot*)
+  pass_types: int Unsynchronized.ref,  (*a type node a first-use pass reads beside its
+    unifications and forced steps*)
+  pass_marked_heads: int Unsynchronized.ref,  (*a parameter marked as giving no type that has a
+    head when its pass ends: none*)
   in_trial: int Unsynchronized.ref,  (*the depth of trials*)
   smaller_head_set: string option Unsynchronized.ref};  (*T14 (b): first maintained head set
     smaller than the swept one*)
@@ -201,13 +212,15 @@ fun saved_counts (counts: counts) =
       updates, heads, cycle_steps, against_order, order_updates, merge_entries, touched,
       waiting_steps, obligation_steps, type_nodes, examinations, node_looks, final_rounds, copies,
       first_use_passes, first_use_reads, first_use_tested, first_use_taken, first_use_visits,
-      operator_rounds, ...} = counts;
+      operator_rounds, pass_created, pass_stopped, pass_events, pass_entries, pass_types,
+      pass_marked_heads, ...} = counts;
     val refs =
       [rounds, trials, region_visits, written_trials, steps, index_updates, looks, trial_steps,
        updates, heads, cycle_steps, against_order, order_updates, merge_entries, touched,
        waiting_steps, obligation_steps, type_nodes, examinations, node_looks, final_rounds, copies,
        first_use_passes, first_use_reads, first_use_tested, first_use_taken, first_use_visits,
-       operator_rounds];
+       operator_rounds, pass_created, pass_stopped, pass_events, pass_entries, pass_types,
+       pass_marked_heads];
     val values = map ! refs;
   in fn () => ListPair.app (op :=) (refs, values) end;
 
@@ -228,6 +241,9 @@ fun new_counts () : counts =
   first_use_reads = Unsynchronized.ref 0, first_use_tested = Unsynchronized.ref 0,
   first_use_taken = Unsynchronized.ref 0, first_use_visits = Unsynchronized.ref 0,
   operator_rounds = Unsynchronized.ref 0,
+  pass_created = Unsynchronized.ref 0, pass_stopped = Unsynchronized.ref 0,
+  pass_events = Unsynchronized.ref 0, pass_entries = Unsynchronized.ref 0,
+  pass_types = Unsynchronized.ref 0, pass_marked_heads = Unsynchronized.ref 0,
   in_trial = Unsynchronized.ref 0, smaller_head_set = Unsynchronized.ref NONE};
 
 type env =
@@ -275,17 +291,37 @@ fun uncounted
 (*a failure of a check of T14 (b)*)
 fun check_failure msg = error ("Coercion_Inference check: " ^ msg);
 
-(*the parameters of types, with the substitution applied*)
+(*the parameters of types, with the substitution applied; each once, the last met first*)
 fun params_of (env: env) tye Ts =
-  let val Us = map (norm_typ tye) Ts in
-    count (#type_nodes (#counts env)) (fold (Integer.add o Term.size_of_typ) Us 0);
-    filter (Type_Infer.is_param o #1) (fold Term.add_tvarsT Us [])
-  end;
+  let
+    val Us = map (norm_typ tye) Ts;
+    val _ = count (#type_nodes (#counts env)) (fold (Integer.add o Term.size_of_typ) Us 0);
+    fun add (TVar (v as (xi, _))) (seen, vs) =
+          if Type_Infer.is_param xi andalso not (TVars.defined seen v)
+          then (TVars.add (v, ()) seen, v :: vs) else (seen, vs)
+      | add _ acc = acc;
+  in #2 (fold (Term.fold_atyps add) Us (TVars.empty, [])) end;
 
-(*the parameters of the types Ts as a set: params_of on one type at a time, as the list it
-  collects is quadratic in its length*)
-fun param_set env tye Ts =
-  fold (fn T => fold (Vartab.insert_set o #1) (params_of env tye [T])) Ts Vartab.empty;
+(*the parameters of the types Ts as a set*)
+fun param_set env tye Ts = fold (Vartab.insert_set o #1) (params_of env tye Ts) Vartab.empty;
+
+(*the parameters without a value that the types Ts reach under tye, added to the second set.  An
+  assigned parameter is followed into its value unless the first set holds it: reads that share
+  the sets follow each once*)
+fun add_params (env: env) tye =
+  let
+    val nodes = #type_nodes (#counts env);
+    fun add (Type (_, Ts)) acc = (count nodes 1; fold add Ts acc)
+      | add (TVar (xi, _)) (acc as (followed, params)) =
+          (count nodes 1;
+           (case Vartab.lookup tye xi of
+             SOME U =>
+               if Vartab.defined followed xi then acc
+               else add U (Vartab.insert_set xi followed, params)
+           | NONE =>
+               if Type_Infer.is_param xi then (followed, Vartab.insert_set xi params) else acc))
+      | add _ acc = (count nodes 1; acc);
+  in fold add end;
 
 (*f inside a trial*)
 fun in_trial (env: env) f x =
@@ -305,6 +341,15 @@ fun heads_below ({below, ...}: env) a = the_default [a] (Symtab.lookup below a);
   the order of heads_above*)
 fun above_every env ls h = forall (fn l => le_head env (l, h)) ls;
 fun heads_above_every env ls = filter (above_every env ls) (heads_above env (hd ls));
+(*the dual: h below (or at) each head of ls, in the order of heads_below*)
+fun heads_below_every env ls =
+  filter (fn h => forall (fn l => le_head env (h, l)) ls) (heads_below env (hd ls));
+
+(*7.6 "the steps": whether one of the heads that condition 1 leaves for a parameter has type
+  arguments.  When some of the parameters a step can select have such a head, the round selects
+  only these*)
+fun any_takes_arguments ({ctxt, ...}: env) hs =
+  exists (fn h => Type.arity_number (Proof_Context.tsig_of ctxt) h > 0) hs;
 
 (*the coercion declared for a pair of heads, with its two lists of type arguments*)
 fun declared_coercion ({declared, ...}: env) pair = Symreltab.lookup declared pair;
@@ -324,11 +369,19 @@ fun edge_into ({closed, ...}: env) a =
 fun edge_out_of ({closed, ...}: env) a =
   not (Graph.is_maximal closed a) handle Graph.UNDEF _ => false;
 
-(*without the text that Proof_Context.arity_sorts makes for a missing arity*)
-fun admits ({ctxt, ...}: env) h S =
-  null S orelse
-    (Sorts.mg_domain (Sign.classes_of (Proof_Context.theory_of ctxt)) h S; true)
-      handle Sorts.CLASS_ERROR _ => false;
+(*the sorts of the arguments of head h for a parameter of sort S*)
+fun arity_sorts ({ctxt, ...}: env) h S =
+  Proof_Context.arity_sorts ctxt h S handle ERROR msg => clash 5 (K msg);
+
+(*the sorts of the arguments of h where h admits S, none where it does not; without the text that
+  Proof_Context.arity_sorts makes for a missing arity*)
+fun admitted_arity_sorts (env as {ctxt, ...}: env) h S =
+  if null S then SOME (arity_sorts env h S)
+  else
+    SOME (Sorts.mg_domain (Sign.classes_of (Proof_Context.theory_of ctxt)) h S)
+      handle Sorts.CLASS_ERROR _ => NONE;
+
+fun admits env h S = null S orelse is_some (admitted_arity_sorts env h S);
 
 fun typ_string ({ctxt, ...}: env) tye T =
   let
@@ -517,17 +570,12 @@ fun audit_state ctxt (st: state) =
   (audited ctxt (fn a => Unsynchronized.change (#states a) (cons st));
    Deferred_Node.audit_nodes ctxt (#nodes st));
 
-(*head h applied to fresh parameters, for a parameter of sort S*)
-fun head_instance (env: env) h S st =
-  let
-    val Ss = Proof_Context.arity_sorts (#ctxt env) h S
-      handle ERROR msg => clash 5 (K msg);
-    val (Ts, st') = fold_map (fresh env) Ss st;
-  in (Type (h, Ts), st') end;
+(*the parameter xi gets head h applied to fresh parameters of the sorts Ss*)
+fun assign_instance env xi h Ss st =
+  let val (Ts, st') = fold_map (fresh env) Ss st
+  in map_tye_idx (apfst (Vartab.update_new (xi, Type (h, Ts)))) st' end;
 
-fun assign_head env (TVar (xi, S)) h st =
-      let val (T, st') = head_instance env h S st
-      in map_tye_idx (apfst (Vartab.update_new (xi, T))) st' end
+fun assign_head env (TVar (xi, S)) h st = assign_instance env xi h (arity_sorts env h S) st
   | assign_head _ _ _ _ = raise Fail "assign_head";
 
 val marker_prefix = "_coercion_point_";
@@ -876,10 +924,8 @@ type chosen = int Vartab.table;
 (*C0's test of the heads for one parameter (first_use_test)*)
 type heads_test =
  {passes: string -> bool,  (*conditions 1 to 3*)
-  among: (bool * string list) option,  (*where a typed term flows in: the heads among which the
+  among: (bool * string list) option};  (*where a typed term flows in: the heads among which the
     head taken must be the least (true) or the greatest*)
-  candidates: string list option};  (*the heads that condition 1 leaves (above every typed lower
-    bound, else in the head set); none: the parameter has no typed bound*)
 
 (*the operations of a round and of C0 on the state of either solver*)
 type 'st ops =
@@ -887,8 +933,6 @@ type 'st ops =
   view: 'st -> state,  (*with its constraints and obligations: what a sweep reads*)
   first_use_heads: variance -> 'st -> typ -> heads_test * 'st,  (*C0's test for a parameter at a
     fixpoint of the forced steps, and the state with what the test read*)
-  touched: 'st -> 'st -> typ list,  (*the parameters a head assignment of C0's trial touched, from
-    the states before and after it (keeps_heads)*)
   assign: typ -> string -> 'st -> 'st,  (*a parameter gets a head applied to new parameters*)
   unify: typ * typ -> 'st -> 'st,
   map_first_use_idx: (first_use_data option * int -> first_use_data option * int) -> 'st -> 'st,
@@ -896,10 +940,10 @@ type 'st ops =
   forced: 'st -> 'st};
 
 (*the extremal heads that pass, in an order that extends le': a head beyond one already found is
-  not asked*)
-fun extremal (env: env) le' passes hs =
+  not asked; heads counts each comparison with a head found*)
+fun extremal heads le' passes hs =
   rev (fold (fn (h, test) => fn found =>
-    (count (#heads (#counts env)) (length found);
+    (count heads (length found);
      if exists (fn g => le' (g, h)) found then found
      else if passes (h, test) then h :: found
      else found)) hs []);
@@ -928,7 +972,7 @@ fun round (env: env) (ops: 'st ops) (chosen: chosen)
     val le = le_head env;
     val upward = step = 1;
     val le' = if upward then le else le o swap;
-    val extremal = extremal env le';
+    val extremal = extremal (#heads (#counts env)) le';
 
     (*the heads that condition 1 leaves for x, each with the test of conditions 2 and 3, which is
       made at most once, when it is asked for; they come in an order that extends le', as
@@ -1055,6 +1099,8 @@ type sweep =
   ready: int -> indexname -> bool,  (*C1, C2, C3 select a parameter of G, waiting or not*)
   selects: int -> indexname -> bool,  (*C1, C2, C3 select a parameter of G*)
   head_set: indexname -> string list,  (*of a parameter with a typed upper bound*)
+  condition1: int -> indexname -> string list,  (*the heads that condition 1 of C1, C2 or C3 leaves
+    for a parameter that step selects, in the order of heads_above (C1) or heads_below*)
   sort_of: indexname -> sort,
   room: int Unsynchronized.ref -> bool -> indexname -> string -> bool};  (*condition 3 of 7.6 for a
     parameter of G and a head: upward (C1), on the parameters below it, else (C2, C3) on those
@@ -1090,9 +1136,9 @@ fun sweep (env: env) (st: state) : sweep =
       | 2 => is_var x andalso has_up x andalso not (exists is_var (reached (below G x)))
       | _ => has_up x andalso null (Pgraph.immediate_preds G x));
     fun selects step x = not (Vartab.defined (waiting ()) x) andalso ready step x;
-    fun head_set x =
-      let val ups = map (head_of tye) (reached (typed_ups G x))
-      in filter (fn h => forall (fn u => le_head env (h, u)) ups) (heads_below env (hd ups)) end;
+    fun head_set x = heads_below_every env (map (head_of tye) (reached (typed_ups G x)));
+    fun condition1 step x =
+      if step = 1 then heads_above_every env (map (head_of tye) (typed_lows G x)) else head_set x;
     fun sort_of x = (case #T (Pgraph.get_node G x) of TVar (_, S) => S | _ => []);
     val all_ups = map (head_of tye) o reached o typed_ups G;
     fun room visits upward x =
@@ -1111,43 +1157,45 @@ fun sweep (env: env) (st: state) : sweep =
       end;
   in
     {G = G, parts = parts, waiting = waiting, is_var = is_var, has_low = has_low, has_up = has_up,
-     ready = ready, selects = selects, head_set = head_set, sort_of = sort_of, room = room}
+     ready = ready, selects = selects, head_set = head_set, condition1 = condition1,
+     sort_of = sort_of, room = room}
   end;
 
 (*the selection of a round by a sweep of G; operators: only among these, waiting or not (7.6 "when
   nothing else can move", item 2); NONE: no choice step selects a parameter*)
 fun sweep_selection (env: env) operators (st: state) : selection option =
   let
-    val {G, parts, ready, selects, head_set, sort_of, room, ...} = sweep env st;
+    val {G, parts, ready, selects, condition1, sort_of, room, ...} = sweep env st;
     val picks =
       (case operators of
         NONE => selects
       | SOME xs => fn n => fn x => Vartab.defined xs x andalso ready n x);
-    val tye = #tye st;
 
-    fun c1_candidates x =
+    (*step n can select xs.  Condition 1 is computed once for each of them, for the selection
+      (7.6 "the steps") and for the candidates; condition 3 only for the selected ones, when the
+      round asks for their candidates*)
+    fun step_of n xs =
       let
-        val lows = map (head_of tye) (typed_lows G x);
-        val leaves_room = room (#region_visits (#counts env)) true x;
+        val upward = n = 1;
+        val heads = Vartab.make (map (fn x => (x, condition1 n x)) xs);
+        fun heads_of x = the (Vartab.lookup heads x);
+        fun candidates x =
+          let val leaves_room = room (#region_visits (#counts env)) upward x
+          in (heads_of x, fn h => admits env h (sort_of x) andalso leaves_room h) end;
       in
-        (heads_above_every env lows, fn h => admits env h (sort_of x) andalso leaves_room h)
+        SOME {step = n,
+          selected =
+            (case filter (any_takes_arguments env o heads_of) xs of [] => xs | ys => ys),
+          param = #T o Pgraph.get_node G, candidates = candidates,
+          bounds = if upward then typed_lows G else typed_ups G,
+          part = fn x => part_of (parts ()) x}
       end;
-
-    fun c23_candidates x =
-      let val leaves_room = room (#region_visits (#counts env)) false x
-      in (head_set x, fn h => admits env h (sort_of x) andalso leaves_room h) end;
-
-    fun step_of n selected =
-      SOME {step = n, selected = selected, param = #T o Pgraph.get_node G,
-        candidates = if n = 1 then c1_candidates else c23_candidates,
-        bounds = if n = 1 then typed_lows G else typed_ups G,
-        part = fn x => part_of (parts ()) x};
 
     fun first [] = NONE
       | first (n :: ns) =
           (case filter (picks n) (Pgraph.keys G) of
             [] => first ns
-          | selected => step_of n selected);
+          | xs => step_of n xs);
   in first [1, 2, 3] end;
 
 (*7.6 "when nothing else can move", item 2: the types of the operators of the waiting obligations
@@ -1189,32 +1237,83 @@ fun is_open_typ env A =
 (*what reading order meets in a batch*)
 datatype reading =
   Point of int * typ * typ |  (*an insertion point or an obligation: its marker, lhs <: rhs*)
+  Enter_App | Leave_App |  (*before and after an application is read*)
   Slot of typ |  (*an abstraction, before its body*)
   Atom of term * typ option * (typ * bool) list;  (*an atom; the type written directly around it;
     the slot of each binder in scope, with whether its binder types it*)
 
-(*the batch in reading order (section 0): walk order, except that the parts of an application that
-  are abstractions (seen through insertion points and constraints that state no type) come after
-  its other parts, and the insertion point directly around an abstraction comes before its body.
-  An obligation keeps its place: after the operand, before the operand's insertion point*)
+(*the batch in reading order (section 0): walk order, except that the later-read parts of an
+  application come after its other parts, and the insertion point directly around a later-read
+  part comes before its inside.  An obligation keeps its place: after the operand, before the
+  operand's insertion point*)
 fun fold_reading env f =
   let
     fun point (Free (x, Type ("fun", [S, T])) $ u) =
-          Option.map (fn m => (Point (m, S, T), u)) (dest_marker x)
+          Option.map (fn m => ((m, S, T), u)) (dest_marker x)
       | point _ = NONE;
-    fun is_abs (Abs _) = true
-      | is_abs t =
-          (case point t of
-            SOME (_, u) => is_abs u
-          | NONE =>
-              (case dest_constraint t of
-                SOME (A, u) => is_open_typ env A andalso is_abs u
-              | NONE => false));
-    fun visit bs typed written t acc =
+    (*the head of an application, and each operand with the obligation around the operator it is
+      applied to*)
+    fun dest (t as g $ u) operands =
+          if is_some (point t) orelse is_some (dest_constraint t) then (t, operands)
+          else
+            (case point g of
+              SOME (p, g') => dest g' ((SOME p, u) :: operands)
+            | NONE => dest g ((NONE, u) :: operands))
+      | dest t operands = (t, operands);
+    fun strip t =
+      (case point t of
+        SOME (_, u) => strip u
+      | NONE => (case dest_constraint t of SOME (_, u) => strip u | NONE => t));
+    (*the number of operands the head h of an application takes by the type it carries in the
+      batch, h without the insertion points and constraints around it (7.3); none when it
+      carries no type*)
+    fun places h =
+      (case strip h of
+        Const (_, T) => length (binder_types T)
+      | Free (_, T) => length (binder_types T)
+      | Var (_, T) => length (binder_types T)
+      | _ => 0);
+    (*a later-read part (section 0), seen through insertion points and constraints that state no
+      type: an abstraction, or an application whose head takes more operands and which has an
+      operand that is a later-read part.  Computed once for every part of a term, bottom-up, in
+      the shape in which visit takes it apart: the inside of an insertion point or a constraint,
+      the body of an abstraction, the head and the operands of an application*)
+    datatype part = Part of bool * part list;
+    fun later_read (Part (b, _)) = b;
+    fun inside (Part (_, ps)) = hd ps;
+    fun parts t =
+      (case point t of
+        SOME (_, u) => let val p = parts u in Part (later_read p, [p]) end
+      | NONE =>
+          (case (dest_constraint t, t) of
+            (SOME (A, u), _) =>
+              let val p = parts u in Part (is_open_typ env A andalso later_read p, [p]) end
+          | (NONE, Abs (_, _, b)) => Part (true, [parts b])
+          | (NONE, _ $ _) =>
+              let
+                val (h, operands) = dest t [];
+                val ps = map (parts o #2) operands;
+              in Part (places h > length operands andalso exists later_read ps, parts h :: ps) end
+          | _ => Part (false, [])));
+    (*an application right at a place without an insertion point, seen through constraints and
+      abstractions*)
+    fun has_application t =
+      (case point t of
+        SOME _ => false
+      | NONE =>
+          (case (dest_constraint t, t) of
+            (SOME (_, u), _) => has_application u
+          | (NONE, Abs (_, _, b)) => has_application b
+          | (NONE, _ $ _) => true
+          | _ => false));
+    (*merged: t stands at a place where no coercion may be inserted; an application there is
+      part of the application that owns the place, and gives no events of its own.  P: the parts
+      of t*)
+    fun visit bs typed written merged t P acc =
       (case point t of
         SOME (p, u) =>
-          if is_abs u then visit bs typed written u (f p acc)
-          else f p (visit bs typed written u acc)
+          if later_read (inside P) then visit bs typed written false u (inside P) (f (Point p) acc)
+          else f (Point p) (visit bs typed written false u (inside P) acc)
       | NONE =>
           (case (dest_constraint t, t) of
             (SOME (A, u), _) =>
@@ -1226,34 +1325,39 @@ fun fold_reading env f =
                       Type ("fun", [A1, _]) => not (is_open_param env A1)
                     | _ => false);
                 val written' = if is_open_param env A then written else SOME A;
-              in visit bs typed' written' u acc end
-          | (NONE, Abs (_, S, b)) => visit ((S, typed) :: bs) false NONE b (f (Slot S) acc)
-          | (NONE, _ $ _) => application bs t acc
+              in visit bs typed' written' merged u (inside P) acc end
+          | (NONE, Abs (_, S, b)) =>
+              visit ((S, typed) :: bs) false NONE merged b (inside P) (f (Slot S) acc)
+          | (NONE, _ $ _) => application bs merged t P acc
           | (NONE, _) => f (Atom (t, written, bs)) acc))
-    and application bs t acc =
-      let
-        (*the head, and each operand with the obligation around the operator it is applied to*)
-        fun dest (t as g $ u) operands =
-              if is_some (point t) orelse is_some (dest_constraint t) then (t, operands)
-              else
-                (case point g of
-                  SOME (p, g') => dest g' ((SOME p, u) :: operands)
-                | NONE => dest g ((NONE, u) :: operands))
-          | dest t operands = (t, operands);
-        val (h, operands) = dest t [];
-        val part = visit bs false NONE;
-        fun operand (obligation, u) (acc, later) =
-          let val obliged = fold f (the_list obligation) in
-            if is_abs u then (obliged acc, u :: later)
-            else
-              (case point u of
-                SOME (p, u') => (f p (obliged (part u' acc)), later)
-              | NONE => (obliged (part u acc), later))
-          end;
-        val (acc', later) =
-          fold operand operands (if is_abs h then (acc, [h]) else (part h acc, []));
-      in fold part (rev later) acc' end;
-  in visit [] false NONE end;
+    and application bs merged t (Part (_, ph :: pos)) acc =
+          let
+            val (h, operands) = dest t [];
+            fun part own (u, P) = visit bs false NONE own u P;
+            fun operand ((obligation, u), P) (acc, later) =
+              let val obliged = fold (f o Point) (the_list obligation) in
+                if later_read P then (obliged acc, (true, (u, P)) :: later)
+                else
+                  (case point u of
+                    SOME (p, u') => (f (Point p) (obliged (part false (u', inside P) acc)), later)
+                  | NONE => (obliged (part true (u, P) acc), later))
+              end;
+            val live =
+              not merged andalso
+                exists (fn (_, u) =>
+                  (case point u of
+                    SOME ((_, _, T), _) => Term.exists_subtype Term.is_TVar T
+                  | NONE => has_application u)) operands;
+            val acc0 = if live then f Enter_App acc else acc;
+            val (acc', later) =
+              fold operand (operands ~~ pos)
+                (if later_read ph then (acc0, [(false, (h, ph))])
+                 else (part false (h, ph) acc0, []));
+          in
+            (if live then f Leave_App else I) (fold (fn (own, uP) => part own uP) (rev later) acc')
+          end
+      | application _ _ _ _ _ = raise Fail "fold_reading";
+  in fn t => visit [] false NONE false t (parts t) end;
 
 
 (* the first-use pass (7.3) *)
@@ -1270,67 +1374,576 @@ fun first_use_batch (st: state) =
 fun untyped_entries env start Ts =
   filter (fn T => not (null (params_of env start [T]))) (Types.list_set (Types.make_set Ts));
 
-(*the pass at the constraint c: unified; where that fails, F1 to F5 on c alone, an equation that
-  does not unify skipped, a constraint without a coercion left alone, and what remains unified
-  where it unifies*)
-fun relate (env: env) (c: cstr) (st: state) =
-  unify_eq env (#lhs c, #rhs c) st
-    handle CLASH _ =>
-      let
-        fun unify TU st' = unify_eq env TU st' handle CLASH _ => st';
-        fun steps [] rest st' = fold (fn c' => unify (#lhs c', #rhs c')) (rev rest) st'
-          | steps (c' :: cs) rest st' =
-              (case (forced_step env unify c' st' handle CLASH _ => SOME ([], st')) of
-                NONE => steps cs (c' :: rest) st'
-              | SOME (new, st'') => steps (new @ cs) rest st'');
-      in steps [c] [] st end;
+(*what the pass reads of a batch*)
+datatype pass_item =
+  Enter | Leave |  (*an application with a point of the last kind begins, ends*)
+  Slot_Item of typ |  (*an abstraction whose slot has a parameter under the equations, before its
+    body*)
+  Fixed_Point of cstr |  (*a point whose position has no parameter under the equations*)
+  Param_Point of cstr;  (*one whose position has*)
 
-(*the batch in reading order as the pass reads it: its insertion points and obligations (marker,
-  lhs, rhs), and the entries Ts in the order of their first occurrences (those without one last)*)
-fun first_use_reading env batch Ts =
+(*the batch in reading order as the pass reads it, the positions under the equations start: its
+  insertion points and obligations as constraints lhs <: rhs, the applications that have a
+  point at a position with a parameter, and the abstractions; and the entries Ts in the order of
+  their first occurrences (those without one last)*)
+fun first_use_reading env start batch Ts =
   let
     val wanted = Typtab.make_set Ts;
-    fun occurs T (points, seen as (n, first)) =
+    fun occurs T (acc as (items, (n, first))) =
       if Typtab.defined wanted T andalso not (Typtab.defined first T)
-      then (points, (n + 1, Typtab.update (T, n) first)) else (points, seen);
-    fun read (Point p) (points, seen) = (p :: points, seen)
-      | read (Slot S) acc = occurs S acc
+      then (items, (n + 1, Typtab.update (T, n) first)) else acc;
+    fun has_param T =
+      Term.exists_subtype Term.is_TVar T andalso not (null (params_of env start [T]));
+    fun point (m, S, T) =
+      let val c: cstr = {lhs = S, rhs = T, origin = (m, [])}
+      in if has_param T then Param_Point c else Fixed_Point c end;
+    fun read (Point p) (items, seen) = (point p :: items, seen)
+      | read Enter_App (items, seen) = (Enter :: items, seen)
+      | read Leave_App (items, seen) = (Leave :: items, seen)
+      | read (Slot S) acc =
+          let val (items, seen) = occurs S acc
+          in (if has_param S then Slot_Item S :: items else items, seen) end
       | read (Atom (Free (_, T), _, _)) acc = occurs T acc
       | read (Atom (Var (_, T), _, _)) acc = occurs T acc
       | read (Atom _) acc = acc;
-    val (points, (_, first)) = fold (fold_reading env read) batch ([], (0, Typtab.empty));
+    val (items, (_, first)) = fold (fold_reading env read) batch ([], (0, Typtab.empty));
+    (*an application is kept when a Param_Point lies in it, outside the applications inside it*)
+    fun tag Enter (stack, tagged) =
+          let val live = Unsynchronized.ref false
+          in (live :: stack, (Enter, SOME live) :: tagged) end
+      | tag Leave (live :: stack, tagged) = (stack, (Leave, SOME live) :: tagged)
+      | tag (item as Param_Point _) (stack, tagged) =
+          ((case stack of live :: _ => live := true | [] => ()); (stack, (item, NONE) :: tagged))
+      | tag item (stack, tagged) = (stack, (item, NONE) :: tagged);
+    val (_, tagged) = fold tag (rev items) ([], []);
+    val kept =
+      fold (fn (item, SOME live) => ! live ? cons item | (item, NONE) => cons item) tagged [];
     val (met, unmet) = List.partition (Typtab.defined first) Ts;
-  in (rev points, sort (int_ord o apply2 (the o Typtab.lookup first)) met @ unmet) end;
-
-(*the pass: the points read from the starting substitution on a copy of st, each related unless a
-  parameter of skipped occurs in it.  Result: the copy*)
-fun first_use_pass (env: env) start skipped points (st: state) =
-  let
-    val {first_use_reads, ...} = #counts env;
-    (*the types are read only when a variable is skipped*)
-    fun skips (sc: state) S T =
-      not (Vartab.is_empty skipped) andalso
-        exists (Vartab.defined skipped o #1) (params_of env (#tye sc) [S, T]);
-    fun point (m, S, T) sc =
-      (count first_use_reads 1;
-       if skips sc S T then sc else relate env {lhs = S, rhs = T, origin = (m, [])} sc);
   in
-    fold point points
-      (st |> map_tye_idx (apfst (K start)) |> map_cs (K []) |> map_obls (K [])
-        |> map_recs (K Origtab.empty))
+    (kept, sort (int_ord o apply2 (the o Typtab.lookup first)) met @ unmet)
   end;
 
-(*the types the pass gives the entries Ts, in reading order (first_use_reading), the points of
-  the batch read on a copy of st, skipping each constraint with a parameter of a variable whose
-  first-use type was not taken.  Result: each entry with its type, whose remaining parameters are
-  renamed to new ones of st (the same by the same); the index of st after them*)
-fun first_use_types (env: env) start not_taken points Ts (st: state) =
+(*a clash in the pass: the guard (6) is handled where the pass handles its item; after any other
+  the pass goes on*)
+fun pass_clash (code, msg) = if code = 6 then clash code msg else ();
+
+(*the variance of an argument place of variance v in a place of variance at*)
+fun inside at v =
+  (case (at, v) of
+    (COVARIANT, COVARIANT) => COVARIANT
+  | (COVARIANT, CONTRAVARIANT) => CONTRAVARIANT
+  | (CONTRAVARIANT, COVARIANT) => CONTRAVARIANT
+  | (CONTRAVARIANT, CONTRAVARIANT) => COVARIANT
+  | _ => INVARIANT);
+
+(*whether a constraint c' that a forced step on c gives is turned round (its left side is the
+  position's): at a contravariant argument it is the other way round than c*)
+fun child_flip (env: env) (st: state) ((c: cstr), flipped) (c': cstr) =
+  (case (#origin c', #origin c) of
+    ((_, i :: p'), (_, p)) =>
+      if i >= 0 andalso p' = p then
+        (case (Type_Infer.deref (#tye st) (#lhs c), Type_Infer.deref (#tye st) (#rhs c)) of
+          (Type (a, As), Type (b, _)) =>
+            if a = b then
+              (case try (nth (variances env a (length As))) i of
+                SOME CONTRAVARIANT => not flipped
+              | _ => flipped)
+            else flipped
+        | _ => flipped)
+      else flipped
+  | _ => flipped);
+
+(*the waiting bounds of one parameter: joined when two parameters become one*)
+datatype 'a bag = One of 'a | Join of 'a bag * 'a bag;
+
+fun bag_fold f (One x) acc = f x acc
+  | bag_fold f (Join (a, b)) acc = bag_fold f b (bag_fold f a acc);
+
+(*an application that the pass is reading: its number, smaller for an application around
+  it; its waiting equalities, each a constraint between two parameters without a head, with
+  whether its left side is the position's and whether it stands at an invariant place; the
+  parameters with waiting bounds that it decides (a name stays here when its bounds have gone to
+  another)*)
+type application =
+ {number: int,
+  waiting: (cstr * bool * bool) list Unsynchronized.ref,
+  gives: (indexname * sort) list Unsynchronized.ref};
+
+(*the pass: the items read from the starting substitution on a copy of st, each point related
+  unless a parameter of skipped occurs in it.  An application gives types when it has been read
+  (7.3).  Until then only this is done at its points:
+  - a parameter gets a head where only one is possible (F5), or at an invariant place;
+  - what flows from the position into the operand is given at once: an untyped part of an operand
+    at a typed part of the position gets that type (Rule 2(a)), and at a parameter of the position
+    in a constraint turned round (a contravariant place) the two become one parameter;
+  - any other two parameters without a head that a point relates are kept as a waiting equality;
+  - a typed part of an operand at a parameter of the position is kept as a waiting bound.
+  At an abstraction, the waiting equalities of the application being read that reach its slot at
+  invariant places are made, then the parameters of the slot get their heads from the bounds that
+  wait for them (Rule 2(h)).
+  The application is closed at the point where its result meets its position, or at any other item
+  after its end: its equalities are made, and each of its parameters with waiting bounds gets the
+  least head above its lower bounds (without any: the greatest below its upper bounds) that its
+  sort admits, or is marked as giving no type.  A parameter that the result point equates with a
+  part of the enclosing position at an invariant place is not decided there: the application
+  around decides it (Rule 2(f)).  The pass counts the parameters it creates from zero, against the
+  limit of the solver.  Result: the copy, and the parameters that give no type*)
+fun first_use_pass (env: env) start skipped items (st: state) =
+  let
+    val {first_use_reads, pass_created, pass_stopped, pass_events, pass_entries, pass_types,
+      pass_marked_heads, ...} = #counts env;
+    val skipping = not (Vartab.is_empty skipped);
+    val is_param = Type_Infer.is_param;
+
+    (*the parameters that give no type, each the last of its chain; the waiting bounds of a
+      parameter without a head, the last of its chain, with the application that decides it*)
+    val no_type = Unsynchronized.ref (Vartab.empty: unit Vartab.table);
+    val bounds = Unsynchronized.ref (Vartab.empty: (application * (cstr * bool) bag) Vartab.table);
+    fun marked xi = Vartab.defined (! no_type) xi;
+    fun mark xi =
+      (no_type := Vartab.update (xi, ()) (! no_type); bounds := Vartab.delete_safe xi (! bounds));
+    fun give_by (F: application) (x as (xi, _)) cs =
+      (count pass_entries 1;
+       bounds := Vartab.update (xi, (F, cs)) (! bounds); #gives F := x :: ! (#gives F));
+    fun add_bound (F: application) (x as (xi, _)) cf =
+      (case Vartab.lookup (! bounds) xi of
+        SOME (G, cs) =>
+          (count pass_entries 1; bounds := Vartab.update (xi, (G, Join (One cf, cs))) (! bounds))
+      | NONE => give_by F x (One cf));
+
+    (*the number of parameters made one with a root, where more than one*)
+    val sizes = Unsynchronized.ref (Vartab.empty: int Vartab.table);
+    fun size_of xi = the_default 1 (Vartab.lookup (! sizes) xi);
+
+    (*two parameters without a head become one: the root of fewer parameters is linked to the
+      other's, so that every chain stays logarithmic.  The last of their chain has their waiting
+      bounds; of their two applications, the outer one gives it its head.  It gives no type where
+      one of them gave none*)
+    fun share (X as TVar (xi, _), Y as TVar (yi, _)) (st: state) =
+          let
+            val no = marked xi orelse marked yi;
+            val entries = map_filter (Vartab.lookup (! bounds)) [xi, yi];
+            val _ = bounds := fold Vartab.delete_safe [xi, yi] (! bounds);
+            val (m, n) = apply2 size_of (xi, yi);
+            val st' = unify_eq_by env (K (m <= n)) (X, Y) st;
+            val r =
+              (case Type_Infer.deref (#tye st') X of
+                TVar r => r
+              | _ => raise Fail "first_use_pass: share");
+            val _ = sizes := Vartab.update (#1 r, m + n) (! sizes);
+          in
+            (if no then mark (#1 r)
+             else
+               (case entries of
+                 [(G, cs)] => give_by G r cs
+               | [(G, cs), (G', cs')] =>
+                   give_by (if #number G <= #number G' then G else G') r (Join (cs, cs'))
+               | _ => ());
+             st')
+          end
+      | share _ st = st;
+
+    (*the constraints subs (each with whether its left side is the position's) and the equations
+      eqs, by F1 to F5, down to parameters, for the application F*)
+    fun steps (F: application) subs eqs (st0: state) =
+      let
+        val work = Unsynchronized.ref subs;
+        fun push cf = work := cf :: ! work;
+        (*the parameter x gets the head h applied to new parameters, and its waiting bounds are
+          related again; where its sort excludes h it is marked*)
+        fun give_head (xi, S) h (st: state) =
+          (case admitted_arity_sorts env h S of
+            NONE => (mark xi; st)
+          | SOME Ss =>
+              ((case Vartab.lookup (! bounds) xi of
+                 SOME (_, cs) =>
+                   (bounds := Vartab.delete_safe xi (! bounds);
+                    bag_fold (fn cf => fn () => push cf) cs ())
+               | NONE => ());
+               assign_instance env xi h Ss st));
+        (*a parameter and a type variable that is none (F4)*)
+        fun rigid (x as (xi, _)) U (st: state) =
+          if marked xi then st
+          else
+            (bounds := Vartab.delete_safe xi (! bounds);
+             unify_eq env (TVar x, U) st handle CLASH cm => (pass_clash cm; st));
+        (*an invariant place: A, on the left side of its constraint, and B have one type*)
+        fun equal flipped (A, B) (st: state) =
+          let val _ = count pass_types 1 in
+            (case apply2 (Type_Infer.deref (#tye st)) (A, B) of
+              (Type (a, As), Type (b, Bs)) =>
+                if a = b andalso length As = length Bs then fold (equal flipped) (As ~~ Bs) st
+                else st
+            | (X as TVar (x as (xi, _)), Y as TVar (y as (yi, _))) =>
+                if xi = yi then st
+                else
+                  (case (is_param xi, is_param yi) of
+                    (true, true) =>
+                      (#waiting F :=
+                         ({lhs = X, rhs = Y, origin = (~1, [])}, flipped, true) :: ! (#waiting F);
+                       st)
+                  | (true, false) => rigid x Y st
+                  | (false, true) => rigid y X st
+                  | _ => st)
+            | (TVar (x as (xi, _)), Type (b, _)) =>
+                if is_param xi then equal_head flipped x b (A, B) st else st
+            | (Type (a, _), TVar (y as (yi, _))) =>
+                if is_param yi then equal_head flipped y a (A, B) st else st
+            | (TVar (x as (xi, _)), Y) => if is_param xi then rigid x Y st else st
+            | (X, TVar (y as (yi, _))) => if is_param yi then rigid y X st else st
+            | _ => st)
+          end
+        and equal_head flipped (x as (xi, _)) h AB (st: state) =
+          if marked xi then st
+          else
+            let val st' = give_head x h st
+            in if marked xi then st' else equal flipped AB st' end;
+        (*a parameter x of a constraint, on its left side (left) or its right one, meets a type
+          with head h*)
+        fun meets (cf as (_, flipped)) (x as (xi, _)) h left (st: state) =
+          if marked xi then st
+          (*an untyped part of the operand at a typed part of the position (Rule 2(a)); or the
+            only head that the parameter can have (F5)*)
+          else if left <> flipped orelse
+            not (if left then edge_into env h else edge_out_of env h)
+          then (push cf; give_head x h st)
+          else (add_bound F x cf; st);
+        fun step (cf as (c as {lhs, rhs, ...}: cstr, flipped)) (st: state) =
+          let val _ = count pass_types 1 in
+            (case apply2 (Type_Infer.deref (#tye st)) (lhs, rhs) of
+              (Type _, Type _) =>
+                ((case forced_step env (equal flipped) c st of
+                  SOME (new, st') =>
+                    (List.app (fn c' => push (c', child_flip env st cf c')) new; st')
+                | NONE => st)
+                 handle CLASH cm => (pass_clash cm; st))
+            | (L as TVar (x as (xi, _)), R as TVar (y as (yi, _))) =>
+                if xi = yi then st
+                else
+                  (case (is_param xi, is_param yi) of
+                    (true, true) =>
+                      (*what flows from the position into the operand is given at once*)
+                      if flipped then share (L, R) st
+                      else (#waiting F := (c, flipped, false) :: ! (#waiting F); st)
+                  | (true, false) => rigid x R st
+                  | (false, true) => rigid y L st
+                  | _ => st)
+            | (TVar (x as (xi, _)), Type (b, _)) =>
+                if is_param xi then meets cf x b true st else st
+            | (Type (a, _), TVar (y as (yi, _))) =>
+                if is_param yi then meets cf y a false st else st
+            | (TVar (x as (xi, _)), R) => if is_param xi then rigid x R st else st
+            | (L, TVar (y as (yi, _))) => if is_param yi then rigid y L st else st
+            | _ => st)
+          end;
+        fun loop (st: state) =
+          (case ! work of
+            [] => st
+          | cf :: rest => (work := rest; loop (step cf st)));
+      in loop (fold (fn (AB, flipped) => equal flipped AB) eqs st0) end;
+
+    (*the parameters without a head that the point c has at invariant places: the two of an
+      equation; a parameter that is equated with a typed part, and those of that part; those at
+      an invariant place inside a typed part that meets a parameter which can have that head only
+      (F5).  Nothing is changed*)
+    fun invariant_params (st: state) ({lhs, rhs, ...}: cstr) =
+      let
+        val deref = Type_Infer.deref (#tye st);
+        fun plain COVARIANT = true
+          | plain CONTRAVARIANT = true
+          | plain _ = false;
+        fun add (TVar (x as (xi, _))) = is_param xi ? cons x
+          | add _ = I;
+        (*under: below an invariant place*)
+        fun inside_typ under T acc =
+          (count pass_types 1;
+           (case deref T of
+             Type (a, Ts) =>
+               fold (fn (v, U) => inside_typ (under orelse not (plain v)) U)
+                 (variances env a (length Ts) ~~ Ts) acc
+           | U => if under then add U acc else acc));
+        fun walk inv (A, B) acc =
+          (count pass_types 1;
+           (case (deref A, deref B) of
+             (Type (a, As), Type (b, Bs)) =>
+               if a = b andalso length As = length Bs then
+                 fold (fn (v, (A', B')) =>
+                     (case v of
+                       COVARIANT => walk inv (A', B')
+                     | CONTRAVARIANT => walk inv (if inv then (A', B') else (B', A'))
+                     | _ => walk true (A', B')))
+                   (variances env a (length As) ~~ (As ~~ Bs)) acc
+               else acc
+           | (X as TVar (xi, _), Y as TVar (yi, _)) =>
+               if inv andalso xi <> yi then add X (add Y acc) else acc
+           | (X as TVar (xi, _), K as Type (b, _)) =>
+               if not (is_param xi) then acc
+               else if inv then inside_typ true K (add X acc)
+               else if edge_into env b then acc
+               else inside_typ false K acc
+           | (K as Type (a, _), Y as TVar (yi, _)) =>
+               if not (is_param yi) then acc
+               else if inv then inside_typ true K (add Y acc)
+               else if edge_out_of env a then acc
+               else inside_typ false K acc
+           | _ => acc));
+      in walk false (lhs, rhs) [] end;
+
+    (*up: the least head above the heads hs that admits S; down: the greatest head below them; with
+      the sorts of its arguments, kept from its sort check*)
+    fun extreme up S hs =
+      let
+        val passed = Unsynchronized.ref [];
+        fun admitted (h, ()) =
+          (case admitted_arity_sorts env h S of
+            SOME Ss => (passed := (h, Ss) :: ! passed; true)
+          | NONE => false);
+      in
+        (case
+          extremal pass_entries (if up then le_head env else le_head env o swap) admitted
+            (map (rpair ()) ((if up then heads_above_every else heads_below_every) env hs))
+         of [h] => SOME (h, the (AList.lookup (op =) (! passed) h))
+          | _ => NONE)
+      end;
+
+    (*the parameter x with the waiting bounds cs gets its head: the least above its lower bounds,
+      which must lie below its upper bounds; without lower bounds the greatest below its upper
+      ones.  Its bounds are then related to that head, for the application F, unless neither the
+      head nor any typed side has arguments: then that reaches no parameter.  Without such a head
+      it is marked (Rule 2(g))*)
+    fun head_from_bounds (F: application) (x as (xi, S)) cs (st: state) =
+      let
+        val _ = bounds := Vartab.delete_safe xi (! bounds);
+        val tye = #tye st;
+        (*no_args: no typed side has arguments*)
+        fun add (({lhs, rhs, ...}: cstr), _) (lows, ups, no_args) =
+          (count pass_entries 1;
+           (case apply2 (Type_Infer.deref tye) (lhs, rhs) of
+             (Type (a, As), TVar _) => (insert (op =) a lows, ups, no_args andalso null As)
+           | (TVar _, Type (b, Bs)) => (lows, insert (op =) b ups, no_args andalso null Bs)
+           | _ => (lows, ups, no_args)));
+        val (lows, ups, no_args) = bag_fold add cs ([], [], true);
+        val head =
+          if null lows then if null ups then NONE else extreme false S ups
+          else
+            (case extreme true S lows of
+              SOME (h, Ss) =>
+                if forall (fn u => le_head env (h, u)) ups then SOME (h, Ss) else NONE
+            | NONE => NONE);
+      in
+        (case head of
+          NONE => (mark xi; st)
+        | SOME (h, Ss) =>
+            assign_instance env xi h Ss st
+            |> not (null Ss andalso no_args) ? steps F (bag_fold cons cs []) [])
+      end;
+
+    (*the waiting equalities now are made for F: two parameters become one; a constraint of which
+      one side has a head by now is related again*)
+    fun make_waiting (F: application) now (st: state) =
+      fold_rev (fn (c as {lhs, rhs, ...}: cstr, flipped, inv) => fn st' =>
+        (case apply2 (Type_Infer.deref (#tye st')) (lhs, rhs) of
+          (XY as (TVar (xi, _), TVar (yi, _))) =>
+            if xi = yi then st'
+            else if is_param xi andalso is_param yi then share XY st'
+            else steps F [(c, flipped)] [] st'
+        | _ =>
+            if inv then steps F [] [((lhs, rhs), flipped)] st'
+            else steps F [(c, flipped)] [] st')) now st;
+
+    (*all waiting equalities of F are made*)
+    fun share_waiting (F: application) (st: state) =
+      let val now = ! (#waiting F) in #waiting F := []; make_waiting F now st end;
+
+    (*the application F has been read: its waiting equalities are made, and each parameter that
+      it gives a head to gets it.  Those of keep do not: the application parent gives them their
+      heads*)
+    fun close (F: application) keep (parent: application option) (st: state) =
+      if null (! (#waiting F)) andalso null (! (#gives F)) then st
+      else
+        let
+          val st1 = share_waiting F st;
+          val tye = #tye st1;
+          val kept =
+            fold (fn x =>
+              (case Type_Infer.deref tye (TVar x) of
+                TVar (ri, _) => Vartab.insert_set ri
+              | _ => I)) keep Vartab.empty;
+          val given = ! (#gives F);
+          val _ = #gives F := [];
+          fun settle x (st': state) =
+            (count pass_entries 1;
+             (case Type_Infer.deref (#tye st') (TVar x) of
+               TVar (r as (ri, _)) =>
+                 (case Vartab.lookup (! bounds) ri of
+                   SOME (G, cs) =>
+                     if #number G <> #number F then st'
+                     else
+                       (case (Vartab.defined kept ri, parent) of
+                         (true, SOME P) => (give_by P r cs; st')
+                       | _ => head_from_bounds F r cs st')
+                 | NONE => st')
+             | _ => st'));
+        in close F keep parent (fold settle given st1) end;
+
+    (*the applications being read, innermost first, above one for the points outside every
+      application, which is closed after each of them; last: the application just read, whose
+      result meets its position at the next point*)
+    fun new_application () : application =
+      {number = serial (), waiting = Unsynchronized.ref [], gives = Unsynchronized.ref []};
+    val stack = Unsynchronized.ref [new_application ()];
+    val last = Unsynchronized.ref (NONE: application option);
+    fun top () = hd (! stack);
+
+    (*the application just read is closed.  at: the point where its result meets its position,
+      and the application being read at that point, which gives their heads to the parameters
+      that the point equates with the position at invariant places*)
+    fun close_last at (sc: state) =
+      (case ! last of
+        NONE => sc
+      | SOME A =>
+          (last := NONE;
+           (case at of
+             SOME (F, c) =>
+               if null (! (#gives A)) andalso null (! (#waiting A)) then sc
+               else close A (invariant_params sc c) (SOME F) sc
+           | NONE => close A [] NONE sc)));
+
+    (*the pass reached the limit on created parameters at an item: the state and the tables from
+      before the item; the application just read is given up; its parameters with bounds and the
+      parameters gone give no type*)
+    fun guarded gone f (sc: state) =
+      let
+        val F = top ();
+        val bounds0 = ! bounds and no_type0 = ! no_type;
+        val waiting0 = ! (#waiting F) and gives0 = ! (#gives F);
+        val gives_last = (case ! last of SOME A => ! (#gives A) | NONE => []);
+      in
+        f sc handle exn as CLASH (code, _) =>
+          if code = 6 then
+            (count pass_stopped 1;
+             bounds := bounds0; no_type := no_type0; #waiting F := waiting0; #gives F := gives0;
+             last := NONE;
+             List.app (fn x =>
+               (case Type_Infer.deref (#tye sc) (TVar x) of
+                 TVar (ri, _) => if is_param ri then mark ri else ()
+               | _ => ())) (gives_last @ gone ());
+             sc)
+          else Exn.reraise exn
+      end;
+    fun settled (sc: state) =
+      if is_none (! last) then sc else guarded (K []) (close_last NONE) sc;
+
+    (*a point: the application just read is closed, then the point is related for the application
+      being read.  A position without a parameter, while no parameter is marked and
+      no bound waits: a unification that succeeds is all that is done*)
+    fun point fixed (c as {lhs = S, rhs = T, ...}: cstr) (sc: state) =
+      let
+        val _ = count first_use_reads 1;
+        fun params () = params_of env (#tye sc) [S, T];
+      in
+        if skipping andalso exists (Vartab.defined skipped o #1) (params ()) then settled sc
+        else
+          sc |> guarded params (fn sc =>
+            let
+              val F = top ();
+              val sc1 = close_last (SOME (F, c)) sc;
+              fun related () = steps F [(c, false)] [] sc1;
+              val sc2 =
+                if fixed andalso Vartab.is_empty (! no_type) andalso Vartab.is_empty (! bounds)
+                then (unify_eq env (S, T) sc1 handle CLASH _ => related ())
+                else related ();
+            in if null (tl (! stack)) then close F [] NONE sc2 else sc2 end)
+      end;
+
+    (*an abstraction is entered: the parameters of its slot get their heads from the bounds that
+      wait for them, which are its binder context (Rule 2(h))*)
+    fun slot S (sc: state) =
+      (case params_of env (#tye sc) [S] of
+        [] => sc
+      | ps =>
+          if skipping andalso exists (Vartab.defined skipped o #1) ps then sc
+          else
+            sc |> guarded (K ps) (fn sc =>
+              let
+                val F = top ();
+                fun decided (st: state) =
+                  (case
+                    find_first (Vartab.defined (! bounds) o #1) (params_of env (#tye st) [S])
+                   of
+                    SOME (x as (xi, _)) =>
+                      decided (head_from_bounds F x (#2 (the (Vartab.lookup (! bounds) xi))) st)
+                  | NONE => st);
+                (*the binder context reaches the slot also through the waiting equalities of F at
+                  invariant places that have a side whose root is a parameter of the slot*)
+                fun reach (st: state) =
+                  (case ! (#waiting F) of
+                    [] => st
+                  | waiting =>
+                      let
+                        val mine = param_set env (#tye st) [S];
+                        fun at_slot (({lhs, rhs, ...}: cstr), _, inv) =
+                          (count pass_entries 1;
+                           inv andalso
+                             exists (fn T =>
+                               (case Type_Infer.deref (#tye st) T of
+                                 TVar (xi, _) => Vartab.defined mine xi
+                               | _ => false)) [lhs, rhs]);
+                        val (now, rest) = List.partition at_slot waiting;
+                      in
+                        if null now then st
+                        else (#waiting F := rest; reach (make_waiting F now st))
+                      end);
+                val sc' = decided (reach sc);
+              in if null (tl (! stack)) then close F [] NONE sc' else sc' end));
+
+    fun item Enter sc =
+          let val sc' = settled sc
+          in count pass_events 1; stack := new_application () :: ! stack; sc' end
+      | item Leave sc =
+          let val sc' = settled sc in
+            count pass_events 1;
+            (case ! stack of
+              A :: (rest as _ :: _) => (stack := rest; last := SOME A)
+            | _ => raise Fail "first_use_pass");
+            sc'
+          end
+      | item (Slot_Item S) sc = slot S (settled sc)
+      | item (Fixed_Point c) sc = point true c sc
+      | item (Param_Point c) sc = point false c sc;
+    val sc =
+      fold item items
+        (st |> map_tye_idx (apfst (K start)) |> map_cs (K []) |> map_obls (K [])
+          |> map_recs (K Origtab.empty) |> map_created (K 0))
+      |> settled |> (fn sc => guarded (K []) (close (top ()) [] NONE) sc);
+    val _ = count pass_created (#created sc);
+    val no_type = ! no_type;
+    (*no parameter that gives no type has a head, also through a chain*)
+    val _ =
+      Vartab.fold (fn (xi, _) => fn () =>
+        (case Type_Infer.deref (#tye sc) (TVar (xi, [])) of
+          Type _ => count pass_marked_heads 1
+        | _ => ())) no_type ();
+  in (sc, no_type) end;
+
+(*the types the pass gives the entries Ts, in reading order (first_use_reading), the items of the
+  batch read on a copy of st, skipping each point with a parameter of a variable whose first-use
+  type was not taken.  A parameter that gives no type becomes one of its own in each entry.
+  Result: each entry with its type, whose remaining parameters are renamed to new ones of st (the
+  same by the same); the index of st after them*)
+fun first_use_types (env: env) start not_taken items Ts (st: state) =
   let
     val {first_use_passes, ...} = #counts env;
     val _ = count first_use_passes 1;
     val skipped = param_set env start not_taken;
-    val sc = first_use_pass env start skipped points st;
-    val Fs = norm_typs (#tye sc) Ts;
+    val (sc, no_type) = first_use_pass env start skipped items st;
+    val Fs =
+      norm_typs (#tye sc) Ts
+      |> not (Vartab.is_empty no_type) ? map_index (fn (i, F) =>
+          F |> Term.map_atyps (fn A as TVar ((x, j), _) =>
+              if Vartab.defined no_type (x, j) then TVar ((x ^ "'" ^ string_of_int i, j), [])
+              else A
+            | A => A));
     val params =
       filter (Type_Infer.is_param o #1) (TVars.list_set (TVars.build (fold TVars.add_tvarsT Fs)));
     val (news, st') =
@@ -1360,132 +1973,86 @@ fun first_use_test (env: env) at S (lows, ups, room_below, room_above) : heads_t
       above_every env lows h andalso
       (case ups of SOME hs => member (op =) hs h | NONE => true) andalso
       admits env h S andalso room_below h andalso room_above h;
-    val above_lows = if null lows then NONE else SOME (heads_above_every env lows);
     val among =
-      (case (at, above_lows, ups) of
-        (COVARIANT, SOME hs, _) => SOME (true, hs)
+      (case (at, lows, ups) of
+        (COVARIANT, _ :: _, _) => SOME (true, heads_above_every env lows)
       | (CONTRAVARIANT, _, SOME hs) => SOME (false, hs)
       | _ => NONE);
-  in
-    {passes = passes, among = among,
-     candidates = (case above_lows of SOME hs => SOME hs | NONE => ups)}
-  end;
+  in {passes = passes, among = among} end;
 
-(*first_use_test for a parameter X of st at a fixpoint, from the sweep of st*)
+(*first_use_test for a parameter X of st at a fixpoint, from the sweep of st; condition 3 above it
+  also on each position it stands at directly*)
 fun swept_first_use_heads (env: env) (sw: sweep) at (st: state) (TVar (x, S)) =
       let
-        val {G, head_set, room, ...} = sw;
+        val {G, head_set, room, has_up, sort_of, ...} = sw;
         val visits = #first_use_visits (#counts env);
+        (*each position x stands at directly keeps a head above h and above its own typed lower
+          bounds, in its head set, that its sort admits*)
+        fun position h p =
+          let
+            val lows = map (head_of (#tye st)) (typed_lows G p);
+            val S' = sort_of p;
+            val _ = count visits 1;
+          in
+            exists (fn g =>
+                above_every env lows g andalso admits env g S' andalso
+                  (not (has_up p) orelse member (op =) (head_set p) g))
+              (heads_above env h)
+          end;
+        fun direct h = forall (position h) (Pgraph.immediate_succs G x);
       in
         if not (Pgraph.defined G x) then first_use_test env at S ([], NONE, K true, K true)
         else
           first_use_test env at S
            (map (head_of (#tye st)) (maps (typed_lows G) (x :: below G x)),
             if null (typed_ups G x) then NONE else SOME (head_set x),
-            room visits true x, room visits false x)
+            room visits true x, fn h => room visits false x h andalso direct h)
       end
   | swept_first_use_heads _ _ _ _ _ = raise Fail "swept_first_use_heads";
 
 (*the same, st swept for this test alone*)
 fun first_use_heads env at st X = swept_first_use_heads env (sweep env st) at st X;
 
-(*the variance of an argument place of variance v in a place of variance at*)
-fun inside at v =
-  (case (at, v) of
-    (COVARIANT, COVARIANT) => COVARIANT
-  | (COVARIANT, CONTRAVARIANT) => CONTRAVARIANT
-  | (CONTRAVARIANT, COVARIANT) => CONTRAVARIANT
-  | (CONTRAVARIANT, CONTRAVARIANT) => COVARIANT
-  | _ => INVARIANT);
-
-(*the parameters a step of C0's trial touched, from the states st0 before and st after it: those at
-  the top of a remaining constraint that the step added, those at the other end of a remaining
-  constraint at whose top the step gave a parameter a type with a head, and those its merges kept.
-  The reference version: the constraints compared as values*)
-fun reference_touched (env: env) (st0: state) (st: state) =
-  let
-    val (tye0, tye) = (#tye st0, #tye st);
-    val _ = count_reads (#counts env) #1 (length (#cs st0) + length (#cs st));
-    fun top T =
-      (case Type_Infer.deref tye T of
-        P as TVar (xi, _) => if Type_Infer.is_param xi then [P] else []
-      | _ => []);
-    fun headed T = (case Type_Infer.deref tye T of Type _ => true | _ => false);
-    (*the step gave the parameter at the top of T a type with a head*)
-    fun typed_top T =
-      (case Type_Infer.deref tye0 T of
-        TVar (xi, _) => Vartab.defined tye xi andalso headed T
-      | _ => false);
-    val old = fold (fn c => Origtab.cons_list (#origin c, c)) (#cs st0) Origtab.empty;
-    fun from (c as {lhs, rhs, origin}: cstr) =
-      if member (op =) (Origtab.lookup_list old origin) c then
-        (if typed_top lhs then top rhs else []) @ (if typed_top rhs then top lhs else [])
-      else top lhs @ top rhs;
-    val merged =
-      Vartab.fold (fn (xi, _) =>
-        if Vartab.defined tye0 xi orelse headed (TVar (xi, [])) then I
-        else append (top (TVar (xi, [])))) tye [];
-  in Types.list_set (Types.make_set (maps from (#cs st) @ merged)) end;
-
-(*after a head assignment of C0's trial and its forced steps, from st0 to st1: every parameter
-  it touched that has a typed bound still has a head that passes conditions 1 to 3.  The state after
-  it, with what the tests read; NONE: not taken*)
-fun keeps_heads (ops: 'st ops) st0 st1 =
-  let
-    fun test P (SOME st) =
-          let val ({passes, candidates, ...}, st') = #first_use_heads ops COVARIANT st P in
-            (case candidates of
-              SOME hs => if exists passes hs then SOME st' else NONE
-            | NONE => SOME st')
-          end
-      | test _ NONE = NONE;
-  in fold test (#touched ops st0 st1) (SOME st1) end;
+(*f on st, then the forced steps; a clash: NONE, but the guard (6) ends the inference*)
+fun forced_after (ops: 'st ops) f st =
+  SOME (#forced ops (f st)) handle CLASH (code, msg) => if code = 6 then clash code msg else NONE;
 
 (*step C: the first-use type F imposed on the type T of an entry from the outside in, on the trial
-  tr at a fixpoint; at: the variance of the place, the top being covariant.  NONE: not taken.
-  heads: the parameters that got heads*)
+  tr at a fixpoint; at: the variance of the place, the top being covariant.  A head is tested by
+  the bounds alone (conditions 1 to 3; where a typed term flows in, it must be the extremal head
+  that passes them), and taken by its own forced steps on the trial.  A parameter of F states no
+  type: nothing is imposed for it.  NONE: not taken.  heads: the parameters that got heads*)
 fun impose (env: env) (ops: 'st ops) at (T, F) (tr, heads) =
-  let
-    (*the forced steps after f; a clash: not taken, but the guard (6) ends the inference*)
-    fun steps f st =
-      SOME (#forced ops (f st))
-        handle CLASH (code, msg) => if code = 6 then clash code msg else NONE;
-    fun unified (T', F') = Option.map (rpair heads) (steps (#unify ops (T', F')) tr);
-    (*F' a fixed type variable, as F4*)
-    fun fixed (T', F') =
-      if T' = F' then SOME (tr, heads)
-      else if Type_Infer.is_paramT T' then unified (T', F')
-      else NONE;
-  in
-    (case apply2 (Type_Infer.deref (#tye (#core ops tr))) (T, F) of
-      (T', F' as TVar (yi, _)) =>
-        if Type_Infer.is_param yi then unified (T', F') else fixed (T', F')
-    | (X as TVar (xi, _), Type (h, _)) =>
-        if not (Type_Infer.is_param xi) then NONE
-        else
-          let
-            val ({passes, among, ...}, tr1) = #first_use_heads ops at tr X;
-            (*h's forced steps once: for its fit trial and for the trial to go on*)
-            val assigned_h = once (fn () => steps (#assign ops X h) tr1);
-            fun assigned g = if g = h then assigned_h () else steps (#assign ops X g) tr1;
-            fun fits g = (count (#trials (#counts env)) 1; is_some (assigned g));
-            fun extreme (upward, hs) =
-              extremal env (if upward then le_head env else le_head env o swap)
-                (fn (g, _) => passes g andalso fits g) (map (rpair ()) hs) = [h];
-          in
-            if passes h andalso (case among of SOME hs => extreme hs | NONE => true) then
-              (case Option.mapPartial (keeps_heads ops tr1) (assigned h) of
-                SOME tr2 => impose env ops at (T, F) (tr2, xi :: heads)
-              | NONE => NONE)
-            else NONE
-          end
-    | (Type (a, Ts), Type (b, Fs)) =>
-        if a <> b then NONE
-        else
-          fold (fn (v, TF) => Option.mapPartial (impose env ops (inside at v) TF))
-            (variances env a (length Ts) ~~ (Ts ~~ Fs)) (SOME (tr, heads))
-    | TF => fixed TF)
-  end;
+  (case apply2 (Type_Infer.deref (#tye (#core ops tr))) (T, F) of
+    (X as TVar (xi, _), Type (h, _)) =>
+      if not (Type_Infer.is_param xi) then NONE
+      else
+        let
+          val ({passes, among}, tr1) = #first_use_heads ops at tr X;
+          val extremal_ok =
+            (case among of
+              NONE => true
+            | SOME (upward, hs) =>
+                extremal (#heads (#counts env)) (if upward then le_head env else le_head env o swap)
+                  (fn (g, ()) => passes g) (map (rpair ()) hs) = [h]);
+        in
+          if passes h andalso extremal_ok then
+            (case forced_after ops (#assign ops X h) tr1 of
+              SOME tr2 => impose env ops at (T, F) (tr2, xi :: heads)
+            | NONE => NONE)
+          else NONE
+        end
+  | (Type (a, Ts), Type (b, Fs)) =>
+      if a <> b then NONE
+      else
+        fold (fn (v, TF) => Option.mapPartial (impose env ops (inside at v) TF))
+          (variances env a (length Ts) ~~ (Ts ~~ Fs)) (SOME (tr, heads))
+  | (T', F') =>
+      if T' = F' orelse Type_Infer.is_paramT F' then SOME (tr, heads)
+      else if Type_Infer.is_paramT T' then
+        (*F' a fixed type variable, as F4*)
+        Option.map (rpair heads) (forced_after ops (#unify ops (T', F')) tr)
+      else NONE);
 
 (*C0 at a fixpoint at which the examinations applied no answer, while the table has entries: step
   A takes those that wait on no node; step B runs the pass; step C imposes their first-use types one
@@ -1510,12 +2077,12 @@ fun first_uses (env: env) (ops: 'st ops) chosen st =
         if null free then (false, chosen, st)
         else
           let
-            val (points, ordered) = first_use_reading env (first_use_batch core batch) free;
+            val (items, ordered) = first_use_reading env start (first_use_batch core batch) free;
             fun run not_taken [] st' = (false, chosen, #map_first_use_idx ops (keep not_taken) st')
               | run not_taken Ts st' =
                   let
                     val (entries, idx) =
-                      first_use_types env start not_taken points Ts (#core ops st');
+                      first_use_types env start not_taken items Ts (#core ops st');
                     val st1 = #map_first_use_idx ops (apsnd (K idx)) st';
                     fun trial [] acc = (NONE, acc)
                       | trial ((T, F) :: rest) acc =
@@ -1548,7 +2115,6 @@ fun reference_ops (env: env) : (state * (unit -> sweep)) ops =
     {core = #1, view = #1,
      first_use_heads = fn at => fn (sst as (st, sw)) => fn X =>
        (swept_first_use_heads env (sw ()) at st X, sst),
-     touched = fn (st0, _) => fn (st1, _) => reference_touched env st0 st1,
      assign = fn X => fn h => lift (assign_head env X h), unify = lift o unify_eq env,
      map_first_use_idx = lift o map_first_use_idx, forced = lift (forced env)}
   end;
@@ -1659,9 +2225,15 @@ type maintained =
   upper: Vartab.set,
   counters: (int * int * int) Vartab.table,  (*for C1, C2, C3*)
   head_sets: string list Vartab.table,  (*none: every head*)
+  above_lows: string list Vartab.table,  (*the heads above every direct typed lower bound, in the
+    order of heads_above; none: every head.  Not propagated; it only shrinks, since such a bound
+    leaves only when its parameter is assigned*)
   vars: Vartab.set,  (*the variables' parameters*)
   marks: Vartab.set,  (*the parameters of waiting parts*)
   ready: Vartab.set * Vartab.set * Vartab.set,
+  ready_first: Vartab.set * Vartab.set * Vartab.set,  (*of each ready set, the parameters for which
+    one of the heads that condition 1 leaves has type arguments (7.6 "the steps"); C1 reads
+    above_lows, C2 and C3 the head set*)
   occ0: Inttab.set Vartab.table,  (*the occurrence indices at the last application*)
   oocc0: Inttab.set Vartab.table,
   nocc: Nodetab.set Vartab.table,  (*an unassigned parameter: the undecided nodes whose index types
@@ -2273,8 +2845,9 @@ fun start (env: env) vars (st: state) : fstate =
     val data =
      {held = Inttab.empty, succs = Vartab.empty, preds = Vartab.empty,
       lower = Vartab.empty, upper = Vartab.empty, counters = Vartab.empty,
-      head_sets = Vartab.empty, vars = vars, marks = Vartab.empty,
-      ready = (Vartab.empty, Vartab.empty, Vartab.empty), occ0 = Vartab.empty,
+      head_sets = Vartab.empty, above_lows = Vartab.empty, vars = vars, marks = Vartab.empty,
+      ready = (Vartab.empty, Vartab.empty, Vartab.empty),
+      ready_first = (Vartab.empty, Vartab.empty, Vartab.empty), occ0 = Vartab.empty,
       oocc0 = Vartab.empty, nocc = Vartab.empty, touched_nodes = Nodetab.empty,
       summaries = {above = Vartab.empty, below = Vartab.empty, lows = Vartab.empty}};
   in
@@ -2292,13 +2865,14 @@ fun drop_log fst = edit fst (fn m => #log m := []);
   examination (emptied by it) and C0's summaries (kept by its tests)*)
 fun map_touched_summaries (f, g) ({fields, data}: fstate) : fstate =
   let
-    val {held, succs, preds, lower, upper, counters, head_sets, vars, marks, ready, occ0, oocc0,
-      nocc, touched_nodes, summaries} = data;
+    val {held, succs, preds, lower, upper, counters, head_sets, above_lows, vars, marks, ready,
+      ready_first, occ0, oocc0, nocc, touched_nodes, summaries} = data;
   in
     {fields = fields,
      data =
       {held = held, succs = succs, preds = preds, lower = lower, upper = upper,
-       counters = counters, head_sets = head_sets, vars = vars, marks = marks, ready = ready,
+       counters = counters, head_sets = head_sets, above_lows = above_lows, vars = vars,
+       marks = marks, ready = ready, ready_first = ready_first,
        occ0 = occ0, oocc0 = oocc0, nocc = nocc, touched_nodes = f touched_nodes,
        summaries = g summaries}}
   end;
@@ -2309,8 +2883,9 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
     val tye = #tye core;
     val {updates, heads, touched, waiting_steps, index_updates, node_looks, ...} = #counts env;
     val {held = held0, succs = succs0, preds = preds0, lower = lower0, upper = upper0,
-      counters = counters0, head_sets = head_sets0, vars = vars0, marks = marks0,
-      ready = (r1_0, r2_0, r3_0), occ0, oocc0, nocc = nocc0, summaries = summaries0, ...} = data;
+      counters = counters0, head_sets = head_sets0, above_lows = above_lows0, vars = vars0,
+      marks = marks0, ready = (r1_0, r2_0, r3_0), ready_first = (f1_0, f2_0, f3_0), occ0, oocc0,
+      nocc = nocc0, summaries = summaries0, ...} = data;
     (*the writes, and the constraints and obligations they touch*)
     val removed = fold (fn Removed (id, c) => Inttab.update (id, c) | _ => I) log Inttab.empty;
     val resolved =
@@ -2367,14 +2942,20 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
     val upper = Unsynchronized.ref upper0;
     val counters = Unsynchronized.ref counters0;
     val head_sets = Unsynchronized.ref head_sets0;
+    val above_lows = Unsynchronized.ref above_lows0;
     val vars = Unsynchronized.ref vars0;
     val marks = Unsynchronized.ref marks0;
     val r1 = Unsynchronized.ref r1_0;
     val r2 = Unsynchronized.ref r2_0;
     val r3 = Unsynchronized.ref r3_0;
-    (*the parameters whose ready sets are to be judged again*)
+    val f1 = Unsynchronized.ref f1_0;
+    val f2 = Unsynchronized.ref f2_0;
+    val f3 = Unsynchronized.ref f3_0;
+    (*the parameters whose ready sets are to be judged again: after an update (touch, which counts
+      it) or after their above_lows shrank*)
     val dirty = Unsynchronized.ref Vartab.empty;
-    fun touch x = (dirty := Vartab.insert_set x (! dirty); count updates 1);
+    fun judge_again x = dirty := Vartab.insert_set x (! dirty);
+    fun touch x = (judge_again x; count updates 1);
     (*for C0's summaries, while some are kept: the parameters from which those above (down: below
       them) and those below (up: above them) are dropped, and those whose head sets changed*)
     val tracked =
@@ -2422,10 +3003,22 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
           in
             if old = SOME new then ()
             else
-              (head_sets := Vartab.update (x, new) (! head_sets); count updates 1;
+              (head_sets := Vartab.update (x, new) (! head_sets); touch x;
                note pairs_changed x;
                List.app (fn id => restrict (lower_end id) (SOME new)) (ends preds x))
           end;
+    (*a direct typed lower bound with head a enters at y*)
+    fun restrict_lows y a =
+      let
+        val old = Vartab.lookup (! above_lows) y;
+        val new =
+          (case old of
+            NONE => heads_above env a
+          | SOME hs => filter (fn h => le_head env (a, h)) hs);
+      in
+        if old = SOME new then ()
+        else (above_lows := Vartab.update (y, new) (! above_lows); judge_again y)
+      end;
     fun c2_change x delta =
       let
         val had = c2_property x;
@@ -2456,7 +3049,7 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
            if has lower x then set_lower y else ();
            if has upper y then set_upper x else ();
            restrict x (Vartab.lookup (! head_sets) y))
-      | (Type _, TVar (y, _)) => (note up_from y; set_lower y)
+      | (Type (a, _), TVar (y, _)) => (note up_from y; set_lower y; restrict_lows y a)
       | (TVar (x, _), Type (a, _)) => (set_upper x; restrict x (SOME (heads_below env a)))
       | _ => raise Fail "Coercion_Inference: a constraint without a parameter at a fixpoint");
     (*a held constraint leaves; a typed lower bound that leaves needs no note for the summaries:
@@ -2509,16 +3102,18 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
     fun cstr_params ({lhs, rhs, ...}: cstr) = map #1 (params_of env tye [lhs, rhs]);
     fun present tab gone id =
       (case Inttab.lookup tab id of SOME x => x | NONE => the (Inttab.lookup gone id));
-    val touched_params =
-      Vartab.empty
+    (*the touched parameters, by one traversal of what the log touched*)
+    val (_, touched_params) =
+      (Vartab.empty, Vartab.empty)
       |> Inttab.fold (fn (id, ()) =>
-          fold Vartab.insert_set (cstr_params (present cstrs removed id))) touched_cs
+          let val c: cstr = present cstrs removed id
+          in add_params env tye [#lhs c, #rhs c] end) touched_cs
       |> Inttab.fold (fn (id, ()) =>
-          fold Vartab.insert_set (roots_of (present obls resolved id))) changed_os
-      |> fold (fn xi => fold (Vartab.insert_set o #1) (params_of env tye [TVar (xi, [])]))
-          assigned
-      |> fold (fn i => fold Vartab.insert_set (node_params env tye (the (node_at i)))) added_nodes
-      |> fold (fold Vartab.insert_set o index_params o #2) closed_nodes;
+          let val ob: obligation = present obls resolved id
+          in add_params env tye [#dom ob, #ran ob] end) changed_os
+      |> add_params env tye (map (fn xi => TVar (xi, [])) assigned)
+      |> fold (fn i => add_params env tye (index_types (the (node_at i)))) added_nodes
+      |> fold (add_params env tye o #2) closed_nodes;
     val swept = Unsynchronized.ref Vartab.empty;
     fun sweep p =
       if Vartab.defined (! swept) p then ()
@@ -2569,12 +3164,17 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
     fun judge x =
       let
         fun put r b = r := (if b then Vartab.insert_set x else Vartab.remove_set x) (! r);
+        fun first tab = any_takes_arguments env (the (Vartab.lookup (! tab) x));
         val (c1, c2, c3) = counter x;
         val free = not (Vartab.defined tye x) andalso not (has marks x);
+        val ready1 = free andalso has lower x andalso c1 = 0;
+        val ready2 = free andalso has upper x andalso c2 = 0 andalso has vars x;
+        val ready3 = free andalso has upper x andalso c3 = 0;
+        val first23 = (ready2 orelse ready3) andalso first head_sets;
       in
-        put r1 (free andalso has lower x andalso c1 = 0);
-        put r2 (free andalso has upper x andalso c2 = 0 andalso has vars x);
-        put r3 (free andalso has upper x andalso c3 = 0)
+        put r1 ready1; put f1 (ready1 andalso first above_lows);
+        put r2 ready2; put f2 (ready2 andalso first23);
+        put r3 ready3; put f3 (ready3 andalso first23)
       end;
     val _ = List.app judge assigned;
     val _ = Vartab.fold (fn (x, ()) => fn () => judge x) (! dirty) ();
@@ -2616,8 +3216,9 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
     {fields = #fields (drop_log fst),
      data =
       {held = ! held, succs = ! succs, preds = ! preds, lower = ! lower, upper = ! upper,
-       counters = ! counters, head_sets = ! head_sets, vars = ! vars, marks = ! marks,
-       ready = (! r1, ! r2, ! r3), occ0 = occ, oocc0 = oocc, nocc = ! nocc,
+       counters = ! counters, head_sets = ! head_sets, above_lows = ! above_lows, vars = ! vars,
+       marks = ! marks, ready = (! r1, ! r2, ! r3), ready_first = (! f1, ! f2, ! f3),
+       occ0 = occ, oocc0 = oocc, nocc = ! nocc,
        touched_nodes = touched_nodes, summaries = summaries}}
   end;
 
@@ -2668,8 +3269,10 @@ fun check_maintained (env: env) ({fields, data}: fstate) =
   let
     val st = reference_view fields;
     val tye = #tye st;
-    val {lower, upper, counters, head_sets, vars, marks, ready = (r1, r2, r3), ...} = data;
-    val {G, waiting, is_var, has_low, has_up, selects, head_set, ...} = sweep (uncounted env) st;
+    val {lower, upper, counters, head_sets, above_lows, vars, marks, ready = (r1, r2, r3),
+      ready_first = (f1, f2, f3), ...} = data;
+    val {G, waiting, is_var, has_low, has_up, selects, head_set, condition1, ...} =
+      sweep (uncounted env) st;
     val keys = Pgraph.keys G;
     fun has_c2 x = exists is_var (Pgraph.all_preds G [x]);
     (*each constraint counted, parallel ones separately*)
@@ -2693,7 +3296,24 @@ fun check_maintained (env: env) ({fields, data}: fstate) =
       distinct (op =)
         (keys @ unassigned (Vartab.keys (waiting ()) @ Vartab.keys marks @ Vartab.keys lower @
           Vartab.keys upper @ Vartab.keys counters @ Vartab.keys r1 @ Vartab.keys r2 @
-          Vartab.keys r3));
+          Vartab.keys r3 @ Vartab.keys f1 @ Vartab.keys f2 @ Vartab.keys f3));
+    fun show_heads NONE = "every head"
+      | show_heads (SOME hs) = commas_quote hs;
+    (*the parameters recorded in the ready set of step n; after a smaller head set, C2 and C3 may
+      record fewer*)
+    fun check_first n f x =
+      let
+        val (maintained, swept) =
+          (Vartab.defined f x,
+           in_G x andalso selects n x andalso any_takes_arguments env (condition1 n x));
+      in
+        if maintained = swept orelse
+          n > 1 andalso not maintained andalso is_some (! (#smaller_head_set (#counts env)))
+        then ()
+        else
+          differ ("record in the ready set of C" ^ string_of_int n) x (bool maintained)
+            (bool swept)
+      end;
     fun check_param x =
       (compare "waiting mark" bool x (Vartab.defined marks x, Vartab.defined (waiting ()) x);
        compare "lower flag" bool x (Vartab.defined lower x, in_G x andalso has_low x);
@@ -2723,7 +3343,13 @@ fun check_maintained (env: env) ({fields, data}: fstate) =
                        show hs ^ " of " ^ Term.string_of_vname x ^ ", swept " ^ show swept)
                  end)
          end
-       else ());
+       else ();
+       (*in C1's ready set, the typed lower bounds are the direct ones (7.6)*)
+       if Vartab.defined r1 x then
+         compare "heads above every direct typed lower bound" show_heads x
+           (Vartab.lookup above_lows x, SOME (condition1 1 x))
+       else ();
+       check_first 1 f1 x; check_first 2 f2 x; check_first 3 f3 x);
     (*the index of the nodes: each undecided node at the parameters of its index types*)
     val swept_nocc =
       Nodetab.fold_rev (fn (i, node as (_, Open _)) =>
@@ -2804,22 +3430,12 @@ fun leaves_room (env: env) upward h (S, hs) =
 
 fun fast_selection (env: env) ({fields, data}: fstate) : selection option =
   let
-    val {core, cstrs, occ, sorts, ...} = fields;
-    val tye = #tye core;
-    val {succs, preds, head_sets, ready = (r1, r2, r3), ...} = data;
+    val {sorts, ...} = fields;
+    val {succs, preds, head_sets, above_lows, ready = (r1, r2, r3), ready_first = (f1, f2, f3),
+      ...} = data;
     val {region_visits, heads, sweep_reads, ...} = #counts env;
     fun sort_of x = the_default [] (Vartab.lookup sorts x);
     fun param x = TVar (x, sort_of x);
-    fun head_set x = Vartab.lookup head_sets x;
-    (*the typed lower bounds of a parameter that C1 selects are its direct ones (7.6)*)
-    fun lows x =
-      rev (Inttab.fold (fn (id, ()) =>
-        (case Inttab.lookup cstrs id of
-          SOME {lhs, rhs, ...} =>
-            (case (Type_Infer.deref tye lhs, Type_Infer.deref tye rhs) of
-              (Type _, TVar (y, _)) => if y = x then cons lhs else I
-            | _ => I)
-        | NONE => I)) (occurrences occ x) []);
     (*an error reads the bounds and the parts from a sweep*)
     val swept = Lazy.lazy (fn () =>
       let
@@ -2827,7 +3443,9 @@ fun fast_selection (env: env) ({fields, data}: fstate) : selection option =
         val _ = count sweep_reads (length (#cs st));
       in (bounds_graph st, parts_graph env st) end);
 
-    fun selection step set =
+    (*7.6 "the steps": the parameters recorded in the ready set when there are any, else all of
+      it*)
+    fun selection step set first =
       let
         val upward = step = 1;
         (*condition 3, once per round over the union of the regions: the (sort, head set) pairs
@@ -2840,28 +3458,27 @@ fun fast_selection (env: env) ({fields, data}: fstate) : selection option =
                 (the_list o room_pair fields data upward) (fn () => count region_visits 1) x
                 (! memo);
           in memo := tab; ps end;
+        (*the typed lower bounds of a parameter that C1 selects are its direct ones (7.6)*)
         fun candidates x =
           let
-            val hs =
-              if upward then
-                heads_above_every env (map (head_of tye) (lows x))
-              else the (head_set x);
+            val hs = the (Vartab.lookup (if upward then above_lows else head_sets) x);
             val _ = count heads (length hs);
             fun fits h =
               admits env h (sort_of x) andalso forall (leaves_room env upward h) (pairs x);
           in (hs, fits) end;
       in
         SOME
-         {step = step, selected = Vartab.keys set, param = param, candidates = candidates,
+         {step = step, selected = Vartab.keys (if Vartab.is_empty first then set else first),
+          param = param, candidates = candidates,
           bounds = fn x =>
             let val (G, _) = Lazy.force swept
             in if upward then typed_lows G x else typed_ups G x end,
           part = fn x => part_of (#2 (Lazy.force swept)) x}
       end;
   in
-    if not (Vartab.is_empty r1) then selection 1 r1
-    else if not (Vartab.is_empty r2) then selection 2 r2
-    else if not (Vartab.is_empty r3) then selection 3 r3
+    if not (Vartab.is_empty r1) then selection 1 r1 f1
+    else if not (Vartab.is_empty r2) then selection 2 r2 f2
+    else if not (Vartab.is_empty r3) then selection 3 r3 f3
     else NONE
   end;
 
@@ -2914,61 +3531,41 @@ fun fast_first_use_heads (env: env) at (fst: fstate) (TVar (x, S)) =
           summarize above_x (the_list o room_pair fields data false) visit x (#above sums);
         val ups = if Vartab.defined upper x then SOME (the (Vartab.lookup head_sets x)) else NONE;
         fun room upward pairs h = forall (leaves_room env upward h) pairs;
+        (*the positions x stands at directly, as swept_first_use_heads*)
+        val direct = above_x x;
+        fun position h p =
+          let
+            val lows_p = direct_lows fields p;
+            val S' = the_default [] (Vartab.lookup (#sorts fields) p);
+            val _ = visit ();
+          in
+            exists (fn g =>
+                above_every env lows_p g andalso admits env g S' andalso
+                  (case Vartab.lookup head_sets p of SOME hs => member (op =) hs g | NONE => true))
+              (heads_above env h)
+          end;
       in
-        (first_use_test env at S (lows, ups, room true pairs_below, room false pairs_above),
+        (first_use_test env at S
+          (lows, ups, room true pairs_below,
+           fn h => room false pairs_above h andalso forall (position h) direct),
          map_touched_summaries
           (I, K {above = sums_above, below = sums_below, lows = sums_lows}) fst')
       end
   | fast_first_use_heads _ _ _ _ = raise Fail "fast_first_use_heads";
 
-(*the parameters a step of C0's trial touched (reference_touched), from the log of the step: the
-  writes of st1 that st0 does not have*)
-fun fast_touched ({fields = st0, ...}: fstate) ({fields = st1, ...}: fstate) =
-  let
-    val tye0 = #tye (#core st0);
-    val {core = {tye, ...}, cstrs, log, ...} = st1;
-    fun writes ws =
-      if pointer_eq (ws, #log st0) then []
-      else (case ws of w :: ws' => w :: writes ws' | [] => []);
-    fun top T =
-      (case Type_Infer.deref tye T of
-        P as TVar (xi, _) => if Type_Infer.is_param xi then [P] else []
-      | _ => []);
-    fun at_top xi T = (case Type_Infer.deref tye0 T of TVar (yi, _) => yi = xi | _ => false);
-    fun added id =
-      (case Inttab.lookup cstrs id of
-        SOME {lhs, rhs, ...} => top lhs @ top rhs
-      | NONE => []);
-    fun assigned xi =
-      (case Type_Infer.deref tye (TVar (xi, [])) of
-        Type _ =>
-          Inttab.fold (fn (id, ()) =>
-            (case Inttab.lookup cstrs id of
-              SOME {lhs, rhs, ...} =>
-                append (if at_top xi lhs then top rhs else []) #>
-                append (if at_top xi rhs then top lhs else [])
-            | NONE => I)) (occurrences (#occ st0) xi) []
-      | T => top T);
-  in
-    Types.list_set (Types.make_set
-      (maps (fn Added id => added id | Assigned xi => assigned xi | _ => []) (writes log)))
-  end;
-
 (*T14 (b): C0's test from the maintained data against the one by a sweep, computed without
   counting, on every head it is asked about.  Only a smaller head set that check_maintained noted at
   a fixpoint of the solver (after which no reading exists) excuses a difference: other heads to
-  choose among or as candidates, or a head that fails*)
+  choose among, or a head that fails*)
 fun check_first_use_heads (env: env) at (fst: fstate) (X as TVar (x, _)) =
       let
-        val ({passes, among, candidates}, fst') = fast_first_use_heads env at fst X;
-        val {passes = passes', among = among', candidates = candidates'} =
+        val ({passes, among}, fst') = fast_first_use_heads env at fst X;
+        val {passes = passes', among = among'} =
           first_use_heads (uncounted env) at (reference_view (#fields fst')) X;
         val smaller = is_some (! (#smaller_head_set (#counts env)));
         fun failure what maintained swept =
           check_failure ("C0's test of " ^ Term.string_of_vname x ^ ", " ^ what ^ ": maintained " ^
             maintained ^ ", swept " ^ swept);
-        fun show_heads NONE = "none"
-          | show_heads (SOME hs) = commas_quote hs;
         fun show NONE = "none"
           | show (SOME (upward, hs)) =
               (if upward then "the least of " else "the greatest of ") ^ commas_quote hs;
@@ -2976,33 +3573,13 @@ fun check_first_use_heads (env: env) at (fst: fstate) (X as TVar (x, _)) =
         val _ =
           if sorted among = sorted among' orelse smaller then ()
           else failure "the heads among which it takes one" (show among) (show among');
-        val _ =
-          if Option.map sort_strings candidates = Option.map sort_strings candidates' orelse smaller
-          then ()
-          else failure "the candidates" (show_heads candidates) (show_heads candidates');
         fun checked h =
           let val (p, p') = (passes h, passes' h) in
             if p = p' orelse (smaller andalso not p) then p
             else failure ("the head " ^ quote h) (Bool.toString p) (Bool.toString p')
           end;
-      in ({passes = checked, among = among, candidates = candidates}, fst') end
+      in ({passes = checked, among = among}, fst') end
   | check_first_use_heads _ _ _ _ = raise Fail "check_first_use_heads";
-
-(*T14 (b): the parameters a step of C0's trial touched, from the log against those from the
-  constraints compared as values*)
-fun check_touched (env: env) st0 st1 =
-  let
-    val (Ps, Ps') =
-      (fast_touched st0 st1,
-       reference_touched (uncounted env) (reference_view (#fields st0))
-        (reference_view (#fields st1)));
-    fun names Ps = commas (sort_strings (map (Term.string_of_vname o #1 o dest_TVar) Ps));
-  in
-    if names Ps = names Ps' then Ps
-    else
-      check_failure ("the parameters a step of C0's trial touched: maintained " ^ names Ps ^
-        ", swept " ^ names Ps')
-  end;
 
 
 (* the solver *)
@@ -3020,12 +3597,6 @@ fun fast_ops (env: env) : fstate ops =
        "rounds_by_sweep" => (first_use_heads env at (reference_view (#fields fst)) X, fst)
      | "against_sweep" => check_first_use_heads env at fst X
      | _ => fast_first_use_heads env at fst X),
-   touched = fn st0 => fn st1 =>
-     (case #check env of
-       "rounds_by_sweep" =>
-         reference_touched env (reference_view (#fields st0)) (reference_view (#fields st1))
-     | "against_sweep" => check_touched env st0 st1
-     | _ => fast_touched st0 st1),
    assign = fn X => fn h => fn fst =>
      edit fst (fn m => on_core env m [X] (assign_head env X h)),
    unify = fn (T, U) => fn fst => edit fst (fn m => on_core env m [T, U] (unify env m (T, U))),
@@ -3329,32 +3900,37 @@ fun generate_by (env: env) detect number at_free coerce bs parent =
       u itself only; inside u the node's own permission holds, as in E(C) (11.4)*)
     and operand bs coerce of_node parent (t, t', T) u st1 =
       let
-        (*a pattern admits no coercion, as an argument forbidden by coercion_args (7.3)*)
-        val coerce' =
-          if member pointer_eq (#patterns env) u then false
-          else Deferred_Node.update_coerce_arg (#ctxt env) coerce t;
-        val (u', U, st2) = gen bs (if of_node then coerce else coerce') parent u st1;
+        (*a pattern admits no coercion at its own place, as an argument forbidden by
+          coercion_args; inside it, the general permission with first_use on, none with it off
+          (7.3, plan 3.27 D2)*)
+        val pattern = member pointer_eq (#patterns env) u;
+        val general = Deferred_Node.update_coerce_arg (#ctxt env) coerce t;
+        val coerce' = not pattern andalso general;
+        val inside =
+          if of_node then coerce
+          else if pattern andalso Config.get (#ctxt env) first_use then general
+          else coerce';
+        val (u', U, st2) = gen bs inside parent u st1;
         val (d, st3) = fresh_walk [] st2;
         val (r, st4) = fresh_walk [] st3;
         val (t'', st5) =
-          if not (#fun_edges env) then (t', equate env (T, d --> r) st4)
-          else
-            (case Type_Infer.deref (#tye st4) T of
-              Type ("fun", _) => (t', equate env (T, d --> r) st4)
-            | TVar (xi, _) =>
-                if Type_Infer.is_param xi then
-                  (*the obligation waits; its insertion point is kept for F7*)
-                  let val i = #markers st4 in
-                    (Free (marker_name i, T --> d --> r) $ t',
-                      st4 |> map_obls (cons {opT = T, dom = d, ran = r, marker = i})
-                      |> map_markers (Integer.add 1))
-                  end
-                else (t', equate env (T, d --> r) st4)
-            | Type (a, _) =>
-                if le_head env (a, "fun")
-                then insertion_point (T, d --> r) t' st4
-                else clash 1 (K "operator not of function type")
-            | _ => (t', equate env (T, d --> r) st4));
+          (case (Type_Infer.deref (#tye st4) T, #fun_edges env) of
+            (*d and r are assigned T's argument and result types, which stay the roots*)
+            (Type ("fun", _), _) => (t', equate env (d --> r, T) st4)
+          | (TVar (xi, _), true) =>
+              if Type_Infer.is_param xi then
+                (*the obligation waits; its insertion point is kept for F7*)
+                let val i = #markers st4 in
+                  (Free (marker_name i, T --> d --> r) $ t',
+                    st4 |> map_obls (cons {opT = T, dom = d, ran = r, marker = i})
+                    |> map_markers (Integer.add 1))
+                end
+              else (t', equate env (T, d --> r) st4)
+          | (Type (a, _), true) =>
+              if le_head env (a, "fun")
+              then insertion_point (T, d --> r) t' st4
+              else clash 1 (K "operator not of function type")
+          | _ => (t', equate env (T, d --> r) st4));
         val (u'', st6) = expect coerce' (U, d) u' st5;
       in ((t'' $ u'', r, st6), (u', U, d)) end
 
@@ -3819,6 +4395,7 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
             touched, waiting_steps, obligation_steps, type_nodes, sweep_reads, pass_reads,
             budget, examinations, node_looks, final_rounds, copies, first_use_passes,
             first_use_reads, first_use_tested, first_use_taken, first_use_visits, operator_rounds,
+            pass_created, pass_stopped, pass_events, pass_entries, pass_types, pass_marked_heads,
             ...} = #counts env;
           val generated = Unsynchronized.ref 0;
           val first_use_on = Config.get ctxt first_use;
@@ -3828,6 +4405,18 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
                ("insertion points read by first-use passes", ! first_use_reads),
                ("first-use types tested", ! first_use_tested),
                ("first-use types taken", ! first_use_taken)]
+            else [];
+          (*the work of the passes beside their unifications and forced steps*)
+          fun pass_counts () =
+            if first_use_on then
+              [("parameters created by first-use passes", ! pass_created),
+               ("points at which a first-use pass reached the limit on created parameters",
+                 ! pass_stopped),
+               ("applications entered or left by first-use passes", ! pass_events),
+               ("table entries examined by first-use passes", ! pass_entries),
+               ("type nodes read by first-use passes", ! pass_types),
+               ("parameters marked as giving no type that have a head after a first-use pass",
+                 ! pass_marked_heads)]
             else [];
           fun counts created =
             report (fn () =>
@@ -3841,8 +4430,9 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
                 [("solves", 1 + ! copies), ("final rounds", ! final_rounds),
                  ("examinations", ! examinations)]
                else []),
-              [("subtype constraints generated", ! generated), ("rounds", ! rounds),
-               ("rounds among the operators' types", ! operator_rounds),
+              [("subtype constraints generated", ! generated)] @
+              the_list (Option.map (pair "parameters created") created) @
+              [("rounds", ! rounds), ("rounds among the operators' types", ! operator_rounds),
                ("fit trials", ! trials), ("constraint steps", ! steps),
                ("constraint steps in trials", ! trial_steps),
                ("updates of the occurrence index", ! index_updates),
@@ -3860,7 +4450,7 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
                ("type nodes normalized", ! type_nodes),
                ("constraints and parameters read by a sweep of G", ! sweep_reads),
                ("constraints read by passes of the forced steps", ! pass_reads)] @
-              first_use_counts () @
+              first_use_counts () @ pass_counts () @
               (if first_use_on then [("parameters visited for C0's tests", ! first_use_visits)]
                else []) @
               (if with_nodes then
@@ -3900,14 +4490,15 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
               val point = Unsynchronized.ref (at (0, Vartab.empty: chosen, st));
               fun incremental () = solve_fast env (nodes_of fast_nodes) (#1 (! point));
               val left = Unsynchronized.ref (Config.get ctxt takeover);
-              (*an estimate, not a bound, of what C0 at a fixpoint reads by sweeps: four reads of
-                the constraints for each entry of its table, waiting ones included (the sweep of
-                the state it tests, which the tests on that state share; a pass of forced after
-                its step; the two reads of reference_touched).  The budget bounds what C0's
-                sweeps really read*)
+              (*an estimate, not a bound, of what C0 at a fixpoint reads by sweeps: three reads of
+                the constraints for each entry of its table, waiting ones included, as for an
+                entry of one step (the sweep of the state it tests, which the tests on that state
+                share; two passes of forced after its step, one that makes the forced steps and
+                one that finds none).  An entry reads more for each further step; F is not known
+                at the fixpoint.  C0 that reads more stops at the budget all the same*)
               fun c0_reads ((_, _, st): int * chosen * state) =
                 (case #first_use st of
-                  SOME {table, ...} => 4 * length table * length (#cs st)
+                  SOME {table, ...} => 3 * length table * length (#cs st)
                 | NONE => 0);
               (*the incremental solver goes on from a fixpoint whose C0 would exceed the budget*)
               fun fixpoint p =
