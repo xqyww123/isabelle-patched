@@ -103,8 +103,13 @@ val locale_fixes =
     >> (single o Scan.triple1) ||
   Parse.params) >> flat;
 
-val structure_marks =
-  Parse.and_list1 (Parse.term -- Scan.option (Parse.$$$ "::" |-- Parse.!!! Parse.typ));
+val structure_mark = Parse.term -- Scan.option (Parse.$$$ "::" |-- Parse.!!! Parse.typ);
+val structure_marks = Parse.and_list1 structure_mark;
+
+(*"(is ?X)" after a structure of a statement: one schematic variable*)
+val is_var =
+  Parse.$$$ "(" |-- Parse.!!! (Parse.$$$ "is" |-- Parse.term_var --| Parse.$$$ ")") :|-- (fn x =>
+    (case Lexicon.read_variable x of SOME xi => Scan.succeed xi | NONE => Scan.fail));
 
 val locale_insts =
   Scan.optional
@@ -124,7 +129,8 @@ val loc_element =
     >> Element.Defines ||
   Parse.$$$ "notes" |-- Parse.!!! (Parse.and_list1 (opt_thm_name "=" -- Parse.thms1))
     >> (curry Element.Notes "") ||
-  Parse.$$$ "structure" |-- Parse.!!! structure_marks >> Element.Structures;
+  Parse.$$$ "structure" |-- Parse.!!! (Parse.and_list1 (structure_mark -- Scan.option is_var))
+    >> Element.Structures;
 
 fun plus1_unless test scan =
   scan ::: Scan.repeat (Parse.$$$ "+" |-- Scan.unless test (Parse.!!! scan));

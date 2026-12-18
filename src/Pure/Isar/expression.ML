@@ -206,8 +206,8 @@ fun inst_morphism params ((prfx, mandatory), insts') ctxt =
 
 (*a parsed structure element holds the whole mark of each structure*)
 fun parse_elem _ _ prep_structure ctxt (Structures marks) =
-      Structures (marks |> map (fn m =>
-        (prep_structure (Proof_Context.set_mode Proof_Context.mode_schematic ctxt) m, NONE)))
+      Structures (marks |> map (fn (m, x) =>
+        ((prep_structure (Proof_Context.set_mode Proof_Context.mode_schematic ctxt) m, NONE), x)))
   | parse_elem prep_typ prep_term _ ctxt elem =
       Element.map_ctxt
        {binding = I,
@@ -261,7 +261,7 @@ fun extract_elem (Fixes fixes) = map (#2 #> the_list #> map mk_type) fixes
   | extract_elem (Defines defs) = map (fn (_, (t, ps)) => [mk_propp (t, ps)]) defs
   | extract_elem (Notes _) = []
   | extract_elem (Lazy_Notes _) = []
-  | extract_elem (Structures marks) = map (fn (t, _) => [mk_term t]) marks;
+  | extract_elem (Structures marks) = map (fn ((t, _), _) => [mk_term t]) marks;
 
 fun restore_elem (Fixes fixes, css) =
       (fixes ~~ css) |> map (fn ((x, _, mx), cs) =>
@@ -276,7 +276,7 @@ fun restore_elem (Fixes fixes, css) =
   | restore_elem (elem as Notes _, _) = elem
   | restore_elem (elem as Lazy_Notes _, _) = elem
   | restore_elem (Structures marks, css) =
-      (marks ~~ css) |> map (fn ((_, T), [c]) => (dest_term c, T)) |> Structures;
+      (marks ~~ css) |> map (fn (((_, T), x), [c]) => ((dest_term c, T), x)) |> Structures;
 
 (*the patterns are read with the marks that govern the whole statement*)
 fun prep marks (_, pats) (ctxt, t :: ts) =
@@ -335,8 +335,14 @@ fun declare_elem prep_var (Fixes fixes) ctxt =
 
 fun elem_terms (Assumes asms) = maps (map #1 o #2) asms
   | elem_terms (Defines defs) = map (#1 o #2) defs
-  | elem_terms (Structures marks) = map #1 marks
+  | elem_terms (Structures marks) = map (#1 o #1) marks
   | elem_terms _ = [];
+
+(*the variable of each parsed structure with "(is ?X)", with the structure under its mark*)
+fun structure_vars (Structures marks) =
+      marks |> map_filter (fn ((mark, _), x) =>
+        Option.map (fn xi => (xi, #2 (Term.dest_comb mark))) x)
+  | structure_vars _ = [];
 
 
 (** Finish locale elements **)
@@ -374,6 +380,7 @@ fun closeup _ _ false elem = elem
         | Defines defs => Defines (defs |> map (fn ((name, atts), (t, ps)) =>
             let val ((c, _), t') = Local_Defs.cert_def ctxt (K []) (close_frees t)
             in ((Thm.def_binding_optional (Binding.name c) name, atts), (t', no_binds ps)) end))
+        | Structures marks => let val _ = no_binds (map_filter #2 marks) in Constrains [] end
         | e => e)
       end;
 
@@ -381,7 +388,7 @@ in
 
 fun finish_elem _ parms _ (Fixes fixes) = Fixes (finish_fixes parms fixes)
   | finish_elem _ _ _ (Constrains _) = Constrains []
-  | finish_elem _ _ _ (Structures _) = Constrains []
+  | finish_elem ctxts parms do_close (elem as Structures _) = closeup ctxts parms do_close elem
   | finish_elem ctxts parms do_close (Assumes asms) = closeup ctxts parms do_close (Assumes asms)
   | finish_elem ctxts parms do_close (Defines defs) = closeup ctxts parms do_close (Defines defs)
   | finish_elem _ _ _ (elem as Notes _) = elem
@@ -441,38 +448,44 @@ fun prep_full_context_statement
        val eqnss' = eqnss @ [attrss ~~ Variable.export_terms ctxt' ctxt eqns'];
       in (i + 1, insts', eqnss', ctxt'') end;
 
-    (*the marks of a piece hold for the type names of the pieces after it*)
-    fun prep_piece (raw_elem, var_mark) ctxt =
+    (*the marks of a piece hold for the type names of the pieces after it.  structs: each
+      variable of "(is ?X)" so far with its latest structure as parsed, which the variable
+      stands for in the parsed terms after it*)
+    fun prep_piece (raw_elem, var_mark) (ctxt, structs) =
       let
         val ctxt' = ctxt
           |> Context_Position.set_visible false
           |> declare_elem prep_var_elem raw_elem
           |> Context_Position.restore_visible ctxt;
-        val elem' = parse_elem parse_typ parse_prop prep_structure ctxt' raw_elem;
+        val elem' = parse_elem parse_typ parse_prop prep_structure ctxt' raw_elem
+          |> not (null structs) ? Element.map_ctxt
+            {binding = I, typ = I, term = Term.subst_Vars structs, pattern = I, fact = I,
+              attrib = I};
         val elems' =
-          elem' :: map (fn var => Structures [(Proof_Context.structure_var_mark ctxt' var, NONE)])
-            (the_list var_mark);
+          elem' :: map (fn var =>
+            Structures [((Proof_Context.structure_var_mark ctxt' var, NONE), NONE)])
+              (the_list var_mark);
         val ctxt'' =
           Proof_Context.add_statement_marks (Proof_Context.parsed_marks (maps elem_terms elems'))
             ctxt';
-      in (elems', ctxt'') end;
+      in (elems', (ctxt'', fold (AList.update (op =)) (structure_vars elem') structs)) end;
 
     (*a fixes element is cut after each variable that gives a mark, asked in the context where
       that variable is declared; a structure element after each structure*)
-    fun prep_fixes acc [] ctxt = prep_piece (Fixes (rev acc), NONE) ctxt
-      | prep_fixes acc (var :: vars) ctxt =
+    fun prep_fixes acc [] st = prep_piece (Fixes (rev acc), NONE) st
+      | prep_fixes acc (var :: vars) (st as (ctxt, _)) =
           (case take_structure_var ctxt var of
-            (var', NONE) => prep_fixes (var' :: acc) vars ctxt
+            (var', NONE) => prep_fixes (var' :: acc) vars st
           | (var', SOME mark) =>
-              let val (elems, ctxt') = prep_piece (Fixes (rev (var' :: acc)), SOME mark) ctxt in
-                if null vars then (elems, ctxt')
-                else prep_fixes [] vars ctxt' |>> append elems
+              let val (elems, st') = prep_piece (Fixes (rev (var' :: acc)), SOME mark) st in
+                if null vars then (elems, st')
+                else prep_fixes [] vars st' |>> append elems
               end);
 
-    fun prep_elem (Fixes vars) ctxt = prep_fixes [] vars ctxt
-      | prep_elem (Structures marks) ctxt =
-          fold_map (fn m => prep_piece (Structures [m], NONE)) marks ctxt |>> flat
-      | prep_elem raw_elem ctxt = prep_piece (raw_elem, NONE) ctxt;
+    fun prep_elem (Fixes vars) st = prep_fixes [] vars st
+      | prep_elem (Structures marks) st =
+          fold_map (fn m => prep_piece (Structures [m], NONE)) marks st |>> flat
+      | prep_elem raw_elem st = prep_piece (raw_elem, NONE) st;
 
     (*the implicit parameters of the imported locales are stored declarations, not text*)
     val fors =
@@ -481,8 +494,12 @@ fun prep_full_context_statement
     val ctxt2 = ctxt1 |> Proof_Context.add_fixes fors |> snd;
     val (_, insts', eqnss', ctxt3) = fold prep_insts_cumulative raw_insts (0, [], [], ctxt2);
 
-    fun prep_stmt elems ctxt =
-      check_autofix insts' [] elems (prepare_stmt parse_prop prep_obtains ctxt raw_stmt) ctxt;
+    (*the propositions of the conclusion with the structures for their "?X", not the patterns*)
+    fun prep_stmt elems (ctxt, structs) =
+      check_autofix insts' [] elems
+        (prepare_stmt parse_prop prep_obtains ctxt raw_stmt
+          |> (map o apsnd o map o apfst) (Term.subst_Vars structs))
+        ctxt;
 
     val _ =
       if fixed_frees then ()
@@ -492,8 +509,7 @@ fun prep_full_context_statement
         | frees => error ("Illegal free variables in expression: " ^
             commas_quote (map (Syntax.string_of_term ctxt3 o Free) (rev frees))));
 
-    val ((insts, _, elems', concl, marks), ctxt4) = ctxt3
-      |> init_body
+    val ((insts, _, elems', concl, marks), ctxt4) = (init_body ctxt3, [])
       |> fold_map prep_elem raw_elems
       |-> (prep_stmt o flat);
 
