@@ -2082,13 +2082,20 @@ fun target_result To_Eq _ th = Eq (th, plain)
       Steps ({member = n, lhs = cL, rhs = cR,
         thm = (case opt_f of NONE => th | SOME f => implies_elim_fit (f (cL, cR)) th)}, plain);
 
+(*a rule at the types of a match; cached by id and instT*)
+type typed_rule =
+ {instT: typ TVars.table,
+  rthm: thm,                                    (*incremented above maxidx, at instT*)
+  sides: cterm * cterm,                         (*the two sides of rthm's conclusion*)
+  premises: premise list,                       (*the rule's, each with its #new as in rthm*)
+  unread: (int * (indexname * typ)) list};      (*the arguments the rule does not read, each
+                                                  with its left-side variable in rthm*)
+
 (*the chosen rule at a node*)
 type taken =
  {rule: ext_cong,
-  kappa: term,                                  (*its conclusion relation, instantiated*)
-  rthm: thm,                                    (*incremented above maxidx, cached by id*)
-  sides: cterm * cterm,                         (*the two sides of rthm's conclusion*)
-  inst: ctyp TVars.table * cterm Vars.table,    (*from Thm.match and the position match*)
+  typed: typed_rule,
+  insts: cterm Vars.table,                      (*from Thm.match and the position match*)
   conds: thm list,                              (*proved, in the order of #conds*)
   prels: rel list,                              (*of its premises, in the order of #premises*)
   target: target};
@@ -2156,6 +2163,7 @@ type cache =
   no_paths: unit Termtab.table Unsynchronized.ref,       (*the engine's "no path", for the call*)
   rthms: (thm * (cterm * cterm) * bool) Inttab.table Unsynchronized.ref,
     (*incremented extended rules with the two sides of their conclusion, by id*)
+  typed_rules: typed_rule list Inttab.table Unsynchronized.ref,   (*by id*)
   specific: bool Intpairtab.table Unsynchronized.ref,    (*by the ids of two rules*)
   kept: kept Kept_Tab.table Unsynchronized.ref,
   sets: sets};
@@ -2165,6 +2173,7 @@ fun new_cache () : cache =
    members = Unsynchronized.ref empty_store, entails = Unsynchronized.ref empty_store,
    same = Unsynchronized.ref empty_store,
    no_paths = Unsynchronized.ref Termtab.empty, rthms = Unsynchronized.ref Inttab.empty,
+   typed_rules = Unsynchronized.ref Inttab.empty,
    specific = Unsynchronized.ref Intpairtab.empty, kept = Unsynchronized.ref Kept_Tab.empty,
    sets =
     {root = Unsynchronized.ref (Lazy.value Termtab.empty),
@@ -2177,14 +2186,15 @@ fun new_cache () : cache =
 (*the cache as it is now, and a function that puts it back (the debug comparison of choose)*)
 fun snapshot (cache: cache) =
   let
-    val {conditions, normal_forms, members, entails, same, no_paths, rthms, specific,
-      kept, sets = {root, props, next_prop, members = set_members, numbers, next_set, steps,
-      subsets, last}} = cache;
+    val {conditions, normal_forms, members, entails, same, no_paths, rthms, typed_rules,
+      specific, kept, sets = {root, props, next_prop, members = set_members, numbers, next_set,
+      steps, subsets, last}} = cache;
     fun keep r = let val x = ! r in fn () => r := x end;
     val restores =
       [keep conditions, keep normal_forms, keep members, keep entails, keep same,
-       keep no_paths, keep rthms, keep specific, keep kept, keep root, keep props, keep next_prop,
-       keep set_members, keep numbers, keep next_set, keep steps, keep subsets, keep last];
+       keep no_paths, keep rthms, keep typed_rules, keep specific, keep kept, keep root,
+       keep props, keep next_prop, keep set_members, keep numbers, keep next_set, keep steps,
+       keep subsets, keep last];
   in fn () => List.app (fn restore => restore ()) restores end;
 
 (*what a call has when its simpset has extended rules; eq_conv and root_step take the counters
@@ -3129,9 +3139,9 @@ fun rthm_of (run: run) ctxt (rule: ext_cong) =
 
 type candidate =
  {rule: ext_cong,
-  rthm: thm,
+  rthm: thm,                                    (*these two from rthm_of*)
   sides: cterm * cterm,
-  inst: ctyp TVars.table * cterm Vars.table,
+  inst: ctyp TVars.table * cterm Vars.table,    (*from Thm.match and the position match*)
   kappa: term};                                 (*its conclusion relation, instantiated*)
 
 (*the match of a rule's left side, and of its conclusion relation against the position's
@@ -3158,6 +3168,38 @@ fun match_rule (run: run) ctxt (rel: rel) t0 (rule: ext_cong) : candidate option
             | NONE => NONE)
           end)
   end handle Pattern.MATCH => NONE;
+
+(*the rule of c at the types of its match, certified anew: a ctyp of Thm.match carries the
+  sorts of its node*)
+fun typed_rule_of (run: run) ctxt
+    ({rule, rthm, sides = (l, r), inst = (cinstT, _), ...}: candidate) =
+  let
+    val typed_rules = #typed_rules (cache_of run);
+    val instT = TVars.map (K Thm.typ_of) cinstT;
+    fun at_instT (x: typed_rule) = TVars.dest (#instT x) = TVars.dest instT;
+  in
+    (case find_first at_instT (Inttab.lookup_list (! typed_rules) (#id rule)) of
+      SOME x => x
+    | NONE =>
+        let
+          val inc = #maxidx run + 1;
+          fun var v = apsnd (Term_Subst.instantiateT instT) (incr_var inc v);
+          val inst = (TVars.map (K (Thm.ctyp_of ctxt)) instT, Vars.empty);
+          val inst_cterm = Thm.instantiate_cterm inst;
+          val x =
+            {instT = instT, rthm = Thm.instantiate inst rthm,
+              sides = (inst_cterm l, inst_cterm r),
+              premises =
+                map (fn {arg, index, params, hyps, rel, new} =>
+                  {arg = arg, index = index, params = params, hyps = hyps, rel = rel,
+                    new = var new}) (#premises rule),
+              unread =
+                map_index I (snd (strip_comb (#lhs rule))) |> map_filter
+                  (fn (i, Var v) =>
+                      if member (op =) (#reads rule) i then NONE else SOME (i, var v)
+                    | _ => NONE)};
+        in typed_rules := Inttab.cons_list (#id rule, x) (! typed_rules); x end)
+  end;
 
 (*the first failure ends the list*)
 fun map_until _ [] = SOME []
@@ -3492,7 +3534,7 @@ fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken optio
         val rule = #rule x;
         val {prels, conds, ...} = the (Array.sub (exam_result, c));
       in
-        {rule = rule, kappa = #kappa x, rthm = #rthm x, sides = #sides x, inst = #inst x,
+        {rule = rule, typed = typed_rule_of run ctxt x, insts = #2 (#inst x),
           conds = conds, prels = prels, target = the (Array.sub (target, rel_of c))}
       end;
   in
@@ -4183,20 +4225,9 @@ fun strip_args n ct =
 
 (*the selection's instantiation of a, the left-side variable of every argument the rule does
   not read set to its value in cargs: whatever the selection put there (a placeholder) is
-  always replaced here; the key of a variable of the incremented rule; the increment*)
-fun unread_inst (run: run) (a: taken) cargs =
-  let
-    val rule = #rule a;
-    val (instT, insts0) = #inst a;
-    val inc = #maxidx run + 1;
-    val instT' = TVars.map (K Thm.typ_of) instT;
-    fun key (xi, T) = (xi, Term_Subst.instantiateT instT' T);
-    val lhs_args = snd (strip_comb (Logic.incr_indexes ([], inc) (#lhs rule)));
-    val unread =
-      map_filter I (map_index (fn (i, u) =>
-        if member (op =) (#reads rule) i then NONE
-        else (case u of Var v => SOME (i, key v) | _ => NONE)) lhs_args);
-  in (instT, fold (fn (i, v) => Vars.update (v, nth cargs i)) unread insts0, key, inc) end;
+  always replaced here*)
+fun unread_insts (a: taken) cargs =
+  fold (fn (i, v) => Vars.update (v, nth cargs i)) (#unread (#typed a)) (#insts a);
 
 (*the premise's \<And>-variables fixed at the argument v: the premise's body, the argument's body,
   the variables (each with the name its binder gets back: the argument's own, else the
@@ -4254,21 +4285,21 @@ fun abstracted (th, zs) v =
 
 
 (*the premises of the taken rule a with their relations*)
-fun premise_rels (a: taken) = #premises (#rule a) ~~ #prels a;
+fun premise_rels (a: taken) = #premises (#typed a) ~~ #prels a;
 
-(*the instance inst of the taken rule a at the term ct, each premise proved by proof (from the
+(*the instance insts of the taken rule a at the term ct, each premise proved by proof (from the
   premise, its relation and its instance), the conditions as proved at selection: the result at
   the position*)
-fun rule_instance (run: run) ctxt (a: taken) ct inst proof =
+fun rule_instance (run: run) ctxt (a: taken) ct insts proof =
   let
-    val rule = #rule a;
-    val (clhs, crhs) = #sides a;
+    val {rthm, sides = (clhs, crhs), ...} = #typed a;
+    val inst = (TVars.empty, insts);
     val th0 =
       Thm.instantiate_beta inst
-        (Thm.rename_boundvars (Thm.term_of clhs) (Thm.term_of ct) (#rthm a));
+        (Thm.rename_boundvars (Thm.term_of clhs) (Thm.term_of ct) rthm);
     val _ = cond_tracing ctxt (fn () => print_thm0 ctxt "Applying congruence rule:" th0);
     fun proof_at j =
-      (case find_index (fn c => c = j) (#conds rule) of
+      (case find_index (fn c => c = j) (#conds (#rule a)) of
         ~1 =>
           let
             val (p, r) =
@@ -4695,9 +4726,8 @@ and apply_one run rel entry (a: taken, report: report) spine ctxt ct start =
     val rule = #rule a;
     val (cf, cargs) = strip_args (length spine) ct;
     (*the arguments the rule does not read: their left-side variable at the current value*)
-    val (instT, insts1, key, inc) = unread_inst run a cargs;
+    val insts1 = unread_insts a cargs;
     val reads = reads_at rel entry;
-    fun newkey (p: premise) = key (incr_var inc (#new p));
     fun changed_args outs = map_filter (fn (i, (_, SOME _)) => SOME i | _ => NONE) outs;
     (*the term with the new values of the arguments walked so far*)
     fun current outs =
@@ -4727,7 +4757,7 @@ and apply_one run rel entry (a: taken, report: report) spine ctxt ct start =
     (*the premises not entered: their new values are their old ones*)
     fun rest ps insts outs =
       fold (fn p: premise => fn (insts', outs') =>
-          (Vars.update (newkey p, nth cargs (#arg p)) insts',
+          (Vars.update (#new p, nth cargs (#arg p)) insts',
             (#arg p, (nth spine (#arg p), NONE)) :: outs'))
         ps (insts, outs);
     (*the premises in the walk order: the new values, what each argument gives, the last
@@ -4739,13 +4769,14 @@ and apply_one run rel entry (a: taken, report: report) spine ctxt ct start =
             val i = #arg p;
             val v = nth cargs i;
             fun unchanged m =
-              process prs (Vars.update (newkey p, v) insts) ((i, (m, NONE)) :: outs) lc due;
+              process prs (Vars.update (#new p, v) insts) ((i, (m, NONE)) :: outs) lc due;
             fun prem () =
-              Thm.instantiate_beta_cterm (instT, insts) (Thm.cprem_of (#rthm a) (#index p + 1));
+              Thm.instantiate_beta_cterm (TVars.empty, insts)
+                (Thm.cprem_of (#rthm (#typed a)) (#index p + 1));
             val (res, lt, hyps, zs) = enter_premise run p r prem v (nth spine i) ctxt;
             fun changed value proof eq m =
               let
-                val insts' = Vars.update (newkey p, value) insts;
+                val insts' = Vars.update (#new p, value) insts;
                 val outs' = (i, (wrap zs m, SOME (proof, eq, value))) :: outs;
                 (*the application ends after this premise, then next starts*)
                 fun stop next =
@@ -4813,7 +4844,7 @@ and apply_one run rel entry (a: taken, report: report) spine ctxt ct start =
             plain)
         end
       else
-        rule_instance run ctxt a ct (instT, insts) (fn p => fn r => fn prem =>
+        rule_instance run ctxt a ct insts (fn p => fn r => fn prem =>
           (case out (#arg p) of
             SOME (_, SOME (pr, _, _)) => pr
           | _ => fill run p r prem (nth cargs (#arg p)) ctxt));
