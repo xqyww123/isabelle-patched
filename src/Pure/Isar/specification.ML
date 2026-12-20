@@ -157,14 +157,15 @@ fun prep_specs prep_var parse_prop prep_att raw_vars raw_specss ctxt =
   let
     val ((vars, xs), vars_ctxt) = prep_decls prep_var raw_vars ctxt;
 
+    (*a clause is closed in its own context: the types of its own variables count*)
     val propss0 =
       raw_specss |> map (fn ((_, raw_concl), raw_prems, raw_params) =>
         let val (ys, ctxt') = vars_ctxt |> fold_map prep_var raw_params |-> Proof_Context.add_fixes
-        in (ys, map (pair ctxt') (raw_concl :: raw_prems)) end);
+        in ((ys, ctxt'), map (pair ctxt') (raw_concl :: raw_prems)) end);
     val props =
       burrow (grouped 10 Par_List.map_independent (uncurry parse_prop)) (map #2 propss0)
       |> dummy_frees vars_ctxt xs
-      |> map2 (fn (ys, _) => fn concl :: prems => close_form vars_ctxt ys prems concl) propss0;
+      |> map2 (fn ((ys, ctxt'), _) => fn concl :: prems => close_form ctxt' ys prems concl) propss0;
 
     val specs = Syntax.check_props (Proof_Context.separate_statements vars_ctxt) props;
     val specs_ctxt = vars_ctxt |> fold Variable.declare_term specs;
