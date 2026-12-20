@@ -801,7 +801,7 @@ proof -
   then show ?thesis using filterlim_at_top by auto
 qed
 
-lemma ereal_truncation_top [tendsto_intros]:
+lemma ereal_truncation_top [rename_abs x, tendsto_intros]:
   fixes x::ereal
   shows "(\<lambda>xa::nat. min x xa) \<longlonglongrightarrow> x"
 proof (cases x)
@@ -820,7 +820,7 @@ next
   then show ?thesis by auto
 qed
 
-lemma ereal_truncation_real_top [tendsto_intros]:
+lemma ereal_truncation_real_top [rename_abs x, tendsto_intros]:
   fixes x::ereal
   assumes "x \<noteq> - \<infinity>"
   shows "(\<lambda>xa::nat. real_of_ereal(min x xa)) \<longlonglongrightarrow> x"
@@ -859,7 +859,7 @@ next
   then show ?thesis by auto
 qed
 
-lemma ereal_truncation_real_bottom [tendsto_intros]:
+lemma ereal_truncation_real_bottom [rename_abs x, tendsto_intros]:
   fixes x::ereal
   assumes "x \<noteq> \<infinity>"
   shows "(\<lambda>xa::nat. real_of_ereal(max x (- real xa))) \<longlonglongrightarrow> x"

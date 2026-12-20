@@ -149,7 +149,7 @@ lemma cos_eq_periodic_intro:
   shows "cos x = cos y"
   by (smt (verit, best) assms cos_eq_neg_periodic_intro cos_minus_pi cos_periodic_pi)
 
-lemma cos_eq_arccos_Ex:
+lemma cos_eq_arccos_Ex [rename_abs x]:
   "cos x = y \<longleftrightarrow> -1\<le>y \<and> y\<le>1 \<and> (\<exists>xa::int. x = arccos y + 2*real_of_int xa*pi \<or> x = - arccos y + 2*real_of_int xa*pi)" (is "?L=?R")
 proof
   assume ?R then show "cos x = y"

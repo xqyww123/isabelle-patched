@@ -426,7 +426,7 @@ lemma ccos_eq_minus1:
   using csin_eq_1 [of "z - of_real pi/2"]
   by (simp add: sin_diff algebra_simps equation_minus_iff)
 
-lemma sin_eq_1: "sin x = 1 \<longleftrightarrow> (\<exists>xa::int. x = (2 * real_of_int xa + 1 / 2) * pi)"
+lemma sin_eq_1 [rename_abs x]: "sin x = 1 \<longleftrightarrow> (\<exists>xa::int. x = (2 * real_of_int xa + 1 / 2) * pi)"
                 (is "_ = ?rhs")
 proof -
   have "sin x = 1 \<longleftrightarrow> sin (complex_of_real x) = 1"
@@ -438,7 +438,7 @@ proof -
   finally show ?thesis .
 qed
 
-lemma sin_eq_minus1: "sin x = -1 \<longleftrightarrow> (\<exists>xa::int. x = (2*real_of_int xa + 3/2) * pi)"  (is "_ = ?rhs")
+lemma sin_eq_minus1 [rename_abs x]: "sin x = -1 \<longleftrightarrow> (\<exists>xa::int. x = (2*real_of_int xa + 3/2) * pi)"  (is "_ = ?rhs")
 proof -
   have "sin x = -1 \<longleftrightarrow> sin (complex_of_real x) = -1"
     by (metis Re_complex_of_real of_real_def scaleR_minus1_left sin_of_real)
@@ -449,7 +449,7 @@ proof -
   finally show ?thesis .
 qed
 
-lemma cos_eq_minus1: "cos x = -1 \<longleftrightarrow> (\<exists>xa::int. x = (2*real_of_int xa + 1) * pi)"
+lemma cos_eq_minus1 [rename_abs x]: "cos x = -1 \<longleftrightarrow> (\<exists>xa::int. x = (2*real_of_int xa + 1) * pi)"
                       (is "_ = ?rhs")
 proof -
   have "cos x = -1 \<longleftrightarrow> cos (complex_of_real x) = -1"

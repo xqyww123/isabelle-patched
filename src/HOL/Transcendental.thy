@@ -4421,7 +4421,7 @@ proof -
   finally show ?thesis .
 qed
 
-lemma cos_zero_iff_int2:
+lemma cos_zero_iff_int2 [rename_abs x]:
   fixes x::real
   shows "cos x = 0 \<longleftrightarrow> (\<exists>xa::int. x = xa * pi +  pi/2)"
   using sin_zero_iff_int2[of "x-pi/2"] unfolding sin_cos_eq 
@@ -4590,7 +4590,7 @@ lemma cos_one_sin_zero:
 lemma sin_times_pi_eq_0: "sin (x * pi) = 0 \<longleftrightarrow> x \<in> \<int>"
   by (simp add: sin_zero_iff_int2) (metis Ints_cases Ints_of_int)
 
-lemma cos_one_2pi: "cos x = 1 \<longleftrightarrow> (\<exists>xa::nat. x = real xa * 2 * pi) \<or> (\<exists>xa::nat. x = - (real xa * 2 * pi))"
+lemma cos_one_2pi [rename_abs x x]: "cos x = 1 \<longleftrightarrow> (\<exists>xa::nat. x = real xa * 2 * pi) \<or> (\<exists>xa::nat. x = - (real xa * 2 * pi))"
   (is "?lhs = ?rhs")
 proof
   assume ?lhs
@@ -4624,7 +4624,7 @@ next
     by (metis cos_2npi cos_minus mult.assoc mult.left_commute)
 qed
 
-lemma cos_one_2pi_int: "cos x = 1 \<longleftrightarrow> (\<exists>xa::int. x = real_of_int xa * 2 * pi)" (is "?lhs = ?rhs")
+lemma cos_one_2pi_int [rename_abs x]: "cos x = 1 \<longleftrightarrow> (\<exists>xa::int. x = real_of_int xa * 2 * pi)" (is "?lhs = ?rhs")
 proof
   assume "cos x = 1"
   then show ?rhs
@@ -4738,7 +4738,7 @@ lemma cos_int_2pin [simp]: "cos ((2 * pi) * of_int n) = 1"
 lemma sin_int_2pin [simp]: "sin ((2 * pi) * of_int n) = 0"
   by (metis Ints_of_int sin_integer_2pi)
 
-lemma sin_cos_eq_iff: "sin y = sin x \<and> cos y = cos x \<longleftrightarrow> (\<exists>xa::int. y = x + 2 * pi * xa)" (is "?L=?R")
+lemma sin_cos_eq_iff [rename_abs x]: "sin y = sin x \<and> cos y = cos x \<longleftrightarrow> (\<exists>xa::int. y = x + 2 * pi * xa)" (is "?L=?R")
 proof
   assume ?L
   then have "cos (y-x) = 1"
@@ -5397,7 +5397,7 @@ lemma arctan_minus: "arctan (- x) = - arctan x"
 lemma cos_arctan_not_zero [simp]: "cos (arctan x) \<noteq> 0"
   by (intro less_imp_neq [symmetric] cos_gt_zero_pi arctan_lbound arctan_ubound)
 
-lemma tan_eq_arctan_Ex:
+lemma tan_eq_arctan_Ex [rename_abs x]:
   shows "tan x = y \<longleftrightarrow> (\<exists>xa::int. x = arctan y + xa*pi \<or> (x = pi/2 + xa*pi \<and> y=0))"
 proof
   assume lhs: "tan x = y"

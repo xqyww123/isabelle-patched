@@ -562,7 +562,7 @@ proof -
     by (simp add: measure_spmf_def integral_distr bind_spmf_def pmf_bind integral_restrict_space)
 qed
 
-lemma ennreal_spmf_bind: "ennreal (spmf (p \<bind> f) x) = \<integral>\<^sup>+ xa. spmf (f xa) x \<partial>measure_spmf p"
+lemma ennreal_spmf_bind [rename_abs x]: "ennreal (spmf (p \<bind> f) x) = \<integral>\<^sup>+ xa. spmf (f xa) x \<partial>measure_spmf p"
 proof -
   have "\<And>y. ennreal (spmf (case y of None \<Rightarrow> return_pmf None | Some x \<Rightarrow> f x) x) =
              ennreal (spmf (f (the y)) x) * indicator (range Some) y"
