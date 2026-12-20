@@ -148,6 +148,8 @@ sig
     Proof.context -> Proof.context
   val marks_refused: Proof.context -> bool
   val refuse_marks: Proof.context -> Proof.context
+  val statements_separate: Proof.context -> bool
+  val separate_statements: Proof.context -> Proof.context
   val implicit_structureN: string
   val implicit_structure_scopeN: string
   val implicit_structure_annotationN: string
@@ -1246,6 +1248,13 @@ structure Marks_Refused = Proof_Data (type T = bool fun init _ = false);
 
 val marks_refused = Marks_Refused.get;
 val refuse_marks = Marks_Refused.put true;
+
+(*a check in which each term is a statement of its own, as the clauses of a specification: a mark
+  that governs the whole statement governs only the term in which it is written*)
+structure Separate_Statements = Proof_Data (type T = bool fun init _ = false);
+
+val statements_separate = Separate_Statements.get;
+val separate_statements = Separate_Statements.put true;
 
 
 (* making marks *)

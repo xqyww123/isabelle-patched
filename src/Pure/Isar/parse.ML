@@ -106,6 +106,7 @@ sig
   val term: string parser
   val prop: string parser
   val literal_fact: string parser
+  val marked_prop: string parser
   val propp: (string * string list) parser
   val termp: (string * string list) parser
   val private: Position.T parser
@@ -418,9 +419,12 @@ val structure_mark =
   Scan.trace ($$$ "(" -- $$$ "structure" -- $$$ ")")
     >> (Position.range_position o Token.range_of o #2);
 
+val marked_prop =
+  prop -- Scan.option structure_mark >> (fn (p, mark) =>
+    fold Syntax.add_structure_mark (the_list mark) p);
+
 val propp =
-  (prop -- Scan.option structure_mark >> (fn (p, mark) =>
-    fold Syntax.add_structure_mark (the_list mark) p)) --
+  marked_prop --
   Scan.optional ($$$ "(" |-- !!! (is_props --| $$$ ")")) [];
 val termp = term -- Scan.optional ($$$ "(" |-- !!! (is_terms --| $$$ ")")) [];
 

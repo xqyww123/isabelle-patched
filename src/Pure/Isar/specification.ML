@@ -166,7 +166,7 @@ fun prep_specs prep_var parse_prop prep_att raw_vars raw_specss ctxt =
       |> dummy_frees vars_ctxt xs
       |> map2 (fn (ys, _) => fn concl :: prems => close_form vars_ctxt ys prems concl) propss0;
 
-    val specs = Syntax.check_props vars_ctxt props;
+    val specs = Syntax.check_props (Proof_Context.separate_statements vars_ctxt) props;
     val specs_ctxt = vars_ctxt |> fold Variable.declare_term specs;
 
     val ps = specs_ctxt |> fold_map Proof_Context.inferred_param xs |> fst;

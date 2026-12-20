@@ -60,8 +60,8 @@ val name_facts = Parse.and_list1 (opt_thm_name "=" -- Parse.thms1);
 (* structured specifications *)
 
 val if_assumes =
-  Scan.optional (Parse.$$$ "if" |-- Parse.!!! (Parse.and_list1 (Scan.repeat1 Parse.prop) >> flat))
-    [];
+  Scan.optional
+    (Parse.$$$ "if" |-- Parse.!!! (Parse.and_list1 (Scan.repeat1 Parse.marked_prop) >> flat)) [];
 
 val multi_specs =
   Parse.enum1 "|"
