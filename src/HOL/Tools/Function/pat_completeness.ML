@@ -83,6 +83,8 @@ fun close_leaf ctxt P params path thms =
       SOME thm => (thm, [])
     | NONE =>
         let
+          (*The path must still hold when the thesis is generalised.*)
+          val _ = exists (fn eq => Logic.occs (P, Thm.prop_of eq)) path andalso raise COMPLETENESS
           (*for every conclusion, so that it becomes the disjunction of the conditions*)
           val cover = Logic.list_implies (map Thm.prop_of thms, concl)
             |> (fn t => Logic.all_const HOLogic.boolT $
@@ -177,7 +179,9 @@ fun pat_completeness_tac ctxt = SUBGOAL (fn (subgoal, i) =>
   let
     val cert = Thm.cterm_of ctxt
     val (vs, subgf) = dest_all_all subgoal
-    val (cases, _ $ thesis) = Logic.strip_horn subgf
+    (*Use the same normal form for matching and certification, keeping case binders.*)
+    fun norm_case c = Logic.list_all (Term.strip_all_vars c, Envir.beta_eta_contract (Term.strip_all_body c))
+    val (cases, _ $ thesis) = Logic.strip_horn subgf |> apfst (map norm_case) ||> Envir.beta_eta_contract
     (*a case is "\<And>qs. prems \<Longrightarrow> P"; its qs are named apart from the variables of the goal*)
     val used = Name.build_context (Term.declare_free_names subgf)
     fun dest_case c =
