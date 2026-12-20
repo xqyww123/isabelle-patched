@@ -139,6 +139,9 @@ sig
   type mark =
     {term: term, pos: Position.T, proposition: bool, consts: Consts.T, type_space: Name_Space.T}
   val marks_of: Proof.context -> {block: mark list, outer: mark list, statement: mark list}
+  structure New_Marks: HOOKS
+    where type arg = Proof.context and type state = unit
+  val store_marks: (term * Position.T) list -> Proof.context -> Proof.context
   val add_marks: (term * Position.T) list -> Proof.context -> Proof.context
   val merge_marks: Proof.context -> Proof.context
   val add_statement_marks: {term: term, pos: Position.T, proposition: bool} list ->
@@ -1189,8 +1192,18 @@ structure Marks = Proof_Data
 
 val marks_of = Marks.get;
 
-fun add_marks marks ctxt = ctxt |> Marks.map (fn {block, outer, statement} =>
+(*a context in which marks have taken effect: after add_marks has stored some, or read_bracket has
+  put on a bracket.  The hooks only observe it, once for the bracket of a command and once for its
+  marks: a context for a reading on trial is made invisible before its marks are added, one for the
+  patterns of a statement gets them by store_marks*)
+structure New_Marks = Hooks(type arg = Proof.context type state = unit);
+
+fun new_marks ctxt = (New_Marks.invoke (Context.Proof ctxt) ctxt (); ctxt);
+
+fun store_marks marks ctxt = ctxt |> Marks.map (fn {block, outer, statement} =>
   {block = block @ stored_marks ctxt marks, outer = outer, statement = statement});
+
+fun add_marks marks = not (null marks) ? (store_marks marks #> new_marks);
 
 val merge_marks = Marks.map (fn {block, outer, statement} =>
   {block = [], outer = block @ outer, statement = statement});
@@ -1208,7 +1221,7 @@ fun prep_propp prep_props ctxt raw_args =
   let
     val (props, marks) = prep_props ctxt (maps (map fst) raw_args);
     val props_ctxt = fold Variable.declare_term props ctxt;
-    val pats_ctxt = props_ctxt |> add_marks marks |> set_mode mode_pattern;
+    val pats_ctxt = props_ctxt |> store_marks marks |> set_mode mode_pattern;
     val patss = maps (map (#1 o prep_props pats_ctxt o snd)) raw_args;
 
     val propps = unflat raw_args (props ~~ patss);
@@ -1336,15 +1349,20 @@ fun structure_var_mark ctxt (x, (T, pos)) =
   structure_mark pos (Type.constraint T (Free (the (Variable.lookup_fixed ctxt x), dummyT)));
 
 (*the marks that fix, assume, presume, obtain and define leave for the proof text after them:
-  of their variables, checked; then of their statement, without those on its parameters, which
-  do not exist after it*)
+  of their variables, checked, where the variables get the types of their marks, of which a part
+  may not be written; then of their statement, without those on its parameters, which do not exist
+  after it*)
 fun add_command_marks vars params marks ctxt =
   let
     val var_marks =
       if null vars then []
       else #2 (Syntax.check_terms_marks ctxt (map (structure_var_mark ctxt) vars));
     val stmt_marks = filter_out (Term.exists_subterm (member (op aconv) params) o #1) marks;
-  in add_marks (var_marks @ stmt_marks) ctxt end;
+  in
+    ctxt
+    |> fold (Variable.declare_term o #1) var_marks
+    |> add_marks (var_marks @ stmt_marks)
+  end;
 
 
 (* the bracket of a command *)
@@ -1363,7 +1381,7 @@ fun read_bracket raw_marks ctxt =
     fun read (raw_t, raw_T) marks =
       let val T = Option.map (Syntax.parse_typ (Bracket.put marks ctxt')) raw_T
       in marks @ stored_marks ctxt' [typed_structure_mark ctxt' (raw_t, T)] end;
-  in Bracket.put (fold read raw_marks []) ctxt' end;
+  in ctxt' |> Bracket.put (fold read raw_marks []) |> not (null raw_marks) ? new_marks end;
 
 val restore_bracket = Bracket.put o Bracket.get;
 

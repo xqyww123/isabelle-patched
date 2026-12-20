@@ -283,7 +283,7 @@ fun prep marks (_, pats) (ctxt, t :: ts) =
   let val ctxt' = Proof_Context.augment t ctxt
   in
     ((t, Syntax.check_props
-        (Proof_Context.set_mode Proof_Context.mode_pattern (Proof_Context.add_marks marks ctxt'))
+        (Proof_Context.set_mode Proof_Context.mode_pattern (Proof_Context.store_marks marks ctxt'))
         pats),
       (ctxt', ts))
   end;
