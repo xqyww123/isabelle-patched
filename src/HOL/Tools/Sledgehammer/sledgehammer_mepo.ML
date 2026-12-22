@@ -33,6 +33,7 @@ sig
      ridiculous_threshold : real}
 
   val trace : bool Config.T
+  val max_apart : int Config.T
   val pseudo_abs_name : string
   val default_relevance_fudge : relevance_fudge
 
@@ -43,14 +44,17 @@ sig
     {name : unit -> string,
      thm : thm lazy,
      prop : term,
-     stature : stature}
+     stature : stature,
+     apart : {theory : string, order : int} option}
   type trigger_input =
     {ctxt : Proof.context,
      hyp_ts : term list,
      concl_t : term,
      new_consts : string list,
      rel_consts : ptype list Symtab.table,
-     accepted : lazy_fact list}
+     accepted : lazy_fact list,
+     new_accepted : lazy_fact list,
+     facts : lazy_fact list}
   type trigger = trigger_input -> candidate list
   val add_trigger : string -> trigger -> Context.generic -> Context.generic
 
@@ -70,6 +74,7 @@ open Sledgehammer_Fact
 open Sledgehammer_Prover
 
 val trace = Attrib.setup_config_bool \<^binding>\<open>sledgehammer_mepo_trace\<close> (K false)
+val max_apart = Attrib.setup_config_int \<^binding>\<open>sledgehammer_mepo_max_apart\<close> (K 64)
 
 fun trace_msg ctxt msg = if Config.get ctxt trace then tracing (msg ()) else ()
 
@@ -382,13 +387,18 @@ fun fact_weight fudge stature const_tab rel_const_tab chained_const_tab
 
 (* Fact triggers generate candidate facts while MePo iterates. *)
 
-(* name: the Isar fact expression written into a proof, made when it is needed; thm: the fact
-   itself, forced when MePo accepts the candidate; prop: what scores the candidate. *)
+(* name: the Isar fact expression written into a proof, made when MePo returns the candidate; thm:
+   the fact itself, forced when MePo accepts the candidate; prop: what scores the candidate.
+   apart: NONE: MePo treats the candidate as a fact of the current theory. SOME: it keeps the
+   candidate apart, so that the choice of the other facts does not depend on it; theory: the base
+   name of the theory of which it scores as a fact; order: among candidates of equal weight, the
+   smaller comes first. *)
 type candidate =
   {name : unit -> string,
    thm : thm lazy,
    prop : term,
-   stature : stature}
+   stature : stature,
+   apart : {theory : string, order : int} option}
 
 type trigger_input =
   {ctxt : Proof.context,
@@ -396,7 +406,9 @@ type trigger_input =
    concl_t : term,
    new_consts : string list,
    rel_consts : ptype list Symtab.table,
-   accepted : lazy_fact list}
+   accepted : lazy_fact list,
+   new_accepted : lazy_fact list,
+   facts : lazy_fact list}
 
 type trigger = trigger_input -> candidate list
 
@@ -412,7 +424,8 @@ fun add_trigger name trigger = Triggers.map (Symtab.update (name, trigger))
 datatype origin = From_Pool | From_Trigger
 
 (* A generated candidate carries its own frequency table: the table of the pool plus the
-   candidate's own occurrences. *)
+   candidate's own occurrences or, for a candidate that is kept apart, those of all such candidates
+   that the triggers returned with it. *)
 datatype item =
   Pool_Fact of lazy_fact |
   Generated of candidate * int PType_Tab.table Symtab.table
@@ -425,6 +438,12 @@ fun stature_of_item (Pool_Fact ((_, stature), _)) = stature
 
 fun const_tab_of_item const_tab (Pool_Fact _) = const_tab
   | const_tab_of_item _ (Generated (_, const_tab)) = const_tab
+
+fun is_apart ((Generated ({apart = SOME _, ...}, _), _), _) = true
+  | is_apart _ = false
+
+fun apart_order ((Generated ({apart = SOME {order, ...}, ...}, _), _), _) = order
+  | apart_order _ = 0
 
 (* The theorem of a generated candidate is forced only here, when MePo accepts it. The text of its
    name is not evaluated: that it denotes this theorem is up to the trigger. *)
@@ -453,6 +472,41 @@ fun take_most_relevant ctxt max_facts remaining_max
        |> commas));
     (accepts, more_rejects @ rejects)
   end
+
+(* Of the candidates that are kept apart and reach the threshold of a round, those accepted, at most
+   max_accepts, and those that stay. Where the limits left other facts out, a candidate must reach
+   the weight of the last other fact accepted. *)
+fun take_apart ctxt max_accepts (accepts, rejects) candidates =
+  let
+    val (passed, rejects) =
+      if null accepts orelse null rejects then (candidates, [])
+      else List.partition (fn (_, w) => w >= snd (List.last accepts)) candidates
+    val taken = passed
+      |> sort (Real.compare o swap o apply2 snd ||| int_ord o apply2 apart_order)
+      |> take max_accepts
+  in
+    if null candidates then ()
+    else
+      trace_msg ctxt (fn () =>
+        "Kept apart and passed (" ^ string_of_int (length taken) ^ " of " ^
+        string_of_int (length candidates) ^ ")");
+    (taken, rejects)
+  end
+
+(* Of the first n accepted facts at most half, rounded up, are candidates that are kept apart, as
+   long as other facts follow: such a candidate, marked true, waits until no more of them than of
+   the other facts stand before it. surplus: how many more other facts stand there. *)
+fun spread_apart accepts =
+  let
+    fun spread _ waiting [] = waiting
+      | spread surplus waiting (rest as (fact, apart) :: rest') =
+        if surplus >= 0 andalso not (null waiting) then
+          hd waiting :: spread (surplus - 1) (tl waiting) rest
+        else if apart then
+          spread surplus (waiting @ [fact]) rest'
+        else
+          fact :: spread (surplus + 1) waiting rest'
+  in spread 0 [] accepts end
 
 fun if_empty_replace_with_scope thy facts sc tab =
   if Symtab.is_empty tab then
@@ -513,21 +567,26 @@ fun relevance_filter ctxt thres0 decay max_facts
     val triggers = Symtab.dest (Triggers.get (Context.Proof ctxt))
 
     (* Generated candidates are distinct up to renaming of schematic variables. *)
-    fun add_candidate (candidate as {prop, ...} : candidate) (items, seen) =
-      let val key = normalize_vars prop in
-        if Termtab.defined seen key then
-          (items, seen)
-        else
-          let
-            val t = theory_constify fudge thy_name prop
-            val item = Generated (candidate, count_consts_in_term thy t const_tab)
-          in
-            (the_list (pair_consts thy t item) @ items, Termtab.insert_set key seen)
-          end
-      end
+    fun distinct_candidates candidates seen =
+      ([], seen) |> fold (fn candidate as {prop, ...} : candidate => fn (candidates, seen) =>
+        let val key = normalize_vars prop in
+          if Termtab.defined seen key then (candidates, seen)
+          else (candidate :: candidates, Termtab.insert_set key seen)
+        end) candidates
+      |>> rev
 
-    (* The trigger state: the accepted facts, most recent first, and the candidates seen so far. *)
-    fun run_triggers new_consts rel_consts new_accepts (trigger_state as (accepted, seen)) =
+    fun constified ({prop, apart, ...} : candidate) =
+      theory_constify fudge (case apart of SOME {theory, ...} => theory | NONE => thy_name) prop
+
+    fun items_of const_tab_of candidates =
+      candidates |> map_filter (fn candidate =>
+        let val t = constified candidate
+        in pair_consts thy t (Generated (candidate, const_tab_of t)) end)
+
+    (* The trigger state: the accepted facts, most recent first, and the statements seen so far, of
+       the candidates that are kept apart and of the others. *)
+    fun run_triggers new_consts rel_consts new_accepts
+        (trigger_state as (accepted, (apart_seen, seen))) =
       if null triggers then
         ([], trigger_state)
       else
@@ -535,30 +594,57 @@ fun relevance_filter ctxt thres0 decay max_facts
           val accepted = fold (cons o fst) new_accepts accepted
           val input =
             {ctxt = ctxt, hyp_ts = hyp_ts, concl_t = concl_t, new_consts = new_consts (),
-             rel_consts = rel_consts, accepted = accepted}
-          val (items, seen) =
-            ([], seen) |> fold (fn (_, trigger) => fold add_candidate (trigger input)) triggers
+             rel_consts = rel_consts, accepted = accepted, new_accepted = map fst new_accepts,
+             facts = facts}
+          val (apart, others) =
+            maps (fn (_, trigger) => trigger input) triggers |> List.partition (is_some o #apart)
+          val (apart, apart_seen) = distinct_candidates apart apart_seen
+          val (others, seen) = distinct_candidates others seen
+          val apart_const_tab = fold (count_consts_in_term thy o constified) apart const_tab
         in
-          (rev items, (accepted, seen))
+          (items_of (K apart_const_tab) apart @
+             items_of (fn t => count_consts_in_term thy t const_tab) others,
+           (accepted, (apart_seen, seen)))
         end
 
-    fun iter j remaining_max thres rel_const_tab trigger_state hopeless hopeful =
+    (* remaining_apart: how many more candidates that are kept apart may be accepted. They take none
+       of remaining_max, and neither the threshold, the relevant constants nor the triggers see
+       that they are accepted. The result says of each fact whether it is such a candidate. *)
+    fun iter j remaining_max remaining_apart thres rel_const_tab trigger_state hopeless hopeful =
       let
         val hopeless =
           hopeless |> j = really_hopeless_get_kicked_out_iter ? filter_out (fn (_, w) => w < 0.001)
+        val hopeful = hopeful |> remaining_apart <= 0 ? filter_out is_apart
         fun relevant [] _ [] =
             (* Nothing has been added this iteration. *)
             if j = 0 andalso thres >= ridiculous_threshold then
               (* First iteration? Try again. *)
-              iter 0 max_facts (thres / threshold_divisor) rel_const_tab trigger_state hopeless
-                hopeful
+              iter 0 max_facts remaining_apart (thres / threshold_divisor) rel_const_tab
+                trigger_state hopeless hopeful
             else
               []
           | relevant candidates rejects [] =
+            if forall is_apart candidates then
+              (* Only candidates that are kept apart passed: the same round without them. *)
+              let val (accepts, _) = take_apart ctxt remaining_apart ([], []) candidates in
+                map (rpair true o accept_item o fst o fst) accepts @
+                iter j remaining_max (remaining_apart - length accepts) thres rel_const_tab
+                  trigger_state hopeless (rev (map (apsnd SOME) rejects))
+              end
+            else
             let
+              val (apart, others) = List.partition is_apart candidates
               val (accepts, more_rejects) =
-                take_most_relevant ctxt max_facts remaining_max fudge candidates
+                take_most_relevant ctxt max_facts remaining_max fudge others
+              val (apart_accepts, apart_rejects) =
+                take_apart ctxt remaining_apart (accepts, more_rejects) apart
+              val remaining_apart = remaining_apart - length apart_accepts
               val accepts' = map (accept_item o fst o fst) accepts
+              (* A candidate that is kept apart comes before another fact of equal weight. *)
+              val all_accepts' =
+                apart_accepts @ accepts
+                |> sort (Real.compare o swap o apply2 snd)
+                |> map (fn candidate => (accept_item (fst (fst candidate)), is_apart candidate))
               val sps = maps (snd o fst) accepts
               val rel_const_tab' =
                 rel_const_tab |> fold add_pconst_to_table sps
@@ -570,7 +656,7 @@ fun relevance_filter ctxt thres0 decay max_facts
                  |-> fold (fn (ax as (_, consts), old_weight) =>
                    if exists is_dirty consts then apfst (cons (ax, NONE))
                    else apsnd (cons (ax, old_weight)))
-                 |>> append (more_rejects
+                 |>> append (apart_rejects @ more_rejects
                              |> map (fn (ax as (_, consts), old_weight) =>
                                         (ax, if exists is_dirty consts then NONE
                                              else SOME old_weight)))
@@ -582,7 +668,7 @@ fun relevance_filter ctxt thres0 decay max_facts
                   |> Symtab.dest
                   |> subtract (eq_prod (op =) (eq_list ptype_eq)) (Symtab.dest rel_const_tab)
                   |> map string_of_hyper_pconst));
-              accepts' @
+              all_accepts' @
               (if remaining_max = 0 then
                  []
                else
@@ -592,8 +678,8 @@ fun relevance_filter ctxt thres0 decay max_facts
                    val (generated, trigger_state') =
                      run_triggers new_consts rel_const_tab' accepts' trigger_state
                  in
-                   iter (j + 1) remaining_max thres rel_const_tab' trigger_state' hopeless_rejects
-                     (generated @ hopeful_rejects)
+                   iter (j + 1) remaining_max remaining_apart thres rel_const_tab' trigger_state'
+                     hopeless_rejects (generated @ hopeful_rejects)
                  end)
             end
           | relevant candidates rejects
@@ -629,7 +715,7 @@ fun relevance_filter ctxt thres0 decay max_facts
       exists (uses_const s) (concl_t :: hyp_ts)
     fun add_set_const_thms accepts =
       exists (uses_const_anywhere accepts) set_consts ? append set_thms
-    fun insert_into_facts accepts [] = accepts
+    fun insert_into_facts accepts [] = take max_facts accepts
       | insert_into_facts accepts ths =
         let
           val add = facts |> filter (member Thm.eq_thm_prop ths o snd) |> map (rpair From_Pool)
@@ -647,12 +733,15 @@ fun relevance_filter ctxt thres0 decay max_facts
       |> add_set_const_thms accepts
       |> insert_into_facts accepts
     val (generated, trigger_state) =
-      run_triggers (fn () => Symtab.keys goal_const_tab) goal_const_tab [] ([], Termtab.empty)
+      run_triggers (fn () => Symtab.keys goal_const_tab) goal_const_tab []
+        ([], (Termtab.empty, Termtab.empty))
+    val remaining_apart = Int.min (Config.get ctxt max_apart, max_facts div 4)
   in
     generated @
       map_filter (fn fact as (_, th) =>
         pair_consts thy (theory_const_prop_of fudge th) (Pool_Fact fact)) facts
-    |> iter 0 max_facts thres0 goal_const_tab trigger_state []
+    |> iter 0 max_facts remaining_apart thres0 goal_const_tab trigger_state []
+    |> spread_apart
     |> insert_special_facts
     |> tap (fn accepts => trace_msg ctxt (fn () =>
       "Total relevant: " ^ string_of_int (length accepts)))
