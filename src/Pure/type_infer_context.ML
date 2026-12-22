@@ -13,6 +13,7 @@ sig
   val prepare_tables: Proof.context -> term list ->
     (int * term list) * {params: typ Vartab.table, vars: typ Vartab.table}
   exception NO_UNIFIER of (unit -> string) * typ Vartab.table
+  val occurs_check_message: string
   val unify: Proof.context -> (indexname * indexname -> bool) ->
     typ * typ -> typ Vartab.table * int -> typ Vartab.table * int
   val walk: Proof.context ->
@@ -21,6 +22,10 @@ sig
     term -> typ Vartab.table * int -> typ * (typ Vartab.table * int)
   val err_appl: Proof.context -> (unit -> string) -> typ Vartab.table -> (string * typ) list ->
     term -> typ -> term -> typ -> 'a
+  val prep_outputs: Proof.context -> typ Vartab.table ->
+    ((string * typ) list * term list * typ list) list -> (term list * typ list) list
+  val appl_errors: Proof.context -> typ Vartab.table ->
+    ((string * typ) list * (term * typ) * (term * typ)) list -> string list
   val infer_types: Proof.context -> term list -> term list
   val infer_types_finished: Proof.context -> term list -> term list
 end;
@@ -180,6 +185,8 @@ fun prepare_positions ctxt tms =
 (*the text of the failure is made only when it is shown*)
 exception NO_UNIFIER of (unit -> string) * typ Vartab.table;
 
+val occurs_check_message = "Occurs check!";
+
 (*assign_first (xi, yi): of two parameters, xi is the one assigned*)
 fun unify ctxt assign_first =
   let
@@ -218,7 +225,7 @@ fun unify ctxt assign_first =
     (* occurs check and assignment *)
 
     fun occurs_check tye xi (TVar (xi', _)) =
-          if xi = xi' then raise NO_UNIFIER (K "Occurs check!", tye)
+          if xi = xi' then raise NO_UNIFIER (K occurs_check_message, tye)
           else
             (case Vartab.lookup tye xi' of
               NONE => ()
@@ -287,23 +294,40 @@ fun walk ctxt conflict =
 
 (* errors *)
 
-fun prep_output ctxt tye bs ts Ts =
+(*terms ts and types Ts under binders bs, for each pack (bs, ts, Ts), with the parameters left
+  named once for all of them*)
+fun prep_outputs ctxt tye packs =
   let
-    val (Ts_bTs', ts') = Type_Infer.finish ctxt tye (Ts @ map snd bs, ts);
-    val (Ts', Ts'') = chop (length Ts) Ts_bTs';
-    fun prep t =
-      let val xs =
-        rev (Syntax_Trans.variant_bounds ctxt t (rev (map (Name.clean o fst) bs ~~ Ts'')))
-      in Term.subst_bounds (map Syntax_Trans.mark_bound_abs xs, t) end;
-  in (map prep ts', Ts') end;
+    val (Us, us) =
+      Type_Infer.finish ctxt tye (maps (fn (bs, _, Ts) => Ts @ map snd bs) packs, maps #2 packs);
+    fun prep [] _ _ = []
+      | prep ((bs, ts, Ts) :: packs') Us us =
+          let
+            val (Ts', Us') = chop (length Ts) Us;
+            val (bTs, Us'') = chop (length bs) Us';
+            val (ts', us') = chop (length ts) us;
+            fun bounds t =
+              let val xs =
+                rev (Syntax_Trans.variant_bounds ctxt t (rev (map (Name.clean o fst) bs ~~ bTs)))
+              in Term.subst_bounds (map Syntax_Trans.mark_bound_abs xs, t) end;
+          in (map bounds ts', Ts') :: prep packs' Us'' us' end;
+  in prep packs Us us end;
+
+(*the applications of t to u under the binders bs, with the types of t and u, as Type.appl_error
+  shows them*)
+fun appl_errors ctxt tye places =
+  prep_outputs ctxt tye (map (fn (bs, (t, T), (u, U)) => (bs, [t, u], [T, U])) places)
+  |> map (fn (ts, Ts) =>
+    (case (ts, Ts) of
+      ([t, u], [T, U]) => Type.appl_error ctxt t T u U
+    | _ => raise Fail "appl_errors"));
 
 fun unif_failed msg =
   "Type unification failed" ^ (if msg = "" then "" else ": " ^ msg) ^ "\n\n";
 
 (*the error at the application of t to u under the binders bs*)
 fun err_appl ctxt msg tye bs t T u U =
-  let val ([t', u'], [T', U']) = prep_output ctxt tye bs [t, u] [T, U]
-  in error (unif_failed (msg ()) ^ Type.appl_error ctxt t' T' u' U' ^ "\n") end;
+  error (unif_failed (msg ()) ^ the_single (appl_errors ctxt tye [(bs, (t, T), (u, U))]) ^ "\n");
 
 
 (* infer *)

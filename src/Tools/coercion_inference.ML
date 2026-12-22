@@ -388,6 +388,11 @@ fun typ_string ({ctxt, ...}: env) tye T =
     val show = Term.map_atyps (fn U => if Type_Infer.is_paramT U then dummyT else U);
   in quote (Syntax.string_of_typ ctxt (show (norm_typ tye T))) end;
 
+(*the head h applied to dummy types*)
+fun head_text ({ctxt, ...}: env) h =
+  quote (Syntax.string_of_typ ctxt
+    (Type (h, replicate (Sign.arity_number (Proof_Context.theory_of ctxt) h) dummyT)));
+
 
 (* the solver state *)
 
@@ -542,7 +547,7 @@ fun fresh_walk S (st: state) =
 (*a parameter the solver creates*)
 fun fresh (env: env) S (st: state) =
   if #created st >= #limit env () then
-    clash 6 (K "Coercion inference stopped: these constraints require types of unbounded depth")
+    clash 6 (K "Coercion inference stopped: the types needed here nest too deeply")
   else fresh_walk S (map_created (Integer.add 1) st);
 
 
@@ -623,6 +628,142 @@ fun write_markers build (Free (x, Type ("fun", [S, T])) $ u) =
 (*a marker that stays as it is*)
 fun keep_marker (m, S, T) = SOME (Free (marker_name m, S --> T));
 
+(*an insertion point or an obligation: its marker, lhs <: rhs, and the term it stands around*)
+fun dest_point (Free (x, Type ("fun", [S, T])) $ u) =
+      Option.map (fn m => ((m, S, T), u)) (dest_marker x)
+  | dest_point _ = NONE;
+
+(*the working batch as the first-use pass and the errors read it: its insertion points kept,
+  decided nodes written out, undecided ones as their heads applied to their arguments*)
+fun working_batch (st: state) =
+  Deferred_Node.write_batch_by true (#nodes st) (write_markers (SOME keep_marker)) (K false)
+    (K (curry Term.list_comb));
+
+
+(* the places of an error (12) *)
+
+(*an application of the working batch: the binders in scope, the operator and the operand, each
+  with its type*)
+type place = (string * typ) list * (term * typ) * (term * typ);
+
+(*the type of t under the binders bs, through the substitution*)
+fun type_under tye bs t =
+  (case t of
+    Const (_, T) => T
+  | Free (_, T) => T
+  | Var (_, T) => T
+  | Bound i => #2 (nth bs i)
+  | Abs (x, S, b) => S --> type_under tye ((x, S) :: bs) b
+  | f $ _ =>
+      (case Type_Infer.deref tye (type_under tye bs f) of
+        Type ("fun", [_, R]) => R
+      | _ => dummyT));
+
+(*the type of t without the point at its top, or at the bodies of the abstractions at its top*)
+fun own_type tye bs t =
+  (case t of
+    Abs (x, S, b) => S --> own_type tye ((x, S) :: bs) b
+  | _ => type_under tye bs (case dest_point t of SOME (_, u) => u | NONE => t));
+
+fun without_points t =
+  the_single (Deferred_Node.write_batch_by true Nodetab.empty (write_markers NONE) (K false)
+    (K (curry Term.list_comb)) [t]);
+
+(*the application at the insertion point or obligation m of the terms bts, each under its
+  binders; for a point around the body of an abstraction, the constraint around the abstraction.
+  The operator at the type it is used at, unless m is its own point; the operand at its own type*)
+fun find_place tye m bts : place option =
+  let
+    fun is_m t = (case dest_point t of SOME ((m', _, _), _) => m = m' | NONE => false);
+    fun place bs f u =
+      SOME (bs, (without_points f, (if is_m f then own_type else type_under) tye bs f),
+        (without_points u, own_type tye bs u));
+    fun find bs outer t =
+      (case t of
+        Abs (x, S, b) => if is_m b then outer else find ((x, S) :: bs) outer b
+      | f $ u =>
+          (case dest_point t of
+            SOME (_, v) => find bs outer v
+          | NONE =>
+              if is_m f orelse is_m u then place bs f u
+              else
+                let val outer' = if is_some (dest_constraint t) then place bs f u else outer
+                in (case find bs outer' f of NONE => find bs outer' u | found => found) end)
+      | _ => NONE);
+  in get_first (fn (bs, t) => find bs NONE t) bts end;
+
+(*the places as Isabelle shows an application with a type error; several, or one when bare,
+  without the line that names the error*)
+fun places_text bare ctxt tye places =
+  let
+    (*Type.appl_error without its first line and the blank line after it*)
+    val body = cat_lines o drop 2 o split_lines;
+  in
+    (case Type_Infer_Context.appl_errors ctxt tye places of
+      [] => ""
+    | [text] => "\n\n" ^ (if bare then body text else text)
+    | texts =>
+        (if bare then "" else "\n\nThese applications do not fit together:") ^
+          implode (map (prefix "\n\n" o body) texts))
+  end;
+
+(*the terms the places are found in: the working batch, then the decided nodes' applications as
+  generated, which alone keep the points of the nodes' own operands and unused arguments (11.4)*)
+fun place_terms (st: state) batch =
+  map (pair []) (working_batch st batch) @
+    Nodetab.fold_rev (fn (_, ({spine, binders, ...}, Done _)) =>
+        cons (binders, the_single (working_batch st [spine]))
+      | _ => I) (#nodes st) [];
+
+(*the places of the markers ms, in the order of the markers*)
+fun marker_places tye (st: state) ms =
+  (case #first_use st of
+    SOME {batch, ...} =>
+      let val bts = place_terms st batch
+      in map_filter (fn m => find_place tye m bts) (sort_distinct int_ord ms) end
+  | NONE => []);
+
+(*f, whose clash, other than the guard's, gets the places that places gives*)
+fun at_places (env: env) (st: state) places f =
+  f () handle CLASH (code, msg) =>
+    if code = 6 then clash code msg
+    else clash code (fn () => msg () ^ places_text false (#ctxt env) (#tye st) (places ()));
+
+(*f, whose clash gets the application at the marker m of st*)
+fun at_marker env st m = at_places env st (fn () => marker_places (#tye st) st [m]);
+
+(*the guard (6): the first insertion point or obligation, in the order of the markers, at which
+  the types of the batch, taken as equal, fail the occurs check, with the types reached there; st:
+  the generated state, whose substitution holds the equations of the text*)
+fun guard_text (env: env) (st: state) =
+  (case #first_use st of
+    SOME {batch, ...} =>
+      let
+        val ts = working_batch st batch;
+        fun points t =
+          (case dest_point t of
+            SOME ((m, S, T), u) => cons (m, (S, T)) #> points u
+          | NONE => (case t of f $ u => points f #> points u | Abs (_, _, b) => points b | _ => I));
+        fun try_point _ (SOME found, tye_idx) = (SOME found, tye_idx)
+          | try_point (m, TU) (NONE, tye_idx) =
+              (NONE, Type_Infer_Context.unify (#ctxt env) (K true) TU tye_idx)
+                handle Type_Infer_Context.NO_UNIFIER (msg, _) =>
+                  (if msg () = Type_Infer_Context.occurs_check_message
+                   then SOME (m, #1 tye_idx) else NONE, tye_idx);
+        val (found, _) =
+          fold try_point (sort (int_ord o apply2 #1) (fold points ts []))
+            (NONE, (#tye st, #idx st));
+      in
+        (case found of
+          SOME (m, tye) =>
+            places_text true (#ctxt env) tye (the_list (find_place tye m (map (pair []) ts)))
+        | NONE => "")
+      end
+  | NONE => "");
+
+fun no_coercion (env: env) tye (L, R) () =
+  "No coercion from " ^ typ_string env tye L ^ " to " ^ typ_string env tye R;
+
 
 (** forced steps (F1 to F7) **)
 
@@ -633,10 +774,8 @@ fun variances (env: env) a n =
 
 (*F1 to F5 on a constraint, with an equation solved by unify: NONE when no step applies, else the
   constraints that replace it*)
-fun forced_step (env: env) unify (c as {lhs, rhs, origin = (m, path)}: cstr) (st: state) =
+fun forced_step' (env: env) unify (c as {lhs, rhs, origin = (m, path)}: cstr) (st: state) =
   let
-    fun no_coercion tye L R () =
-      "no coercion from " ^ typ_string env tye L ^ " to " ^ typ_string env tye R;
     val tye = #tye st;
     val L = Type_Infer.deref tye lhs;
     val R = Type_Infer.deref tye rhs;
@@ -647,16 +786,35 @@ fun forced_step (env: env) unify (c as {lhs, rhs, origin = (m, path)}: cstr) (st
         (Type (a, As), Type (b, Bs)) =>
           if a = b then
             let
+              (*A = B at an invariant argument: a clash of different heads is the failing
+                requirement, with the note where they have a coercion and a has no map function*)
+              fun invariant (A, B) (st: state) =
+                unify (A, B) st handle CLASH (code, msg) =>
+                  let val tye = #tye st in
+                    (case apply2 (Type_Infer.deref tye) (A, B) of
+                      (Type (a', _), Type (b', _)) =>
+                        if a' = b' then clash code msg
+                        else
+                          clash code (fn () =>
+                            no_coercion env tye (L, R) () ^
+                              (if le_head env (a', b') andalso
+                                not (Symtab.defined (#tmaps env) a)
+                               then
+                                 "\n(no map function is declared for " ^
+                                   quote (Proof_Context.markup_type (#ctxt env) a) ^ ")"
+                               else ""))
+                    | _ => clash code msg)
+                  end;
               fun arg (i, (v, (A, B))) (cs, st) =
                 (case v of
                   COVARIANT => ({lhs = A, rhs = B, origin = (m, i :: path)} :: cs, st)
                 | CONTRAVARIANT => ({lhs = B, rhs = A, origin = (m, i :: path)} :: cs, st)
-                | INVARIANT => (cs, unify (A, B) st)
-                | INVARIANT_TO V => (cs, st |> unify (A, V) |> unify (B, V)));
+                | INVARIANT => (cs, invariant (A, B) st)
+                | INVARIANT_TO V => (cs, st |> invariant (A, V) |> invariant (V, B)));
             in SOME (fold_index arg (variances env a (length As) ~~ (As ~~ Bs)) ([], st)) end
           else
             (case coercion_step env (a, b) of
-              NONE => clash 1 (no_coercion tye L R)
+              NONE => clash 1 (no_coercion env tye (L, R))
             | SOME ((co, (Ts, Us)), p) =>
                 let
                   fun new () =
@@ -698,19 +856,25 @@ fun forced_step (env: env) unify (c as {lhs, rhs, origin = (m, path)}: cstr) (st
       | _ => SOME ([], unify (L, R) st))
   end;
 
+fun forced_step env unify (c as {origin = (m, _), ...}: cstr) st =
+  at_marker env st m (fn () => forced_step' env unify c st);
+
 (*F7: NONE while the operator type of the obligation is a parameter, else the constraints it
   becomes*)
-fun resolve_obligation (env: env) unify ({opT, dom, ran, marker}: obligation) (st: state) =
+fun resolve_obligation' (env: env) unify ({opT, dom, ran, marker}: obligation) (st: state) =
   (case Type_Infer.deref (#tye st) opT of
     T as Type ("fun", _) => SOME ([], unify (T, dom --> ran) st)
   | T as Type (a, _) =>
       if le_head env (a, "fun") then
         SOME ([{lhs = T, rhs = dom --> ran, origin = (marker, [])}], st)
-      else clash 1 (K "operator not of function type")
+      else clash 1 (no_coercion env (#tye st) (T, dom --> ran))
   | T as TVar (xi, _) =>
       if Type_Infer.is_param xi then NONE
       else SOME ([], unify (T, dom --> ran) st)
   | T => SOME ([], unify (T, dom --> ran) st));
+
+fun resolve_obligation env unify (ob as {marker, ...}: obligation) st =
+  at_marker env st marker (fn () => resolve_obligation' env unify ob st);
 
 (*F6: the cycles of constraints between parameters (Tarjan), each as its parameters*)
 fun param_cycles tye (cs: cstr list) =
@@ -754,6 +918,21 @@ fun same_heads tye (cs: cstr list) =
       lows []
   end;
 
+(*F8 on X and head a; a clash gets the first application, in the order of the markers, of the
+  constraints among cs () that bound X directly by a type with head a*)
+fun same_head (env: env) (cs: unit -> cstr list) X a (st: state) =
+  at_places env st
+    (fn () =>
+      let
+        val tye = #tye st;
+        fun has_head T = (case Type_Infer.deref tye T of Type (b, _) => a = b | _ => false);
+        fun direct ({lhs, rhs, origin = (m, _)}: cstr) =
+          if Type_Infer.deref tye lhs = X andalso has_head rhs orelse
+            Type_Infer.deref tye rhs = X andalso has_head lhs
+          then SOME m else NONE;
+      in marker_places tye st (take 1 (sort int_ord (map_filter direct (cs ())))) end)
+    (fn () => assign_head env X a st);
+
 (*the reference version: full passes, then Tarjan, then the obligations*)
 fun forced (env: env) : state -> state =
   let
@@ -772,7 +951,7 @@ fun forced (env: env) : state -> state =
       in
         (case same_heads (#tye st'') (#cs st'') of
           [] => (st'', changed)
-        | heads => (fold (fn (X, a) => assign_head env X a) heads st'', true))
+        | heads => (fold (fn (X, a) => same_head env (K (#cs st'')) X a) heads st'', true))
       end;
 
     fun collapse (st: state) =
@@ -805,7 +984,6 @@ fun forced (env: env) : state -> state =
 
 (** choice steps (C1 to C4), each round computed by a sweep **)
 
-(*a typed bound is kept as its constraint states it, so that the round that assigned it is found*)
 type pinfo = {T: typ, lows: typ list, ups: typ list};
 
 (*the graph G: the unassigned parameters with their direct typed bounds*)
@@ -956,19 +1134,149 @@ type selection =
   candidates: indexname -> string list * (string -> bool),  (*the heads that condition 1 leaves,
     in the order of heads_above (C1) or heads_below (C2, C3), and conditions 2 and 3 on one of
     them*)
-  bounds: indexname -> typ list,  (*the typed bounds on the side the round comes from*)
   part: indexname -> indexname list};
 
 (*the candidates of a selected parameter, by conditions 1 to 3*)
 fun candidates_of ({candidates, ...}: selection) x =
   let val (hs, fits) = candidates x in filter fits hs end;
 
+
+(* the errors of a round (12) *)
+
+(*the step that chose the parameter of T, or one it is assigned through*)
+fun chosen_step (chosen: chosen) tye (TVar (xi, _)) =
+      (case Vartab.lookup chosen xi of
+        SOME step => SOME step
+      | NONE => Option.mapPartial (chosen_step chosen tye) (Vartab.lookup tye xi))
+  | chosen_step _ _ _ = NONE;
+
+(*the places of the markers ms, and the variables in them whose types earlier steps chose*)
+fun places_inferred_text bare (env: env) chosen (st: state) ms =
+  let
+    val tye = #tye st;
+    val places = marker_places tye st ms;
+    fun add bs t =
+      (case t of
+        Free (x, T) => var (Variable.revert_fixed (#ctxt env) x) T
+      | Var (xi, T) => var (Term.string_of_vname xi) T
+      | Bound i => (case try (nth bs) i of SOME (x, T) => var x T | NONE => I)
+      | Abs (x, S, b) => add ((x, S) :: bs) b
+      | f $ u => add bs f #> add bs u
+      | _ => I)
+    and var x T =
+      if is_some (chosen_step chosen tye T) then insert (eq_fst (op =)) (x, T) else I;
+    val vars = rev (fold (fn (bs, (t, _), (u, _)) => add bs t #> add bs u) places []);
+    val names = Deferred_Node.enumerate (map (quote o #1) vars);
+    val types = Deferred_Node.enumerate (map (typ_string env tye o #2) vars);
+  in
+    places_text bare (#ctxt env) tye places ^
+      (case vars of
+        [] => ""
+      | [_] =>
+          "\n\nNo type is written for " ^ names ^ "; its type " ^ types ^ " was inferred.\n\
+          \Writing another type for it may resolve this error."
+      | _ =>
+          "\n\nNo types are written for " ^ names ^ "; their types " ^ types ^ " were inferred.\n\
+          \Writing other types for them may resolve this error.")
+  end;
+
+(*the typed bounds that reach the parameter y in st from below (lower) or above, as their
+  constraints and obligations state them, each with its marker, in the order of the markers*)
+fun reaching_bounds tye (st: state) G lower y =
+  let
+    val ys = Vartab.make_set ((if lower then Pgraph.all_preds else Pgraph.all_succs) G [y]);
+    fun reaches T =
+      (case Type_Infer.deref tye T of TVar (z, _) => Vartab.defined ys z | _ => false);
+    fun headed T = (case Type_Infer.deref tye T of Type _ => true | _ => false);
+    fun bound (lhs, rhs, m) =
+      if lower then if headed lhs andalso reaches rhs then SOME (m, lhs) else NONE
+      else if headed rhs andalso reaches lhs then SOME (m, rhs) else NONE;
+  in
+    map (fn {lhs, rhs, origin = (m, _)} => (lhs, rhs, m)) (#cs st) @
+      map (fn {opT, dom, ran, marker} => (opT, dom --> ran, marker)) (#obls st)
+    |> map_filter bound |> sort (int_ord o apply2 #1)
+  end;
+
+(*the text of a round that finds no types for the parameters xs of st, a state with its
+  constraints and obligations: the first reason, from the typed bounds that reach a parameter of
+  their parts, in the order of the parameters*)
+fun no_types_text (env: env) chosen (st: state) xs () =
+  let
+    val tye = #tye st;
+    val G = bounds_graph st;
+    val parts = parts_graph env st;
+    val ys = filter (Pgraph.defined G) (distinct (op =) (maps (fn x => x :: part_of parts x) xs));
+    val typ = typ_string env tye;
+    val at = places_inferred_text false env chosen st;
+    fun pairs [] = []
+      | pairs (p :: ps) = map (pair p) ps @ pairs ps;
+    fun reason y =
+      let
+        val lows = reaching_bounds tye st G true y;
+        val ups = reaching_bounds tye st G false y;
+        val S = (case #T (Pgraph.get_node G y) of TVar (_, S) => S | _ => []);
+        fun common upward bs =
+          (if upward then heads_above_every else heads_below_every) env
+            (map (head_of tye o #2) bs);
+        fun word upward = if upward then "supertype" else "subtype";
+        fun names bs = Deferred_Node.enumerate (distinct (op =) (map (typ o #2) bs));
+        (*bounds of one side without a common head: the first two that have none*)
+        fun apart upward bs =
+          if null bs orelse not (null (common upward bs)) then NONE
+          else
+            let
+              val bs' =
+                (case find_first (fn (b, b') => null (common upward [b, b'])) (pairs bs) of
+                  SOME (b, b') => [b, b']
+                | NONE => bs);
+            in SOME ("No common " ^ word upward ^ " of " ^ names bs' ^ at (map #1 bs')) end;
+        (*a lower bound with no coercion to an upper one*)
+        fun unrelated () =
+          lows |> get_first (fn (m, T) =>
+            ups |> get_first (fn (n, U) =>
+              if le_head env (head_of tye T, head_of tye U) then NONE
+              else SOME ("No coercion from " ^ typ T ^ " to " ^ typ U ^ at [m, n])));
+        (*the common heads of one side do not admit the sort of y*)
+        fun unsorted upward bs =
+          if null bs orelse exists (fn h => admits env h S) (common upward bs) then NONE
+          else
+            let val sort_name = quote (Syntax.string_of_sort (#ctxt env) S) in
+              SOME
+                ((case distinct (op =) (map (typ o #2) bs) of
+                  [T] => "Neither " ^ T ^ " nor any " ^ word upward ^ " of it has sort " ^ sort_name
+                | _ => "No common " ^ word upward ^ " of " ^ names bs ^ " has sort " ^ sort_name) ^
+                at (map #1 bs))
+            end;
+      in
+        get_first (fn f => f ())
+          [fn () => apart true lows, fn () => apart false ups, unrelated,
+           fn () => unsorted true lows, fn () => unsorted false ups]
+      end;
+  in
+    (case get_first reason ys of
+      SOME text => text
+    | NONE =>
+        "No types fit all of these applications" ^
+          places_inferred_text true env chosen st
+            (maps (fn y => map #1 (reaching_bounds tye st G true y @
+              reaching_bounds tye st G false y)) ys))
+  end;
+
+(*the text of an ambiguous choice for the parameter x of st, among the heads hs*)
+fun ambiguity_text (env: env) upward (st: state) x hs () =
+  let val tye = #tye st in
+    "Ambiguous type: " ^ Deferred_Node.enumerate (map (head_text env) hs) ^
+      (if length hs = 2 then " both" else " all") ^ " fit here" ^
+      places_text true (#ctxt env) tye
+        (marker_places tye st (map #1 (reaching_bounds tye st (bounds_graph st) upward x))) ^
+      "\n\nWrite a type to choose one of them."
+  end;
+
 (*one round of choice steps: the new state*)
 fun round (env: env) (ops: 'st ops) (chosen: chosen)
-    ({step, selected, param, candidates, bounds, part}: selection) (st: 'st) =
+    ({step, selected, param, candidates, part}: selection) (st: 'st) =
   let
     val {trials, ...} = #counts env;
-    val tye = #tye (#core ops st);
     val le = le_head env;
     val upward = step = 1;
     val le' = if upward then le else le o swap;
@@ -981,34 +1289,6 @@ fun round (env: env) (ops: 'st ops) (chosen: chosen)
       let val (hs, fits) = candidates x
       in map (fn h => (h, once (fn () => fits h))) hs end;
 
-    fun var_string x = typ_string env tye (param x);
-
-    (*the step that assigned a bound*)
-    fun chosen_of (TVar (xi, _)) =
-          (case Vartab.lookup chosen xi of
-            SOME step => SOME step
-          | NONE => Option.mapPartial chosen_of (Vartab.lookup tye xi))
-      | chosen_of _ = NONE;
-
-    (*the bounds without a common head on the side of the selected parameter, when steps of the
-      opposite direction assigned them all (C0 counts on both sides): then the rule chose the
-      types that clash, not the user*)
-    fun chosen_conflict upward bounds =
-      let
-        fun common (T, U) =
-          if upward then exists (fn h => le (head_of tye U, h)) (heads_above env (head_of tye T))
-          else exists (fn h => le (h, head_of tye U)) (heads_below env (head_of tye T));
-        val conflicting = filter (fn T => exists (fn U => not (common (T, U))) bounds) bounds;
-        val steps = if upward then [0, 2, 3] else [0, 1];
-        fun by_rule T =
-          (case chosen_of T of
-            SOME step => member (op =) steps step
-          | NONE => false);
-      in
-        if not (null conflicting) andalso forall by_rule conflicting then SOME conflicting
-        else NONE
-      end;
-
     fun assign_all values st' =
       #forced ops (fold (fn (x, h) => #assign ops (param x) h) values st');
     (*the guard (6) ends the inference; it is not "no fit"*)
@@ -1018,17 +1298,9 @@ fun round (env: env) (ops: 'st ops) (chosen: chosen)
     val choices = map (fn x => (x, tests x)) selected;
     val least = map (apsnd (extremal (fn (_, test) => test ()))) choices;
     val unique = forall (fn (_, hs) => length hs = 1) least;
-    val types = commas o map (typ_string env tye);
-    fun none x =
-      let val bounds = bounds x in
-        (case chosen_conflict upward bounds of
-          SOME Ts =>
-            clash 4 (fn () => "the types chosen in one round conflict: " ^ types Ts)
-        | NONE =>
-            clash (if upward then 2 else 3) (fn () =>
-              (if upward then "no common supertype of "
-               else "no type fits all uses of a variable: ") ^ types bounds))
-      end;
+    (*the errors read st with its constraints and obligations*)
+    fun no_types code xs = clash code (fn () => no_types_text env chosen (#view ops st) xs ());
+    fun none x = no_types (if upward then 2 else 3) [x];
   in
     (case (if unique then attempt (map (apsnd hd) least) else NONE) of
       SOME st' => st'
@@ -1040,10 +1312,7 @@ fun round (env: env) (ops: 'st ops) (chosen: chosen)
             (case extremal (fits x) hs of
               [h] => (x, h)
             | [] => none x
-            | hs' =>
-                clash 4 (fn () =>
-                  "ambiguous type: " ^ commas_quote hs' ^ " are all " ^
-                    (if upward then "least" else "greatest") ^ " candidates"));
+            | hs' => clash 4 (ambiguity_text env upward (#view ops st) x hs'));
           (*every selected parameter is tried; the round fails with the error of the least
             class, of the first parameter that has one*)
           val results =
@@ -1062,10 +1331,7 @@ fun round (env: env) (ops: 'st ops) (chosen: chosen)
               SOME (code, msg) => clash code msg
             | NONE => ());
           val values = map_filter Exn.get_res results;
-          fun conflicting values' =
-            clash 4 (fn () =>
-              "the types chosen in one round conflict: " ^
-                commas (map (fn (x, h) => var_string x ^ " := " ^ quote h) values'));
+          fun conflicting values' = no_types 4 (map #1 values');
           (*the values of the first part whose values do not fit together; all values when
             each part fits alone (an operator obligation can join two parts)*)
           fun conflict [] = conflicting values
@@ -1187,7 +1453,6 @@ fun sweep_selection (env: env) operators (st: state) : selection option =
           selected =
             (case filter (any_takes_arguments env o heads_of) xs of [] => xs | ys => ys),
           param = #T o Pgraph.get_node G, candidates = candidates,
-          bounds = if upward then typed_lows G else typed_ups G,
           part = fn x => part_of (parts ()) x}
       end;
 
@@ -1248,20 +1513,17 @@ datatype reading =
   operand's insertion point*)
 fun fold_reading env f =
   let
-    fun point (Free (x, Type ("fun", [S, T])) $ u) =
-          Option.map (fn m => ((m, S, T), u)) (dest_marker x)
-      | point _ = NONE;
     (*the head of an application, and each operand with the obligation around the operator it is
       applied to*)
     fun dest (t as g $ u) operands =
-          if is_some (point t) orelse is_some (dest_constraint t) then (t, operands)
+          if is_some (dest_point t) orelse is_some (dest_constraint t) then (t, operands)
           else
-            (case point g of
+            (case dest_point g of
               SOME (p, g') => dest g' ((SOME p, u) :: operands)
             | NONE => dest g ((NONE, u) :: operands))
       | dest t operands = (t, operands);
     fun strip t =
-      (case point t of
+      (case dest_point t of
         SOME (_, u) => strip u
       | NONE => (case dest_constraint t of SOME (_, u) => strip u | NONE => t));
     (*the number of operands the head h of an application takes by the type it carries in the
@@ -1282,7 +1544,7 @@ fun fold_reading env f =
     fun later_read (Part (b, _)) = b;
     fun inside (Part (_, ps)) = hd ps;
     fun parts t =
-      (case point t of
+      (case dest_point t of
         SOME (_, u) => let val p = parts u in Part (later_read p, [p]) end
       | NONE =>
           (case (dest_constraint t, t) of
@@ -1298,7 +1560,7 @@ fun fold_reading env f =
     (*an application right at a place without an insertion point, seen through constraints and
       abstractions*)
     fun has_application t =
-      (case point t of
+      (case dest_point t of
         SOME _ => false
       | NONE =>
           (case (dest_constraint t, t) of
@@ -1310,7 +1572,7 @@ fun fold_reading env f =
       part of the application that owns the place, and gives no events of its own.  P: the parts
       of t*)
     fun visit bs typed written merged t P acc =
-      (case point t of
+      (case dest_point t of
         SOME (p, u) =>
           if later_read (inside P) then visit bs typed written false u (inside P) (f (Point p) acc)
           else f (Point p) (visit bs typed written false u (inside P) acc)
@@ -1338,14 +1600,14 @@ fun fold_reading env f =
               let val obliged = fold (f o Point) (the_list obligation) in
                 if later_read P then (obliged acc, (true, (u, P)) :: later)
                 else
-                  (case point u of
+                  (case dest_point u of
                     SOME (p, u') => (f (Point p) (obliged (part false (u', inside P) acc)), later)
                   | NONE => (obliged (part true (u, P) acc), later))
               end;
             val live =
               not merged andalso
                 exists (fn (_, u) =>
-                  (case point u of
+                  (case dest_point u of
                     SOME ((_, _, T), _) => Term.exists_subtype Term.is_TVar T
                   | NONE => has_application u)) operands;
             val acc0 = if live then f Enter_App acc else acc;
@@ -1361,12 +1623,6 @@ fun fold_reading env f =
 
 
 (* the first-use pass (7.3) *)
-
-(*the working batch as the pass reads it: its insertion points kept, decided nodes written out,
-  undecided ones as their heads applied to their arguments*)
-fun first_use_batch (st: state) =
-  Deferred_Node.write_batch_by true (#nodes st) (write_markers (SOME keep_marker)) (K false)
-    (K (curry Term.list_comb));
 
 (*the entries of C0's table among the types Ts of variables: those of the untyped variables
   (section 0), whose types have a parameter under the equations start; each type once, at its first
@@ -2077,7 +2333,7 @@ fun first_uses (env: env) (ops: 'st ops) chosen st =
         if null free then (false, chosen, st)
         else
           let
-            val (items, ordered) = first_use_reading env start (first_use_batch core batch) free;
+            val (items, ordered) = first_use_reading env start (working_batch core batch) free;
             fun run not_taken [] st' = (false, chosen, #map_first_use_idx ops (keep not_taken) st')
               | run not_taken Ts st' =
                   let
@@ -2770,9 +3026,21 @@ fun step_constraint (env: env) (m: machine) id =
                 (update_direct env Inttab.insert_set m (xi, below, a) id;
                  if has_direct m (xi, not below, a) then
                    (*F8*)
-                   (remove_constraint env m id;
-                    on_core env m [lhs, rhs] (assign_head env X a);
-                    add_constraint env m c)
+                   let
+                     (*read only at an error, from the machine as the clash left it*)
+                     fun cs () =
+                       c :: (case Vartab.lookup (! (#direct m)) xi of
+                         SOME (lows, ups) =>
+                           maps (fn sides =>
+                             map_filter (Inttab.lookup (! (#cstrs m)))
+                               (Inttab.keys (the_default Inttab.empty (Symtab.lookup sides a))))
+                             [lows, ups]
+                       | NONE => []);
+                   in
+                     remove_constraint env m id;
+                     on_core env m [lhs, rhs] (same_head env cs X a);
+                     add_constraint env m c
+                   end
                  else enter_order env m id)
             | _ => enter_order env m id)
         | SOME (new, core') =>
@@ -3436,12 +3704,12 @@ fun fast_selection (env: env) ({fields, data}: fstate) : selection option =
     val {region_visits, heads, sweep_reads, ...} = #counts env;
     fun sort_of x = the_default [] (Vartab.lookup sorts x);
     fun param x = TVar (x, sort_of x);
-    (*an error reads the bounds and the parts from a sweep*)
+    (*a round whose values do not fit together reads the parts from a sweep*)
     val swept = Lazy.lazy (fn () =>
       let
         val st = reference_view fields;
         val _ = count sweep_reads (length (#cs st));
-      in (bounds_graph st, parts_graph env st) end);
+      in parts_graph env st end);
 
     (*7.6 "the steps": the parameters recorded in the ready set when there are any, else all of
       it*)
@@ -3470,10 +3738,7 @@ fun fast_selection (env: env) ({fields, data}: fstate) : selection option =
         SOME
          {step = step, selected = Vartab.keys (if Vartab.is_empty first then set else first),
           param = param, candidates = candidates,
-          bounds = fn x =>
-            let val (G, _) = Lazy.force swept
-            in if upward then typed_lows G x else typed_ups G x end,
-          part = fn x => part_of (#2 (Lazy.force swept)) x}
+          part = fn x => part_of (Lazy.force swept) x}
       end;
   in
     if not (Vartab.is_empty r1) then selection 1 r1 f1
@@ -3836,9 +4101,16 @@ fun first_written_types (env: env) ts st =
 (*the term with its insertion points marked, and its type, under the binders bs and below the node
   parent; coerce: coercions are permitted at the top.  detect: a deferred node is recorded, under
   the number that number gives, and a reference to it stands for it (11.4).  at_free c x: a free
-  variable x is reached where the permission is c*)
-fun generate_by (env: env) detect number at_free coerce bs parent =
+  variable x is reached where the permission is c.  deciding: the node whose decided application
+  this is, whose arguments the places of errors show as written*)
+fun generate_by (env: env) detect number at_free deciding coerce bs parent =
   let
+    (*f, whose clash gets the application of t to u under bs*)
+    fun at_app st (bs, (t, T), (u, U)) =
+      at_places env st (fn () =>
+        let val write = Deferred_Node.user_text (#nodes st) (write_markers NONE) deciding bs
+        in [(bs, (write t, T), (write u, U))] end);
+
     (*a term of type T where U is expected*)
     fun expect coerce (T, U) t st =
       if coerce then insertion_point (T, U) t st else (t, equate env (T, U) st);
@@ -3861,34 +4133,33 @@ fun generate_by (env: env) detect number at_free coerce bs parent =
           (case dest_constraint t of
             SOME (A, _) =>
               (*step 2: the constraint directly around a declared variable is its type*)
-              if declared (#ctxt env) u then equation bs coerce parent c A u st
-              else if is_open_param env A then equation bs coerce parent c A u st
+              if declared (#ctxt env) u then constrained false bs coerce parent c A u st
+              else if is_open_param env A then constrained false bs coerce parent c A u st
               else
                 (case (A, dest_abs_under env u) of
                   (Type ("fun", [A1, A2]), SOME (cs, Abs (x, S, b))) =>
-                    if is_open_typ env A then equation bs coerce parent c A u st
+                    if is_open_typ env A then constrained false bs coerce parent c A u st
                     else
                       (*the binder rule*)
                       let
                         val (b', B, st1) =
                           gen ((x, S) :: bs) coerce parent b (equate env (S, A1) st);
                         val (b'', st2) =
-                          if is_open_param env A2 then (b', equate env (B, A2) st1)
-                          else expect coerce (B, A2) b' st1;
+                          at_app st1 (bs, (c, A --> A), (u, S --> B)) (fn () =>
+                            expect (coerce andalso not (is_open_param env A2)) (B, A2) b' st1);
                         val st3 =
                           fold (fn Const (_, Type ("fun", [P, _])) => equate env (P, A)
                             | _ => I) cs st2;
                       in (c $ fold_rev (fn c' => fn t' => c' $ t') cs (Abs (x, S, b'')), A, st3) end
-                | _ =>
-                    let
-                      val (u', U, st1) = gen bs coerce parent u st;
-                      val (u'', st2) = expect coerce (U, A) u' st1;
-                    in (c $ u'', A, st2) end)
+                | _ => constrained coerce bs coerce parent c A u st)
           | NONE => application bs coerce parent c u st)
 
-    and equation bs coerce parent c A u st =
-      let val (u', U, st') = gen bs coerce parent u st
-      in (c $ u', A, equate env (U, A) st') end
+    (*u under the written constraint c :: A; top: coercions are permitted at the constraint*)
+    and constrained top bs coerce parent c A u st =
+      let
+        val (u', U, st1) = gen bs coerce parent u st;
+        val (u'', st2) = at_app st1 (bs, (c, A --> A), (u, U)) (fn () => expect top (U, A) u' st1);
+      in (c $ u'', A, st2) end
 
     and application bs coerce parent t u st =
       let val (t', T, st1) = gen bs coerce parent t st
@@ -3913,7 +4184,8 @@ fun generate_by (env: env) detect number at_free coerce bs parent =
         val (u', U, st2) = gen bs inside parent u st1;
         val (d, st3) = fresh_walk [] st2;
         val (r, st4) = fresh_walk [] st3;
-        val (t'', st5) =
+        fun here st = at_app st (bs, (t, T), (u, U));
+        val (t'', st5) = here st4 (fn () =>
           (case (Type_Infer.deref (#tye st4) T, #fun_edges env) of
             (*d and r are assigned T's argument and result types, which stay the roots*)
             (Type ("fun", _), _) => (t', equate env (d --> r, T) st4)
@@ -3929,16 +4201,16 @@ fun generate_by (env: env) detect number at_free coerce bs parent =
           | (Type (a, _), true) =>
               if le_head env (a, "fun")
               then insertion_point (T, d --> r) t' st4
-              else clash 1 (K "operator not of function type")
-          | _ => (t', equate env (T, d --> r) st4));
-        val (u'', st6) = expect coerce' (U, d) u' st5;
+              else clash 1 (no_coercion env (#tye st4) (T, d --> r))
+          | _ => (t', equate env (T, d --> r) st4)));
+        val (u'', st6) = here st5 (fn () => expect coerce' (U, d) u' st5);
       in ((t'' $ u'', r, st6), (u', U, d)) end
 
     (*a node: its head is generated as a leaf, its arguments as the operands of its applications*)
     and node bs coerce parent kind h args st =
       let
         val i = number ();
-        val (h', T, st1) = generate_by env false number at_free coerce bs parent h st;
+        val (h', T, st1) = generate_by env false number at_free deciding coerce bs parent h st;
         fun arg a ((t, t', T), args', argTs, doms, st) =
           let val ((t'', r, st'), (a', A, d)) = operand bs coerce true (SOME i) (t, t', T) a st
           in ((t $ a, t'', r), a' :: args', A :: argTs, d :: doms, st') end;
@@ -3955,7 +4227,7 @@ fun generate_by (env: env) detect number at_free coerce bs parent =
   in gen bs coerce parent end;
 
 (*the batch: the nodes it has are numbered by walk order*)
-fun generate env number = generate_by env true number (K (K ())) true [] NONE;
+fun generate env number = generate_by env true number (K (K ())) NONE true [] NONE;
 
 
 (** deferred nodes in the two solvers (11.4 to 11.6) **)
@@ -3969,13 +4241,19 @@ fun slots (Abs (_, T, b)) = cons T #> slots b
 fun drop_open (nodes: nodes) =
   Nodetab.fold (fn (i, (_, Open _)) => Nodetab.delete i | _ => I) nodes nodes;
 
-(*the copy of a final round: the batch of the first-use pass written out with its nodes, which the
-  copy no longer has*)
+(*the copy of a final round: the batch of the first-use pass and the spines of the decided nodes
+  written out with their nodes, which the copy no longer has*)
 fun final_copy (st: state) =
-  st
-  |> map_first_use (Option.map (fn {batch, table, not_taken, start} =>
-    {batch = first_use_batch st batch, table = table, not_taken = not_taken, start = start}))
-  |> map_nodes drop_open;
+  let val write = the_single o working_batch st o single in
+    st
+    |> map_first_use (Option.map (fn {batch, table, not_taken, start} =>
+      {batch = working_batch st batch, table = table, not_taken = not_taken, start = start}))
+    |> map_nodes
+      (Nodetab.map (fn _ =>
+        fn (entry, Done d) => (Deferred_Node.map_node_entry (apfst write) I entry, Done d)
+         | node => node)
+      #> drop_open)
+  end;
 
 (*what the application of a decision did: the nodes it decided, those it found, the types whose
   parameters it may have assigned, and those it made variables' types*)
@@ -4002,12 +4280,17 @@ fun decide_node (env: env) i t (st: state) : state * applied =
     val app = Term.betapplys (t', map_index (Deferred_Node.arg_placeholder i) argTs);
     val (number, numbered) = Deferred_Node.numbering i;
     val (app', U, st2) =
-      generate_by env true number (Deferred_Node.check_permission i coerce) coerce binders (SOME i)
-        app (fold (equate env) eqs st1);
+      generate_by env true number
+        (Deferred_Node.check_permission
+          (Deferred_Node.permission_text (#ctxt env) (write_markers NONE) (#tye st1) (#nodes st1)
+            i t) i coerce)
+        (SOME i) coerce binders (SOME i) app (fold (equate env) eqs st1);
     val found = numbered ();
     val variables = news @ slots app [];
     val st3 =
-      equate env (U, result) st2
+      at_places env st2
+        (fn () => [Deferred_Node.decided_place (#nodes st2) (write_markers NONE) i U])
+        (fn () => equate env (U, result) st2)
       |> map_nodes (Deferred_Node.place_arguments i found
         #> Nodetab.map_entry i (apsnd (K (Done (t, app'))))
         #> (#2 o Deferred_Node.mark_parent (count (#node_looks (#counts env))) i))
@@ -4248,12 +4531,18 @@ fun last_check (env: env) batch (st: state) =
     fun confirmed (i, Deferred_Node.Decide t) = t aconv the (Nodetab.lookup decided i)
       | confirmed _ = false;
     fun check (kind, ids) =
-      if forall confirmed
-        (ids ~~
+      let
+        val answers =
           #1 (Deferred_Node.examine_final (#node_env env) (write_markers NONE) (#tye st)
-            (#nodes st) (the_batch ids) kind ids (#tables st, #idx st)))
-      then ()
-      else clash 7 (K "the last check of the deferred nodes rejects a decision");
+            (#nodes st) (the_batch ids) kind ids (#tables st, #idx st));
+      in
+        (case find_first (not o confirmed) (ids ~~ answers) of
+          NONE => ()
+        | SOME (i, _) =>
+            clash 7
+              (Deferred_Node.last_check_text (#ctxt env) (write_markers NONE) (#tye st) (#nodes st)
+                (i, the (Nodetab.lookup decided i))))
+      end;
   in List.app check (Deferred_Node.by_kind (#kinds env) (#nodes st) (Nodetab.keys decided)) end;
 
 
@@ -4521,7 +4810,10 @@ fun infer_prepared report ctxt expected tables (idx, ts) =
             | "auto" => solve_auto st2
             | _ => solve_by env (nodes_of reference_nodes) (K ()) st2)
             |> with_nodes ? tap (last_check env ts')
-            handle exn as CLASH _ => (counts NONE; Exn.reraise exn);
+            handle CLASH (code, msg) =>
+              (counts NONE;
+               if code = 6 then clash code (fn () => msg () ^ guard_text env st2)
+               else clash code msg);
           val ts'' = insert_coercions env st3 ts';
           val _ = counts (SOME (#created st3));
         in
@@ -4617,7 +4909,8 @@ fun relative_reading ctxt expected generated (st: state) =
       fold_map (fn t => fn st =>
         let
           val (t', _, st') =
-            generate_by env false (#1 (Deferred_Node.numbering [])) (K (K ())) true [] NONE t st
+            generate_by env false (#1 (Deferred_Node.numbering [])) (K (K ())) NONE true [] NONE
+              t st
         in (t', st') end) plain st0;
     (*the engine's marker at each marker of the generation*)
     fun marker_of (Free (x, Type ("fun", _)) $ u) = Option.map (rpair u) (dest_marker x)

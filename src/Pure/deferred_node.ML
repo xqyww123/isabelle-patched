@@ -35,6 +35,7 @@ sig
   val count: int Unsynchronized.ref -> int -> unit
   structure Nodetab: TABLE
   val spell_numbers: int list -> string
+  val enumerate: string list -> string
   val dest_index: string -> string -> int option
   type counts =
    {examinations: int Unsynchronized.ref,
@@ -54,6 +55,8 @@ sig
   type stamp = typ * (typ * typ) list
   datatype node_status = Open of stamp option * bool | Done of term * term
   type nodes = (node_entry * node_status) Nodetab.table
+  val map_node_entry: (term * term list -> term * term list) ->
+    (int list option -> int list option) -> node_entry -> node_entry
   val open_parent: (int -> unit) -> int list -> nodes -> int list option * nodes
   val mark_parent: (int -> unit) -> int list -> nodes -> int list option * nodes
   val open_nodes: nodes -> int list list
@@ -91,6 +94,9 @@ sig
     (int list -> term -> term list -> term) -> term list -> term list
   val write_batch: nodes -> markers -> (int list -> bool) ->
     (int list -> term -> term list -> term) -> term list -> term list
+  val user_text: nodes -> markers -> int list option -> (string * typ) list -> term -> term
+  val decided_place: nodes -> markers -> int list -> typ ->
+    (string * typ) list * (term * typ) * (term * typ)
   val norm_term: typ Vartab.table -> term -> term
   val examine_node: env -> markers -> typ Vartab.table -> nodes -> int list -> tables * int ->
     (decision * (typ * typ) list) * (tables * int)
@@ -105,7 +111,11 @@ sig
     ((int list * term) list -> tables * int -> 'a -> 'a) -> int list list -> tables * int ->
     'a -> 'a
   val update_coerce_arg: Proof.context -> bool -> term -> bool
-  val check_permission: int list -> bool -> bool -> string -> unit
+  val last_check_text: Proof.context -> markers -> typ Vartab.table -> nodes -> int list * term ->
+    unit -> string
+  val permission_text: Proof.context -> markers -> typ Vartab.table -> nodes -> int list -> term ->
+    int -> unit -> string
+  val check_permission: (int -> unit -> string) -> int list -> bool -> bool -> string -> unit
   val decided_reports: env -> markers -> typ Vartab.table -> nodes -> tables * int ->
     (unit -> Position.report_text list) option
   val infer_nodes: env -> bool -> tables -> term list * int ->
@@ -182,6 +192,11 @@ fun dest_numbers prefix x =
   else NONE;
 
 fun spell_numbers ns = space_implode "_" (map string_of_int ns);
+
+(*"a", "a and b", "a, b and c"*)
+fun enumerate [] = ""
+  | enumerate [x] = x
+  | enumerate xs = let val (ys, y) = split_last xs in commas ys ^ " and " ^ y end;
 
 fun dest_index prefix x = (case dest_numbers prefix x of SOME [n] => SOME n | _ => NONE);
 
@@ -606,6 +621,88 @@ fun write_batch_by constraints (nodes: nodes) (markers: markers) kept node =
 
 val write_batch = write_batch_by false;
 
+(*t under the binders bs as the user wrote it: a node as written; while node i is decided
+  (deciding), the arguments of i as written for their placeholders in its decided application*)
+fun user_text (nodes: nodes) markers deciding bs t =
+  let
+    fun write u =
+      the_single (write_batch_by true nodes markers (K true) (K (curry Term.list_comb)) [u]);
+  in
+    (case deciding of
+      NONE => write t
+    | SOME i =>
+        let val ({args, binders, ...}, _) = the (Nodetab.lookup nodes i)
+        in subst_args_below (length bs - length binders) i (map write args) (write t) end)
+  end;
+
+(*where the decided application of node i, of type U, must have the node's type: the node as
+  written under the constraint to that type (12)*)
+fun decided_place (nodes: nodes) markers i U =
+  let val ({spine, result, binders, ...}, _) = the (Nodetab.lookup nodes i) in
+    (binders, (Const ("_type_constraint_", result --> result), result --> result),
+      (user_text nodes markers NONE binders spine, U))
+  end;
+
+
+(* the texts of errors (12) *)
+
+(*node i as written, its arguments, and the decided term t read at its place and applied to them,
+  all quoted*)
+fun node_text ctxt markers tye (nodes: nodes) i t =
+  let
+    val ({spine, args, binders, ...}, _) = the (Nodetab.lookup nodes i);
+    val write = write_batch_by false nodes markers (K true) (K (curry Term.list_comb));
+    val args' = write args;
+    val reading =
+      the_list (Option.map (fn t => Term.betapplys (flip_levels (length binders) t, args')) t);
+    val (ts, _) =
+      the_single (Type_Infer_Context.prep_outputs ctxt tye
+        [(binders, write [spine] @ args' @ reading, [])]);
+    val show = quote o Syntax.string_of_term ctxt;
+    val (written, ts') = (hd ts, tl ts);
+    val (args'', reading') = chop (length args') ts';
+  in
+    {written = show written, reading = Option.map show (try hd reading'), args = map show args''}
+  end;
+
+(*11.6: the last check does not confirm the decision t of node i*)
+fun last_check_text ctxt markers tye nodes (i, t) () =
+  let val {written, reading, ...} = node_text ctxt markers tye nodes i (SOME t) in
+    "The meaning of " ^ written ^ " is not clear\n\
+    \It was read as " ^ the reading ^ ", but with the types inferred for the whole text it would \
+    \be read differently.\n\
+    \Writing types in it may resolve this error."
+  end;
+
+(*draft 4.2 rule 5: the decision t of node i puts its argument k where the permission differs*)
+fun permission_text ctxt markers tye nodes i t k () =
+  let val {written, reading, args} = node_text ctxt markers tye nodes i (SOME t) in
+    written ^ " cannot be read as " ^ the reading ^ ": only one of them allows coercions on " ^
+      nth args k
+  end;
+
+(*the decisions of a final round that do not fit*)
+fun conflict_text ctxt markers tye nodes decides () =
+  let
+    fun texts (i, t) =
+      let val {written, reading, ...} = node_text ctxt markers tye nodes i (SOME t)
+      in (written, the reading) end;
+  in
+    (case map texts decides of
+      [(written, reading)] => "The reading of " ^ written ^ " as " ^ reading ^ " does not fit"
+    | readings =>
+        "These readings do not fit together:" ^
+          implode
+            (map (fn (written, reading) => "\n  " ^ written ^ " read as " ^ reading) readings))
+  end;
+
+(*nodes without a decision after a final round*)
+fun undecided_text ctxt markers tye nodes ids () =
+  let val written = map (fn i => #written (node_text ctxt markers tye nodes i NONE)) ids in
+    "Cannot determine the " ^ (if length written = 1 then "meaning" else "meanings") ^ " of " ^
+      enumerate written
+  end;
+
 
 (* what a kind is given (11.2) *)
 
@@ -765,7 +862,7 @@ fun final_round_by (env as {ctxt, kinds, counts, ...}: env) markers reporting ty
     if not (null decides) then
       (apply decides tables_idx' st
         handle CLASH (6, msg) => clash 6 msg
-          | CLASH _ => clash 7 (K "the decisions of a final round on deferred nodes conflict"))
+          | CLASH _ => clash 7 (conflict_text ctxt markers tye nodes decides))
     else
       (if reporting then
         let val reader = Unsynchronized.ref tables_idx' in
@@ -773,7 +870,7 @@ fun final_round_by (env as {ctxt, kinds, counts, ...}: env) markers reporting ty
             #report kind ctxt (map (node_view markers counts tye nodes reader) ids'))
         end
        else ();
-       clash 7 (K "deferred nodes are not decided"))
+       clash 7 (undecided_text ctxt markers tye nodes ids))
   end;
 
 
@@ -798,11 +895,12 @@ fun update_coerce_arg ctxt =
 
 (*draft 4.2 rule 5, wherever a decision of node i is applied (stage 0, the attempt of 7.1, the
   solver): the free variable x, reached where the permission is c, is an argument of node i, whose
-  permission is coerce*)
-fun check_permission i coerce c x =
-  if c <> coerce andalso is_some (dest_placeholder i x) then
-    clash 7 (K "a decision puts an argument of its deferred node where coercions are permitted \
-      \otherwise")
+  permission is coerce; text k: the error for argument k*)
+fun check_permission text i coerce c x =
+  if c <> coerce then
+    (case dest_placeholder i x of
+      SOME k => clash 7 (text k)
+    | NONE => ())
   else ();
 
 
@@ -863,28 +961,21 @@ fun infer_nodes
       end;
     val unify = unify_by (fn msg => fn _ => clash 0 msg);
     fun node_at i = the (Nodetab.lookup (! nodes) i);
-    (*t under the binders bs in the user's text: a node as written, and an argument of the node
-      whose decided application is walked as written in its place*)
-    fun user_text bs t =
-      let
-        fun write u =
-          the_single
-            (write_batch_by true (! nodes) no_markers (K true) (K (curry Term.list_comb)) [u]);
-      in
-        (case ! deciding of
-          NONE => write t
-        | SOME i =>
-            let val ({args, binders, ...}, _) = node_at i
-            in subst_args_below (length bs - length binders) i (map write args) (write t) end)
-      end;
-    (*t, of type T, applied to u, of type U, under the binders bs, with result V: at stage 0 a
-      conflict is reported as plain type inference reports it*)
-    fun unify_appl bs (t, T) (u, U) V =
+    fun user_text' bs = user_text (! nodes) no_markers (! deciding) bs;
+    (*at stage 0 a conflict is reported at the place that place gives, as plain type inference
+      reports it*)
+    fun unify_at place =
       unify_by (fn msg => fn tye =>
-          if reporting then
-            Type_Infer_Context.err_appl ctxt msg tye bs (user_text bs t) T (user_text bs u) U
-          else clash 0 msg)
-        (U --> V, T);
+        if reporting then
+          let val (bs, (t, T), (u, U)) = place ()
+          in Type_Infer_Context.err_appl ctxt msg tye bs t T u U end
+        else clash 0 msg);
+    (*t, of type T, applied to u, of type U, under the binders bs, with result V*)
+    fun unify_appl bs (t, T) (u, U) V =
+      unify_at (fn () => (bs, (user_text' bs t, T), (user_text' bs u, U))) (U --> V, T);
+    (*the type U of the decided application of node i and the node's type*)
+    fun unify_result i U =
+      unify_at (fn () => decided_place (! nodes) no_markers i U) (U, #result (#1 (node_at i)));
     fun set_status i status =
       Unsynchronized.change nodes (Nodetab.map_entry i (apsnd (K status)));
 
@@ -901,13 +992,15 @@ fun infer_nodes
             val (number, numbered) = numbering i;
             val _ = deciding := SOME i;
             val (app, U) =
-              walk number (check_permission i coerce) true coerce binders (SOME i)
+              walk number
+                (check_permission (permission_text ctxt no_markers (tye ()) (! nodes) i t) i coerce)
+                true coerce binders (SOME i)
                 (Term.betapplys (t', map_index (arg_placeholder i) argTs));
             val found = numbered ();
             val _ = Unsynchronized.change nodes (place_arguments i found);
             val _ = set_status i (Done (t, app));
             val _ = deciding := NONE;
-            val _ = unify (U, result);
+            val _ = unify_result i U;
             val (marked, nodes') = mark_parent (count node_looks) i (! nodes);
             val _ = nodes := nodes';
             val _ = Option.app look marked;
