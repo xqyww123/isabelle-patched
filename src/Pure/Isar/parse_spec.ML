@@ -14,6 +14,7 @@ sig
   val if_assumes: string list parser
   val multi_specs: Specification.multi_specs_cmd parser
   val where_multi_specs: Specification.multi_specs_cmd parser
+  val multi_specs_abbrevs: (Specification.multi_specs_cmd * (indexname * string) list list) parser
   val specification:
     ((binding * string option * mixfix) list * Specification.multi_specs_cmd) parser
   val constdecl: (binding * string option * mixfix) parser
@@ -64,10 +65,27 @@ val if_assumes =
   Scan.optional
     (Parse.$$$ "if" |-- Parse.!!! (Parse.and_list1 (Scan.repeat1 Parse.marked_prop) >> flat)) [];
 
-val multi_specs =
+val abbrevs =
+  let val var = Parse.term_var >> (the o Lexicon.read_variable)
+  in Parse.and_list1 (var --| Parse.$$$ "=" -- Parse.term) end;
+
+local
+
+(*after_for: what a clause may have after its for*)
+fun gen_multi_specs after_for =
   Parse.enum1 "|"
-    ((opt_thm_name ":" -- Parse.prop -- if_assumes -- Parse.for_fixes >> Scan.triple1) --|
+    ((opt_thm_name ":" -- Parse.prop -- if_assumes -- Parse.for_fixes >> Scan.triple1) --
+      after_for --|
       Scan.option (Scan.ahead (Parse.name || Parse.$$$ "[") -- Parse.!!! (Parse.$$$ "|")));
+
+in
+
+val multi_specs = gen_multi_specs (Scan.succeed ()) >> map #1;
+
+val multi_specs_abbrevs =
+  gen_multi_specs (Scan.optional (Parse.$$$ "abbrevs" |-- Parse.!!! abbrevs) []) >> split_list;
+
+end;
 
 val where_multi_specs = Parse.where_ |-- Parse.!!! multi_specs;
 
@@ -116,10 +134,6 @@ val locale_insts =
   Scan.optional
     (Parse.$$$ "[" |-- Parse.!!! (Scan.repeat1 (Parse.maybe Parse.term) --| Parse.$$$ "]")) [] --
   Scan.optional (Parse.where_ |-- Parse.and_list1 (opt_thm_name ":" -- Parse.prop)) [];
-
-val abbrevs =
-  let val var = Parse.term_var >> (the o Lexicon.read_variable)
-  in Parse.and_list1 (var --| Parse.$$$ "=" -- Parse.term) end;
 
 local
 

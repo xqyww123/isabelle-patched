@@ -83,6 +83,11 @@ sig
     (binding * string option * mixfix) list ->
     Specification.multi_specs_cmd -> (Facts.ref * Token.src list) list ->
     local_theory -> result * local_theory
+  val gen_add_inductive_abbrevs_cmd: add_ind_def -> bool -> bool ->
+    (binding * string option * mixfix) list ->
+    (binding * string option * mixfix) list ->
+    Specification.multi_specs_cmd -> (indexname * string) list list ->
+    (Facts.ref * Token.src list) list -> local_theory -> result * local_theory
   val gen_ind_decl: add_ind_def -> bool -> (local_theory -> local_theory) parser
 end;
 
@@ -1218,11 +1223,13 @@ fun gen_add_inductive mk_def
     ||> fold (snd oo Local_Theory.abbrev Syntax.mode_default) abbrevs
   end;
 
-fun gen_add_inductive_cmd mk_def verbose coind cnames_syn pnames_syn intro_srcs raw_monos lthy =
+(*abbrevss: the term bindings of each rule, in the order of the rules*)
+fun gen_add_inductive_abbrevs_cmd mk_def verbose coind cnames_syn pnames_syn intro_srcs abbrevss
+    raw_monos lthy =
   let
     val ((vars, intrs), _) = lthy
       |> Proof_Context.set_mode Proof_Context.mode_abbrev
-      |> Specification.read_multi_specs (cnames_syn @ pnames_syn) intro_srcs;
+      |> Specification.read_multi_specs_abbrevs (cnames_syn @ pnames_syn) intro_srcs abbrevss;
     val (cs, ps) = chop (length cnames_syn) vars;
     val monos = Attrib.eval_thms lthy raw_monos;
     val flags =
@@ -1232,6 +1239,10 @@ fun gen_add_inductive_cmd mk_def verbose coind cnames_syn pnames_syn intro_srcs 
     lthy
     |> gen_add_inductive mk_def flags cs (map (apfst Binding.name_of o fst) ps) intrs monos
   end;
+
+fun gen_add_inductive_cmd mk_def verbose coind cnames_syn pnames_syn intro_srcs =
+  gen_add_inductive_abbrevs_cmd mk_def verbose coind cnames_syn pnames_syn intro_srcs
+    (map (K []) intro_srcs);
 
 val add_inductive = gen_add_inductive add_ind_def;
 val add_inductive_cmd = gen_add_inductive_cmd add_ind_def;
@@ -1298,10 +1309,10 @@ fun infer_intro_vars thy elim arity intros =
 
 fun gen_ind_decl mk_def coind =
   Parse.vars -- Parse.for_fixes --
-  Scan.optional Parse_Spec.where_multi_specs [] --
+  Scan.optional (Parse.where_ |-- Parse.!!! Parse_Spec.multi_specs_abbrevs) ([], []) --
   Scan.optional (\<^keyword>\<open>monos\<close> |-- Parse.!!! Parse.thms1) []
-  >> (fn (((preds, params), specs), monos) =>
-      (snd o gen_add_inductive_cmd mk_def true coind preds params specs monos));
+  >> (fn (((preds, params), (specs, abbrevss)), monos) =>
+      (snd o gen_add_inductive_abbrevs_cmd mk_def true coind preds params specs abbrevss monos));
 
 val ind_decl = gen_ind_decl add_ind_def;
 

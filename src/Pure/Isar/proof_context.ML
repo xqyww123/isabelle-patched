@@ -141,6 +141,7 @@ sig
   val marks_of: Proof.context -> {block: mark list, outer: mark list, statement: mark list}
   structure New_Marks: HOOKS
     where type arg = Proof.context and type state = unit
+  val new_marks: Proof.context -> Proof.context
   val store_marks: (term * Position.T) list -> Proof.context -> Proof.context
   val add_marks: (term * Position.T) list -> Proof.context -> Proof.context
   val merge_marks: Proof.context -> Proof.context
@@ -1195,9 +1196,10 @@ structure Marks = Proof_Data
 val marks_of = Marks.get;
 
 (*a context in which marks have taken effect: after add_marks has stored some, or read_bracket has
-  put on a bracket.  The hooks only observe it, once for the bracket of a command and once for its
-  marks: a context for a reading on trial is made invisible before its marks are added, one for the
-  patterns of a statement gets them by store_marks*)
+  put on a bracket, or a command that stores its marks by store_marks hands it on.  The hooks only
+  observe it, once for the bracket of a command and once for its marks: a context for a reading on
+  trial is made invisible before its marks are added, one for the patterns of a statement gets them
+  by store_marks*)
 structure New_Marks = Hooks(type arg = Proof.context type state = unit);
 
 fun new_marks ctxt = (New_Marks.invoke (Context.Proof ctxt) ctxt (); ctxt);

@@ -27,6 +27,9 @@ sig
     (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
   val read_multi_specs: (binding * string option * mixfix) list -> multi_specs_cmd -> Proof.context ->
     (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
+  val read_multi_specs_abbrevs: (binding * string option * mixfix) list -> multi_specs_cmd ->
+    (indexname * string) list list -> Proof.context ->
+    (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
   val axiomatization: (binding * typ option * mixfix) list ->
     (binding * typ option * mixfix) list -> term list ->
     (Attrib.binding * term) list -> theory -> (term list * thm list) * theory
@@ -153,17 +156,33 @@ fun prep_spec_open prep_var parse_prop raw_vars raw_params raw_prems raw_concl c
     fun get_pos x = maps (get_positions spec_ctxt x) props;
   in ((vars, xs, get_pos, spec), spec_ctxt) end;
 
-fun prep_specs prep_var parse_prop prep_att raw_vars raw_specss ctxt =
+(*the term bindings of a clause: the right-hand sides parsed in its context, without the
+  bracket, which stands around the propositions they go into; the later of one name counts*)
+fun parse_abbrevs ctxt raw_abbrevs =
+  let
+    val ctxt' = Proof_Context.read_bracket [] ctxt;
+    fun parse s =
+      Term.no_dummy_patterns (Syntax.parse_term ctxt' s)
+        handle TERM _ => error "Illegal dummy pattern(s) in term";
+  in fold (fn (xi, s) => AList.update (op =) (xi, parse s)) raw_abbrevs [] end;
+
+fun prep_specs prep_var parse_prop prep_att raw_vars raw_specss raw_abbrevss ctxt =
   let
     val ((vars, xs), vars_ctxt) = prep_decls prep_var raw_vars ctxt;
 
-    (*a clause is closed in its own context: the types of its own variables count*)
+    (*a clause is closed in its own context: the types of its own variables count; its term
+      bindings stand for their right-hand sides before the closure, as in Expression.parse_elem*)
     val propss0 =
-      raw_specss |> map (fn ((_, raw_concl), raw_prems, raw_params) =>
-        let val (ys, ctxt') = vars_ctxt |> fold_map prep_var raw_params |-> Proof_Context.add_fixes
-        in ((ys, ctxt'), map (pair ctxt') (raw_concl :: raw_prems)) end);
+      (raw_specss ~~ raw_abbrevss)
+      |> map (fn (((_, raw_concl), raw_prems, raw_params), raw_abbrevs) =>
+        let
+          val (ys, ctxt') = vars_ctxt |> fold_map prep_var raw_params |-> Proof_Context.add_fixes;
+          val abbrevs = parse_abbrevs ctxt' raw_abbrevs;
+          val parse = Term.subst_Vars abbrevs o parse_prop (Expression.parse_context ctxt' abbrevs);
+        in ((ys, ctxt'), map (pair parse) (raw_concl :: raw_prems)) end);
     val props =
-      burrow (grouped 10 Par_List.map_independent (uncurry parse_prop)) (map #2 propss0)
+      burrow (grouped 10 Par_List.map_independent (fn (parse, raw_prop) => parse raw_prop))
+        (map #2 propss0)
       |> dummy_frees vars_ctxt xs
       |> map2 (fn ((ys, ctxt'), _) => fn concl :: prems => close_form ctxt' ys prems concl) propss0;
 
@@ -187,10 +206,13 @@ type multi_specs_cmd =
   ((Attrib.binding * string) * string list * (binding * string option * mixfix) list) list;
 
 fun check_multi_specs xs specs =
-  prep_specs Proof_Context.cert_var (K I) (K I) xs specs;
+  prep_specs Proof_Context.cert_var (K I) (K I) xs specs (map (K []) specs);
 
-fun read_multi_specs xs specs =
+(*abbrevss: the term bindings of each clause, in the order of the clauses*)
+fun read_multi_specs_abbrevs xs specs =
   prep_specs Proof_Context.read_var Syntax.parse_prop Attrib.check_src xs specs;
+
+fun read_multi_specs xs specs = read_multi_specs_abbrevs xs specs (map (K []) specs);
 
 end;
 
