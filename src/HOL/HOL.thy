@@ -1665,6 +1665,28 @@ lemma [induct_simp]: "x = x \<longleftrightarrow> True"
 
 end
 
+ML \<open>
+signature INDUCT_EXPORT =
+sig
+  val candidates:
+   {cases_candidates: Proof.context -> thm list -> term option list list ->
+      {rule_fact: thm option, facts: thm list, candidates: thm list},
+    induct_candidates: Proof.context -> Proof.context -> thm list ->
+      term option list list -> thm list list}
+end;
+
+structure Induct_Export: INDUCT_EXPORT =
+struct
+
+val candidates =
+ {cases_candidates = Induct.cases_candidates,
+  induct_candidates = Induct.induct_candidates};
+
+end;
+
+val _ = Theory.setup @{provide_feature Induct.candidates = Induct_Export.candidates};
+\<close>
+
 ML_file \<open>~~/src/Tools/induct_tacs.ML\<close>
 
 

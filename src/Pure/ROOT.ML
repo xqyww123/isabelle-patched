@@ -262,6 +262,7 @@ ML_file "ML/ml_compiler2.ML";
 ML_file "ML/ml_antiquotations.ML";
 ML_file "ML/dynamic_dispatcher.ML";
 ML_file "search_visibility_export.ML";
+ML_file "concept_export.ML";
 
 
 section "Bootstrap phase 3: towards theory Pure and final ML toplevel setup";
