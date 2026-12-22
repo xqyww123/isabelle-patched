@@ -14,6 +14,9 @@ sig
   type expression = (xstring * Position.T, string) expr * (binding * string option * mixfix) list
 
   (* Processing of context statements *)
+  val parse_context: Proof.context -> (indexname * 'a) list -> Proof.context
+  val check_abbrevs: Proof.context -> (indexname * term) list list -> (indexname * term) list list
+  val expand_abbrevs: (indexname * term) list -> term -> term
   val cert_statement: Element.context_i list -> Element.statement_i ->
     Proof.context -> (Attrib.binding * (term * term list) list) list * Proof.context
   val read_statement: Element.context list -> Element.statement ->
@@ -32,6 +35,9 @@ sig
   val read_declaration: expression -> (Proof.context -> Proof.context) -> Element.context list ->
     Proof.context -> (((string * typ) * mixfix) list * (string * morphism) list
       * Element.context_i list * Proof.context) * ((string * typ) list * Proof.context)
+  val class_context: sort -> Proof.context -> Proof.context
+  val add_class_locale: sort -> binding -> binding -> Bundle.name list ->
+    expression_i -> Element.context_i list -> theory -> string * local_theory
   val add_locale: binding -> binding -> Bundle.name list ->
     expression_i -> Element.context_i list -> theory -> string * local_theory
   val add_locale_cmd: binding -> binding -> Bundle.xname list ->
@@ -39,6 +45,8 @@ sig
 
   (* Processing of locale expressions *)
   val cert_goal_expression: expression_i -> Proof.context ->
+    (term list list * term list list * (string * morphism) list * (Attrib.binding * term) list list * morphism) * Proof.context
+  val cert_subclass_expression: sort -> expression_i -> Proof.context ->
     (term list list * term list list * (string * morphism) list * (Attrib.binding * term) list list * morphism) * Proof.context
   val read_goal_expression: expression -> Proof.context ->
     (term list list * term list list * (string * morphism) list * (Attrib.binding * term) list list * morphism) * Proof.context
@@ -164,6 +172,29 @@ fun make_inst x = prep_inst (K I) x;
 end;
 
 
+(* A superclass without term parameters still has the class type. *)
+
+structure Class_Context = Proof_Data
+(
+  type T = sort option;
+  fun init _ = NONE;
+);
+
+val class_context = Class_Context.put o SOME;
+
+fun class_dependency thy S (loc, phi) =
+  if null (Locale.params_of thy loc) andalso Class.is_class thy loc andalso
+      Class.base_sort thy loc <> S andalso Sign.subsort thy (S, Class.base_sort thy loc) then
+    let
+      val instT = TFrees.make1 ((Name.aT, Class.base_sort thy loc),
+        Thm.trim_context_ctyp (Thm.global_ctyp_of thy (Term.aT S)));
+    in (loc, phi $> Element.instantiate_normalize_morphism (instT, Frees.empty)) end
+  else (loc, phi);
+
+fun class_dependencies S thy deps =
+  if Locale.has_abbrevs thy (map #1 deps) then map (class_dependency thy S) deps else deps;
+
+
 (* Instantiation morphism *)
 
 fun inst_morphism params ((prfx, mandatory), insts') ctxt =
@@ -204,24 +235,67 @@ fun inst_morphism params ((prfx, mandatory), insts') ctxt =
 
 (** Parsing **)
 
-fun parse_elem prep_typ prep_term ctxt =
-  Element.map_ctxt
-   {binding = I,
-    typ = prep_typ ctxt,
-    term = prep_term (Proof_Context.set_mode Proof_Context.mode_schematic ctxt),
-    pattern = prep_term (Proof_Context.set_mode Proof_Context.mode_pattern ctxt),
-    fact = I,
-    attrib = I};
+(* Freshen only the binding's own polymorphic types, once per occurrence. *)
+fun expand_abbrevs [] = I
+  | expand_abbrevs inherited =
+      let
+        fun fresh t =
+          let
+            val instT = TVars.build (t |> (Term.fold_types o Term.fold_atyps)
+              (fn TVar (v as (xi, S)) =>
+                  if Type_Infer.is_param xi then I
+                  else TVars.add (v, Type_Infer.mk_param (serial ()) S)
+                | _ => I));
+          in Term_Subst.instantiate (instT, Vars.empty) t end;
+        fun expand (Var (xi, _)) =
+              (case AList.lookup (op =) inherited xi of
+                NONE => raise Same.SAME
+              | SOME t => fresh t)
+          | expand _ = raise Same.SAME;
+      in Term.map_aterms expand end;
 
-fun prepare_stmt prep_prop prep_obtains ctxt stmt =
+(* Each occurrence may disambiguate at a different type. *)
+fun hide_abbrevs bs =
+  fold (fn (xi, _) => Variable.unbind_term xi #>
+    Variable.declare_constraints (Var (xi, Type.mark_polymorphic dummyT))) bs;
+
+fun parse_context ctxt [] = ctxt
+  | parse_context ctxt bs =
+      hide_abbrevs bs ctxt |> Proof_Context.set_mode Proof_Context.mode_schematic;
+
+fun parse_elem prep_typ prep_term prep_prop ctxt inherited abbrevs elem =
+  let
+    val parse = (case elem of Abbrevs _ => prep_term | _ => prep_prop);
+  in
+    Element.map_ctxt
+     {binding = I,
+      typ = prep_typ ctxt,
+      term = parse (parse_context (Proof_Context.set_mode Proof_Context.mode_schematic ctxt)
+        (abbrevs @ inherited))
+        #> Term.subst_Vars abbrevs,
+      pattern = prep_prop (Proof_Context.set_mode Proof_Context.mode_pattern ctxt),
+      fact = I,
+      attrib = I} elem
+  end;
+
+fun drop_patterns (_, pats) abbrevs =
+  if null abbrevs then []
+  else fold (AList.delete (op =)) (fold Term.add_var_names pats []) abbrevs;
+
+fun update_abbrevs (Abbrevs bs) = fold (AList.update (op =)) bs
+  | update_abbrevs (Assumes asms) = fold (fold drop_patterns o snd) asms
+  | update_abbrevs (Defines defs) = fold (drop_patterns o snd) defs
+  | update_abbrevs _ = I;
+
+fun prepare_stmt prep_prop prep_obtains ctxt abbrevs stmt =
   (case stmt of
     Element.Shows raw_shows =>
       raw_shows |> (map o apsnd o map) (fn (t, ps) =>
-        (prep_prop (Proof_Context.set_mode Proof_Context.mode_schematic ctxt) t,
+        (prep_prop (parse_context (Proof_Context.set_mode Proof_Context.mode_schematic ctxt) abbrevs) t,
           map (prep_prop (Proof_Context.set_mode Proof_Context.mode_pattern ctxt)) ps))
   | Element.Obtains raw_obtains =>
       let
-        val ((_, thesis), thesis_ctxt) = Obtain.obtain_thesis ctxt;
+        val ((_, thesis), thesis_ctxt) = Obtain.obtain_thesis (parse_context ctxt abbrevs);
         val obtains = prep_obtains thesis_ctxt thesis raw_obtains;
       in map (fn (b, t) => ((b, []), [(t, [])])) obtains end);
 
@@ -245,6 +319,7 @@ fun extract_eqns es = map (mk_term o snd) es;
 fun restore_eqns (es, cs) = map2 (fn (b, _) => fn c => (b, dest_term c)) es cs;
 
 fun extract_elem (Fixes fixes) = map (#2 #> the_list #> map mk_type) fixes
+  | extract_elem (Abbrevs _) = []
   | extract_elem (Constrains csts) = map (#2 #> single #> map mk_type) csts
   | extract_elem (Assumes asms) = map (#2 #> map mk_propp) asms
   | extract_elem (Defines defs) = map (fn (_, (t, ps)) => [mk_propp (t, ps)]) defs
@@ -261,6 +336,7 @@ fun restore_elem (Fixes fixes, css) =
       (asms ~~ css) |> map (fn ((b, _), cs) => (b, map dest_propp cs)) |> Assumes
   | restore_elem (Defines defs, css) =
       (defs ~~ css) |> map (fn ((b, _), [c]) => (b, dest_propp c)) |> Defines
+  | restore_elem (elem as Abbrevs _, _) = elem
   | restore_elem (elem as Notes _, _) = elem
   | restore_elem (elem as Lazy_Notes _, _) = elem;
 
@@ -305,6 +381,7 @@ end;
 fun declare_elem prep_var (Fixes fixes) ctxt =
       let val (vars, _) = fold_map prep_var fixes ctxt
       in ctxt |> Proof_Context.add_fixes vars |> snd end
+  | declare_elem _ (Abbrevs _) ctxt = ctxt
   | declare_elem prep_var (Constrains csts) ctxt =
       ctxt |> fold_map (fn (x, T) => prep_var (Binding.name x, SOME T, NoSyn)) csts |> snd
   | declare_elem _ (Assumes _) ctxt = ctxt
@@ -331,19 +408,23 @@ fun closeup _ _ false elem = elem
   | closeup (outer_ctxt, ctxt) parms true elem =
       let
         (* FIXME consider closing in syntactic phase -- before type checking *)
-        fun close_frees t =
-          let
-            val rev_frees =
-              Term.fold_aterms (fn Free (x, T) =>
-                if Variable.is_fixed outer_ctxt x orelse AList.defined (op =) parms x then I
-                else insert (op =) (x, T) | _ => I) t [];
-          in fold (Logic.all o Free) rev_frees t end;
+        fun add_frees t =
+          Term.fold_aterms (fn Free (x, T) =>
+            if Variable.is_fixed outer_ctxt x orelse AList.defined (op =) parms x then I
+            else insert (op =) (x, T) | _ => I) t;
+        fun close_frees t = fold (Logic.all o Free) (add_frees t []) t;
 
         fun no_binds [] = []
           | no_binds _ = error "Illegal term bindings in context element";
       in
         (case elem of
-          Assumes asms => Assumes (asms |> map (fn (a, propps) =>
+          Abbrevs abbrevs =>
+            (case rev (fold (add_frees o snd) abbrevs []) of
+              [] => elem
+            | frees =>
+                error ((if length frees = 1 then "Extra variable" else "Extra variables") ^
+                  " on rhs: " ^ commas_quote (map (Syntax.string_of_term ctxt o Free) frees)))
+        | Assumes asms => Assumes (asms |> map (fn (a, propps) =>
             (a, map (fn (t, ps) => (close_frees t, no_binds ps)) propps)))
         | Defines defs => Defines (defs |> map (fn ((name, atts), (t, ps)) =>
             let val ((c, _), t') = Local_Defs.cert_def ctxt (K []) (close_frees t)
@@ -353,12 +434,31 @@ fun closeup _ _ false elem = elem
 
 in
 
-fun finish_elem _ parms _ (Fixes fixes) = Fixes (finish_fixes parms fixes)
-  | finish_elem _ _ _ (Constrains _) = Constrains []
-  | finish_elem ctxts parms do_close (Assumes asms) = closeup ctxts parms do_close (Assumes asms)
-  | finish_elem ctxts parms do_close (Defines defs) = closeup ctxts parms do_close (Defines defs)
-  | finish_elem _ _ _ (elem as Notes _) = elem
-  | finish_elem _ _ _ (elem as Lazy_Notes _) = elem;
+fun finish_elems (ctxts as (_, ctxt)) parms do_close elems =
+  let
+    fun finish (Fixes fixes) names = (Fixes (finish_fixes parms fixes), names)
+      | finish (Constrains _) names = (Constrains [], names)
+      | finish (Abbrevs bs) names =
+          let
+            val ts = Syntax.check_terms names (map #2 bs);
+            val ts' = Variable.exportT_terms (fold Variable.declare_term ts ctxt) ctxt ts;
+            val elem = closeup ctxts parms do_close (Abbrevs (map #1 bs ~~ ts'));
+            val names' = names
+              |> fold Variable.declare_names ts'
+              |> fold (Variable.declare_constraints o Logic.mk_type o TFree)
+                  (fold Term.add_tfrees ts' []);
+          in (elem, names') end
+      | finish elem names = (closeup ctxts parms do_close elem, names);
+    fun reserve (Abbrevs bs) = fold (Variable.declare_names o snd) bs
+      | reserve _ = I;
+  in
+    ctxt |> Proof_Context.set_mode Proof_Context.mode_default
+    |> fold reserve elems |> fold_map finish elems |> fst
+  end;
+
+fun check_abbrevs ctxt groups =
+  let fun dest (Abbrevs bs) = bs | dest _ = raise Match
+  in map dest (finish_elems (ctxt, ctxt) [] true (map Abbrevs groups)) end;
 
 end;
 
@@ -367,23 +467,107 @@ end;
 
 (* Interleave incremental parsing and type inference over entire parsed stretch. *)
 
+fun props_of thy (name, morph) =
+  let val (asm, defs) = Locale.specification_of thy name
+  in map (Morphism.term morph) (the_list asm @ defs) end;
+
 local
 
 fun abs_def ctxt =
   Thm.cterm_of ctxt #> Assumption.assume ctxt #> Local_Defs.abs_def_rule ctxt #> Thm.prop_of;
 
+(* As for the simplifier: no extra variables on the right-hand side. *)
+fun is_rule (lhs, rhs) =
+  subset (op =) (Term.add_tvars rhs [], Term.add_tvars lhs []) andalso
+  subset (op =) (Term.add_vars rhs [], Term.add_vars lhs []);
+
 fun prep_full_context_statement
-    parse_typ parse_prop prep_obtains prep_var_elem prep_inst prep_eqns prep_attr prep_var_inst prep_expr
+    parse_typ parse_term parse_prop prep_obtains prep_var_elem prep_inst prep_eqns
+    prep_attr prep_var_inst prep_expr
     {strict, do_close, fixed_frees} raw_import init_body raw_elems raw_stmt ctxt1 =
   let
     val thy = Proof_Context.theory_of ctxt1;
 
     val (raw_insts, fixed) = parameters_of thy strict (apfst (prep_expr ctxt1) raw_import);
 
-    fun prep_insts_cumulative (loc, (prfx, (inst, eqns))) (i, insts, eqnss, ctxt) =
+    val class_sort = Class_Context.get ctxt1;
+    val term_of = Morphism.term o Morphism.set_context thy;
+
+    (* Bindings of imported locales: the instances so far select them, as terms in the
+       parameter space of their direct import, with its index. *)
+    val seen = Locale.has_abbrevs thy (map #1 raw_insts);
+    val select = Locale.imported_abbrevs strict ctxt1;
+    fun import_terms deps =
+      map (fn (xi, (i, t)) => (xi, term_of (snd (nth deps i)) t)) (select deps);
+
+    (* Arguments are checked again after later instances have hidden these names. *)
+    val enclosing =
+      if seen then map (apsnd #2) (Vartab.dest (Variable.binds_of ctxt1)) else [];
+
+    (* A name that is no longer imported, since its instance turned out to be redundant,
+       denotes the enclosing binding again. *)
+    fun outer_terms imported inherited =
+      inherited |> map_filter (fn (xi, _) =>
+        if AList.defined (op =) imported xi then NONE
+        else Option.map (pair xi) (AList.lookup (op =) enclosing xi));
+
+    (* The types of import i that its instance determines, as inference parameters. *)
+    fun instT (loc, i) =
+      (case (class_sort, map #1 (Locale.params_of thy loc)) of
+        (SOME _, []) => TFrees.make1 ((Name.aT, Class.base_sort thy loc), Term.aT dummyS)
+      | (_, params) => TFrees.build (fold (TFrees.add_tfreesT o snd) params)
+          |> TFrees.map (fn v => fn _ => Type_Infer.param i v));
+
+    (* The other types of an imported term stay as they are. A use mentions those
+       that its type does not show, as the term written out does. *)
+    fun hidden_types inst t =
+      subtract (op =) (Term.add_tfreesT (fastype_of t) []) (rev (Term.add_tfrees t []))
+      |> filter_out (TFrees.defined (instT inst))
+      |> map (Logic.mk_type o TFree);
+
+    (* A use is a variable of the type of the closed instance. The check links it to
+       the arguments of that instance; the instance replaces it afterwards. *)
+    fun typed_var deps (xi, (i, t)) =
+      let
+        val (loc, phi) = nth deps i;
+        val typ = Term_Subst.instantiateT_frees (instT (loc, i));
+        val actual = term_of phi t;
+        val vars = Term.add_vars t [];
+        val types = hidden_types (loc, i) t;
+        val Ts = map fastype_of types @
+          map (Term.itselfT o TVar) (rev (Term.hidden_polymorphism actual)) @
+          map (fn (v, T) => typ (the_default T (AList.lookup (op =) vars v)))
+            (rev (Term.add_vars actual []));
+      in (xi, Term.list_comb (Var (xi, Ts ---> typ (fastype_of t)), types)) end;
+
+    fun expand_imported carrier deps table =
+      let
+        fun instance (i, t) =
+          let
+            val (loc, phi) = nth deps i;
+            val u = fold_rev Term.lambda (hidden_types (loc, i) t)
+              (Term.close_schematic_term (carrier (term_of phi t)));
+          in (fastype_of u, u) end;
+        fun get (Var (xi, _)) = Option.map instance (AList.lookup (op =) table xi)
+          | get _ = NONE;
+      in Envir.beta_norm o Envir.expand_term get end;
+
+    (* Finish the instances in order: an argument can refer to the instances before it. *)
+    fun finish_insts ctxt tables rewrites insts =
+      fold (fn ((table, rewrite), (loc, (prfx, args))) => fn (insts, deps, binds) =>
+        let
+          val args' = map (expand_imported I binds table) args;
+          val inst = (loc, (prfx, args'));
+          val (_, phi) = finish_inst ctxt inst;
+        in (insts @ [inst], deps @ [(loc, phi)], binds @ [(loc, phi $> rewrite)]) end)
+        ((tables ~~ rewrites) ~~ insts) ([], [], []);
+
+    fun prep_insts_cumulative (loc, (prfx, (inst, eqns)))
+        (i, insts, eqnss, tables, rewrites, (table, inherited), ctxt) =
       let
         val params = map #1 (Locale.params_of thy loc);
-        val inst' = prep_inst ctxt (map #1 params) inst;
+        val inst' = prep_inst (parse_context ctxt inherited) (map #1 params) inst
+          |> map (expand_abbrevs (inherited @ enclosing));
         val parm_types' =
           params |> map (#2 #> Logic.varifyT_global #>
               Term.map_type_tvar (fn ((x, _), S) => TVar ((x, i), S)) #>
@@ -391,42 +575,76 @@ fun prep_full_context_statement
         val inst'' = map2 Type.constraint parm_types' inst';
         val insts' = insts @ [(loc, (prfx, inst''))];
         val ((insts'', _, _, _), ctxt2) = check_autofix insts' [] [] [] ctxt;
-        val inst''' = insts'' |> List.last |> snd |> snd;
-        val (inst_morph, _) = inst_morphism params (prfx, inst''') ctxt;
-        val ctxt' = Locale.activate_declarations (loc, inst_morph) ctxt2
+        val tables' = tables @ [table];
+        val (resolved, _, binds) =
+          if seen then finish_insts ctxt tables' (rewrites @ [Morphism.identity]) insts''
+          else (insts'', [], [finish_inst ctxt (List.last insts'')]);
+        val (prior, dep as (_, inst_morph)) = split_last binds;
+        val ctxt' = Locale.activate_import dep ctxt2
           handle ERROR msg => if null eqns then error msg else
             (Locale.tracing ctxt1
              (msg ^ "\nFalling back to reading rewrites clause before activation.");
              ctxt2);
+        val ctxt' =
+          if seen andalso not (null eqns) then
+            let val bs = import_terms binds
+            in fold Variable.bind_abbrev (bs @ outer_terms bs inherited) ctxt' end
+          else ctxt';
 
         val attrss = map (apsnd (map (prep_attr ctxt)) o fst) eqns;
         val eqns' = (prep_eqns ctxt' o map snd) eqns;
         val eqnss' = [attrss ~~ eqns'];
-        val ((_, [eqns''], _, _), _) = check_autofix insts'' eqnss' [] [] ctxt';
-        val rewrite_morph = eqns'
-          |> map (abs_def ctxt')
-          |> Variable.export_terms ctxt' ctxt
-          |> Element.eq_term_morphism ctxt
-          |> Morphism.default;
-       val ctxt'' = Locale.activate_declarations (loc, inst_morph $> rewrite_morph) ctxt;
-       val eqnss' = eqnss @ [attrss ~~ Variable.export_terms ctxt' ctxt eqns'];
-      in (i + 1, insts', eqnss', ctxt'') end;
+        val ((_, [eqns''], _, _), _) = check_autofix resolved eqnss' [] [] ctxt';
+        val defs = map (abs_def ctxt') eqns' |> Variable.export_terms ctxt' ctxt;
+        val rewrite = Morphism.default o Element.eq_term_morphism ctxt;
+        val ctxt'' = Locale.activate_import (loc, inst_morph $> rewrite defs) ctxt;
+        val eqnss' = eqnss @ [attrss ~~ Variable.export_terms ctxt' ctxt eqns'];
 
-    fun prep_elem raw_elem ctxt =
+        (* Later instances can still change the inferred types of this one: its equations
+           follow them. An equation that is no rewrite rule after export leaves the
+           bindings alone, as in the body. *)
+        val k = serial ();
+        fun open_type (T as TFree (a, S)) =
+              if Variable.is_declared ctxt a then T else TVar ((a, k), S)
+          | open_type (TVar ((a, j), S)) = TVar ((a, k + j + 1), S)
+          | open_type T = T;
+        val rewrite' = defs
+          |> filter (is_rule o Logic.dest_equals o singleton (Variable.export_terms ctxt' ctxt1))
+          |> (map o Term.map_types o Term.map_atyps) open_type
+          |> rewrite;
+        val binds' = prior @ [(loc, inst_morph $> rewrite')];
+        val table' = if seen then select binds' else [];
+        val inherited' = map (typed_var binds') table' @ outer_terms table' inherited;
+      in
+        (i + 1, insts', eqnss', tables', rewrites @ [rewrite'], (table', inherited'),
+          hide_abbrevs inherited' ctxt'')
+      end;
+
+    fun prep_elem inherited raw_elem (ctxt, abbrevs) =
       let
         val ctxt' = ctxt
           |> Context_Position.set_visible false
           |> declare_elem prep_var_elem raw_elem
           |> Context_Position.restore_visible ctxt;
-        val elems' = parse_elem parse_typ parse_prop ctxt' raw_elem;
-      in (elems', ctxt') end;
+        val elem = parse_elem parse_typ parse_term parse_prop ctxt' inherited abbrevs raw_elem;
+      in (elem, (ctxt', update_abbrevs elem abbrevs)) end;
 
     val fors = fold_map prep_var_inst fixed ctxt1 |> fst;
     val ctxt2 = ctxt1 |> Proof_Context.add_fixes fors |> snd;
-    val (_, insts', eqnss', ctxt3) = fold prep_insts_cumulative raw_insts (0, [], [], ctxt2);
+    val (_, insts', eqnss', tables, rewrites, (table, inherited), ctxt3) =
+      fold prep_insts_cumulative raw_insts (0, [], [], [], [], ([], []), ctxt2);
 
-    fun prep_stmt elems ctxt =
-      check_autofix insts' [] elems (prepare_stmt parse_prop prep_obtains ctxt raw_stmt) ctxt;
+    fun map_elem _ (elem as Abbrevs _) = elem
+      | map_elem f elem = Element.map_ctxt
+          {binding = I, typ = I, term = f, pattern = I, fact = I, attrib = I} elem;
+
+    fun prep_stmt elems (ctxt, abbrevs) =
+      let
+        val concl = prepare_stmt parse_prop prep_obtains ctxt abbrevs raw_stmt
+          |> not (null abbrevs) ? (map o apsnd o map o apfst) (Term.subst_Vars abbrevs);
+        val elems' =
+          if null inherited then elems else map (map_elem (expand_abbrevs inherited)) elems;
+      in check_autofix insts' [] elems' concl ctxt end;
 
     val _ =
       if fixed_frees then ()
@@ -438,7 +656,8 @@ fun prep_full_context_statement
 
     val ((insts, _, elems', concl), ctxt4) = ctxt3
       |> init_body
-      |> fold_map prep_elem raw_elems
+      |> rpair []
+      |> fold_map (prep_elem inherited) raw_elems
       |-> prep_stmt;
 
 
@@ -450,23 +669,52 @@ fun prep_full_context_statement
 
     val fors' = finish_fixes parms fors;
     val fixed = map (fn (b, SOME T, mx) => ((Binding.name_of b, T), mx)) fors';
-    val deps = map (finish_inst ctxt5) insts;
-    val elems'' = map (finish_elem (ctxt1, ctxt5) parms do_close) elems';
+    val (_, deps, binds) =
+      if seen then finish_insts ctxt5 tables rewrites insts
+      else ([], map (finish_inst ctxt5) insts, []);
+    fun defining (Fixes (_ :: _)) = true
+      | defining (Assumes (_ :: _)) = true
+      | defining _ = false;
+    val imports = if seen then import_terms binds else [];
+    val (carrier, rhs_ctxt) =
+      (case if null imports andalso not (exists (fn Abbrevs _ => true | _ => false) elems')
+          then NONE else class_sort of
+        NONE => (I, ctxt5)
+      | SOME proto =>
+          let
+            (* A lone constrains is checked but does not define the class sort. *)
+            val S = if exists defining elems' then
+                the_default proto (Variable.def_sort ctxt5 (Name.aT, ~1))
+              else proto;
+            val T = Term.aT S;
+            val carrier = Term.map_type_tfree (K T);
+            val ctxt = ctxt5 |> Variable.declare_typ T
+              |> fold (Variable.declare_constraints o Free o apsnd carrier) parms;
+          in (Term.map_types carrier, ctxt) end);
+    val imports' = map (apsnd carrier) imports;
+    (* The body fixes the types of imported assumptions as well. *)
+    val ctxt6 = rhs_ctxt
+      |> fold (fold Variable.declare_names o props_of thy) deps
+      |> fold Variable.bind_abbrev imports';
 
-  in ((fixed, deps, eqnss', elems'', concl), (parms, ctxt5)) end;
+    (* the uses of imported bindings in the checked header *)
+    val resolve = if null table then I else expand_imported carrier binds table;
+    val elems'' = finish_elems (ctxt1, ctxt6) parms do_close (map (map_elem resolve) elems');
+
+  in ((fixed, deps, eqnss', elems'', concl), (parms, ctxt5, imports')) end;
 
 in
 
 fun cert_full_context_statement x =
-  prep_full_context_statement (K I) (K I) Obtain.cert_obtains
+  prep_full_context_statement (K I) (K I) (K I) Obtain.cert_obtains
     Proof_Context.cert_var make_inst Syntax.check_props (K I) Proof_Context.cert_var (K I) x;
 
 fun cert_read_full_context_statement x =
-  prep_full_context_statement Syntax.parse_typ Syntax.parse_prop Obtain.parse_obtains
+  prep_full_context_statement Syntax.parse_typ Syntax.parse_term Syntax.parse_prop Obtain.parse_obtains
     Proof_Context.read_var make_inst Syntax.check_props (K I) Proof_Context.cert_var (K I) x;
 
 fun read_full_context_statement x =
-  prep_full_context_statement Syntax.parse_typ Syntax.parse_prop Obtain.parse_obtains
+  prep_full_context_statement Syntax.parse_typ Syntax.parse_term Syntax.parse_prop Obtain.parse_obtains
     Proof_Context.read_var parse_inst Syntax.read_props Attrib.check_src Proof_Context.read_var check_expr x;
 
 end;
@@ -504,14 +752,15 @@ local
 
 fun prep_declaration prep activate raw_import init_body raw_elems ctxt =
   let
-    val ((fixed, deps, eqnss, elems, _), (parms, ctxt0)) =
+    val ((fixed, deps, eqnss, elems, _), (parms, ctxt0, imports)) =
       prep {strict = false, do_close = true, fixed_frees = false}
         raw_import init_body raw_elems (Element.Shows []) ctxt;
     val _ = null (flat eqnss) orelse error "Illegal rewrites clause(s) in declaration of locale";
     (* Declare parameters and imported facts *)
     val ctxt' = ctxt
       |> fix_params fixed
-      |> fold (Context.proof_map o Locale.activate_facts NONE) deps;
+      |> fold (Context.proof_map o Locale.activate_facts NONE) deps
+      |> fold Variable.bind_abbrev imports;
     val (elems', ctxt'') = ctxt'
       |> Proof_Context.set_stmt true
       |> fold_map activate elems
@@ -531,17 +780,14 @@ end;
 
 local
 
-fun props_of thy (name, morph) =
-  let val (asm, defs) = Locale.specification_of thy name
-  in map (Morphism.term morph) (the_list asm @ defs) end;
-
-fun prep_goal_expression prep expression ctxt =
+fun prep_goal_expression prep adjust_deps expression ctxt =
   let
     val thy = Proof_Context.theory_of ctxt;
 
-    val ((fixed, deps, eqnss, _, _), _) =
+    val ((fixed, raw_deps, eqnss, _, _), _) =
       prep {strict = true, do_close = true, fixed_frees = true} expression I []
         (Element.Shows []) ctxt;
+    val deps = adjust_deps thy raw_deps;
     (* proof obligations *)
     val propss = map (props_of thy) deps;
     val eq_propss = (map o map) snd eqnss;
@@ -561,8 +807,10 @@ fun prep_goal_expression prep expression ctxt =
 
 in
 
-fun cert_goal_expression x = prep_goal_expression cert_full_context_statement x;
-fun read_goal_expression x = prep_goal_expression read_full_context_statement x;
+fun cert_goal_expression x = prep_goal_expression cert_full_context_statement (K I) x;
+fun read_goal_expression x = prep_goal_expression read_full_context_statement (K I) x;
+fun cert_subclass_expression S =
+  prep_goal_expression cert_full_context_statement (class_dependencies S);
 
 end;
 
@@ -603,6 +851,7 @@ fun bind_def ctxt eq (env, eqs) =
    *)
 
 fun eval_text _ _ (Fixes _) text = text
+  | eval_text _ _ (Abbrevs _) text = text
   | eval_text _ _ (Constrains _) text = text
   | eval_text _ is_ext (Assumes asms)
         (((exts, exts'), (ints, ints')), (env, defs)) =
@@ -799,7 +1048,7 @@ fun defines_to_notes ctxt (Defines defs) =
 
 val is_hyp = fn Assumes _ => true | Defines _ => true | _ => false;
 
-fun gen_add_locale prep_include prep_decl
+fun gen_add_locale prep_include prep_decl class_sort
     binding raw_predicate_binding raw_includes raw_import raw_body thy =
   let
     val name = Sign.full_name thy binding;
@@ -849,7 +1098,7 @@ fun gen_add_locale prep_include prep_decl
             [Attrib.internal \<^here> (K Locale.witness_add)])])])]
       else [];
 
-    val notes' =
+    val elems =
       body_elems
       |> map (Element.transfer_ctxt thy')
       |> map (defines_to_notes pred_ctxt)
@@ -857,24 +1106,30 @@ fun gen_add_locale prep_include prep_decl
       |> (fn elems =>
         fold_map assumes_to_notes elems (map (Element.conclude_witness pred_ctxt) a_axioms))
       |> fst
-      |> map (Element.transform_ctxt b_satisfy)
-      |> map_filter (fn Notes notes => SOME notes | _ => NONE);
+      |> map (Element.transform_ctxt b_satisfy);
 
-    val deps' = map (fn (l, morph) => (l, morph $> b_satisfy)) deps;
+    fun add_elem (Notes (kind, facts)) = Local_Theory.notes_kind kind facts #> snd
+      | add_elem (Abbrevs bs) = Locale.add_abbrevs name (Binding.pos_of binding) bs
+      | add_elem _ = I;
+
+    val deps' = deps
+      |> (case class_sort of NONE => I | SOME S => class_dependencies S thy)
+      |> map (fn (l, morph) => (l, morph $> b_satisfy));
     val axioms = map (Element.conclude_witness pred_ctxt) b_axioms;
 
     val loc_ctxt = thy'
       |> Locale.register_locale binding (extra_tfrees, params)
           (asm, rev defs) (a_intro, b_intro) axioms hyp_spec [] (rev notes) (rev deps')
       |> Named_Target.init includes name
-      |> fold (fn (kind, facts) => Local_Theory.notes_kind kind facts #> snd) notes';
+      |> fold add_elem elems;
 
   in (name, loc_ctxt) end;
 
 in
 
-val add_locale = gen_add_locale (K I) cert_declaration;
-val add_locale_cmd = gen_add_locale Bundle.check_name read_declaration;
+fun add_class_locale S = gen_add_locale (K I) cert_declaration (SOME S);
+val add_locale = gen_add_locale (K I) cert_declaration NONE;
+val add_locale_cmd = gen_add_locale Bundle.check_name read_declaration NONE;
 
 end;
 
