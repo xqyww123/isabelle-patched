@@ -51,11 +51,13 @@ fun reserve_input ctxt =
   Syntax.parse_input (Context_Position.set_visible false ctxt)
     (fold reserve_xml) (K Markup.empty) reserve_source;
 
-(*Only the header is re-lexed after renaming. Avoid literals of its inner syntax.*)
+(*Avoid literals, because the header is re-lexed after renaming, and syntax constants,
+  because AST rules identify a variable with a constant of the same name.*)
 fun fresh_names syntax params used =
   let
+    fun reserved a = Syntax.is_keyword syntax a orelse Syntax.is_const syntax a;
     val names = Name.invent_types used params;
-    val bad = filter (Syntax.is_keyword syntax o Name.internal o #1) names;
+    val bad = filter (reserved o Name.internal o #1) names;
   in
     if null bad then map (fn (x, a) => (a, Name.internal x)) names
     else fresh_names syntax params (fold (Name.declare o #1) bad used)
