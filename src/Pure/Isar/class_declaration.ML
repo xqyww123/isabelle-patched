@@ -124,17 +124,23 @@ fun prep_class_elems prep_decl ctxt sups raw_elems =
       if null sups then Sign.defaultS thy
       else fold inter_sort (map (Class.base_sort thy) sups) [];
     val is_param = member (op =) (map fst (Class.these_params thy sups));
+    val operations = Class.these_operations thy sups;
     val base_constraints = (map o apsnd)
       (map_type_tfree (K (TVar ((Name.aT, 0), proto_base_sort))) o fst o fst o snd)
-        (Class.these_operations thy sups);
-    val singleton_fixate = burrow_types (fn Ts =>
+        operations;
+    fun singleton_fixate context = burrow_types (fn Ts =>
       let
         val tfrees = fold Term.add_tfreesT Ts [];
         val inferred_sort =
           (fold o fold_atyps) (fn TVar (_, S) => inter_sort S | _ => I) Ts [];
         val fixate_sort =
           (case tfrees of
-            [] => inferred_sort
+            [] =>
+              if Proof_Context.get_mode context = Proof_Context.mode_default then
+                (case Variable.def_sort context (Name.aT, ~1) of
+                  SOME S => if Sorts.sort_le algebra (S, inferred_sort) then S else inferred_sort
+                | NONE => inferred_sort)
+              else inferred_sort
           | [(a, S)] =>
               if a <> Name.aT then
                 error ("No type variable other than " ^ Name.aT ^ " allowed in class specification")
@@ -171,14 +177,16 @@ fun prep_class_elems prep_decl ctxt sups raw_elems =
     val init_class_body =
       fold (Proof_Context.add_const_constraint o apsnd SOME) base_constraints
       #> Class.redeclare_operations thy sups
-      #> Context.proof_map (Syntax_Phases.term_check 0 "singleton_fixate" (K singleton_fixate));
+      #> Context.proof_map (Syntax_Phases.term_check 0 "singleton_fixate" singleton_fixate);
     val ((raw_supparams, _, raw_inferred_elems, _), _) =
       ctxt
       |> Context.proof_map (Syntax_Phases.term_check 0 "unify_params" (K unify_params))
       |> Proof_Context.refuse_marks
+      |> Expression.class_context proto_base_sort
       |> prep_decl raw_supexpr init_class_body raw_elems;
     fun filter_element (Element.Fixes []) = NONE
       | filter_element (e as Element.Fixes _) = SOME e
+      | filter_element (Element.Abbrevs _) = NONE
       | filter_element (Element.Constrains []) = NONE
       | filter_element (e as Element.Constrains _) = SOME e
       | filter_element (Element.Assumes []) = NONE
@@ -210,7 +218,23 @@ fun prep_class_elems prep_decl ctxt sups raw_elems =
       (Expression.Positional (map (SOME o mk_param) (Locale.params_of thy sup)), [])))) sups,
         map (fn (c, T) => (Binding.name c, SOME T, NoSyn)) supparams);
 
-  in (base_sort, supparam_names, supexpr, inferred_elems) end;
+    (* The first pass still represents inherited operations by constants. *)
+    val raw_abbrevs = maps (fn Element.Abbrevs bs => bs | _ => []) raw_inferred_elems;
+    val abbrevs =
+      if null raw_abbrevs orelse null operations then raw_abbrevs
+      else
+        let
+          val prepT = Term.map_type_tfree (K (Term.aT base_sort));
+          fun reverse_op (c, (_, ((T, t), _))) = (Const (c, prepT T), Term.map_types prepT t);
+          val rewrite = Pattern.rewrite_term_yoyo thy (map reverse_op operations) [];
+          val bs = map (apsnd rewrite) raw_abbrevs;
+          (* Concrete operations still require their original class constraints. *)
+          val residual = fold (Term.add_consts o snd) bs []
+            |> filter (AList.defined (op =) operations o fst);
+          val _ = Type_Infer_Context.infer_types ctxt (map Const residual);
+        in bs end;
+
+  in (base_sort, supparam_names, supexpr, inferred_elems, abbrevs) end;
 
 val cert_class_elems = prep_class_elems Expression.cert_declaration;
 val read_class_elems = prep_class_elems Expression.cert_read_declaration;
@@ -237,7 +261,8 @@ fun prep_class_spec prep_class prep_include prep_class_elems ctxt raw_supclasses
     (* infer types and base sort *)
     val includes = map (prep_include ctxt) raw_includes;
     val includes_ctxt = Bundle.includes includes ctxt;
-    val (base_sort, supparam_names, supexpr, inferred_elems) = prep_class_elems includes_ctxt sups raw_elems;
+    val (base_sort, supparam_names, supexpr, inferred_elems, abbrevs) =
+      prep_class_elems includes_ctxt sups raw_elems;
     val sup_sort = inter_sort base_sort sups;
 
     (* process elements as class specification *)
@@ -262,7 +287,10 @@ fun prep_class_spec prep_class prep_include prep_class_elems ctxt raw_supclasses
       | fork_syn x = pair x;
     val (elems, global_syntax) = fold_map fork_syn syntax_elems [];
 
-  in (((sups, supparam_names), (sup_sort, base_sort, supexpr)), (includes, elems, global_syntax)) end;
+  in
+    (((sups, supparam_names), (sup_sort, base_sort, supexpr)),
+      (includes, elems, global_syntax, abbrevs))
+  end;
 
 val cert_class_spec = prep_class_spec (K I) (K I) cert_class_elems;
 val read_class_spec = prep_class_spec Proof_Context.read_class Bundle.check_name read_class_elems;
@@ -329,13 +357,15 @@ fun gen_class prep_class_spec b raw_includes raw_supclasses raw_elems thy =
   let
     val class = Sign.full_name thy b;
     val ctxt = Proof_Context.init_global thy;
-    val (((sups, supparam_names), (supsort, base_sort, supexpr)), (includes, elems, global_syntax)) =
+    val (((sups, supparam_names), (supsort, base_sort, supexpr)),
+      (includes, elems, global_syntax, abbrevs)) =
       prep_class_spec ctxt raw_supclasses raw_includes raw_elems;
     val of_class_binding = Binding.qualify_name true b "intro_of_class";
   in
     thy
-    |> Expression.add_locale b (Binding.qualify true "class" b) includes supexpr elems
-    |> snd |> Local_Theory.exit_global
+    |> Expression.add_class_locale base_sort b (Binding.qualify true "class" b) includes supexpr elems
+    |> snd
+    |> Local_Theory.exit_global
     |> adjungate_axclass b class base_sort sups supsort supparam_names global_syntax
     |-> (fn (param_map, params, assm_axiom) =>
        `(fn thy => calculate thy class sups base_sort param_map assm_axiom)
@@ -353,6 +383,7 @@ fun gen_class prep_class_spec b raw_includes raw_supclasses raw_elems thy =
       end)))
     |> (fn thy => thy |> Config.get_global thy Locale.hide_class_locales ? Locale.hide class)
     |> Named_Target.init includes class
+    |> Locale.add_abbrevs class (Binding.pos_of b) abbrevs
     |> pair class
   end;
 
@@ -381,7 +412,7 @@ fun gen_subclass prep_class do_proof raw_sup lthy =
 
     val expr = ([(sup, (("", false), (Expression.Positional [], [])))], []);
     val (([props], _, deps, _, export), goal_ctxt) =
-      Expression.cert_goal_expression expr lthy;
+      Expression.cert_subclass_expression (Class.base_sort thy sub) expr lthy;
     val some_prop = try the_single props;
     val some_dep_morph = try the_single (map snd deps);
     fun after_qed some_wit =

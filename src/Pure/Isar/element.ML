@@ -17,6 +17,7 @@ sig
   type statement_i = (typ, term) stmt
   datatype ('typ, 'term, 'fact) ctxt =
     Fixes of (binding * 'typ option * mixfix) list |
+    Abbrevs of (indexname * 'term) list |
     Constrains of (string * 'typ) list |
     Assumes of (Attrib.binding * ('term * 'term list) list) list |
     Defines of (Attrib.binding * ('term * 'term list)) list |
@@ -82,6 +83,7 @@ type statement_i = (typ, term) stmt;
 
 datatype ('typ, 'term, 'fact) ctxt =
   Fixes of (binding * 'typ option * mixfix) list |
+  Abbrevs of (indexname * 'term) list |
   Constrains of (string * 'typ) list |
   Assumes of (Attrib.binding * ('term * 'term list) list) list |
   Defines of (Attrib.binding * ('term * 'term list)) list |
@@ -94,6 +96,7 @@ type context_i = (typ, term, thm list) ctxt;
 
 fun map_ctxt {binding, typ, term, pattern, fact, attrib} =
   fn Fixes fixes => Fixes (fixes |> map (fn (x, T, mx) => (binding x, Option.map typ T, mx)))
+   | Abbrevs abbrevs => Abbrevs (map (apsnd term) abbrevs)
    | Constrains xs => Constrains (xs |> map (fn (x, T) =>
       (Variable.check_name (binding (Binding.name x)), typ T)))
    | Assumes asms => Assumes (asms |> map (fn ((a, atts), propps) =>
@@ -189,6 +192,8 @@ fun gen_pretty_ctxt show_attribs ctxt =
           Pretty.brk 1 :: prt_typ T :: prt_mixfix mx)
       | prt_fix (x, NONE, mx) = Pretty.block (prt_name (Binding.name_of x) :: prt_mixfix mx);
     fun prt_constrain (x, T) = prt_fix (Binding.name x, SOME T, NoSyn);
+    fun prt_abbrev (xi, t) =
+      Pretty.block [Pretty.str (Term.string_of_vname xi), Pretty.str " =", Pretty.brk 1, prt_term t];
 
     fun prt_asm (a, ts) =
       Pretty.block (Pretty.breaks (prt_binding a ":" @ map (prt_term o fst) ts));
@@ -205,6 +210,7 @@ fun gen_pretty_ctxt show_attribs ctxt =
       | notes_kind kind = "notes " ^ kind;
   in
     fn Fixes fixes => pretty_items "fixes" "and" (map prt_fix fixes)
+     | Abbrevs abbrevs => pretty_items "abbrevs" "and" (map prt_abbrev abbrevs)
      | Constrains xs => pretty_items "constrains" "and" (map prt_constrain xs)
      | Assumes asms => pretty_items "assumes" "and" (map prt_asm asms)
      | Defines defs => pretty_items "defines" "and" (map prt_def defs)
@@ -461,6 +467,7 @@ fun eq_morphism _ [] = NONE
 (* init *)
 
 fun init (Fixes fixes) = Context.map_proof (Proof_Context.add_fixes fixes #> #2)
+  | init (Abbrevs abbrevs) = Context.mapping I (fold Variable.bind_abbrev abbrevs)
   | init (Constrains _) = I
   | init (Assumes asms) = Context.map_proof (fn ctxt =>
       let
