@@ -50,11 +50,6 @@ sig
   structure Short_Name_Consts: HOOKS
     where type arg = Proof.context * string and type state = string list
   val short_name_consts: Proof.context -> string -> string list
-  structure Printable_Type: HOOKS
-    where type arg = Proof.context * string and type state = bool
-  val printable_type: Proof.context -> string -> bool
-  structure Short_Type_Name: HOOKS
-    where type arg = Proof.context * string and type state = xstring option
   val exclude_consts: Symset.T -> Proof.context -> Proof.context
   val defs_context: Proof.context -> Defs.context
   val intern_class: Proof.context -> xstring -> string
@@ -136,8 +131,7 @@ sig
     (term list list * (indexname * term) list * (term * Position.T) list)
   val read_propp: Proof.context -> (string * string list) list list ->
     (term list list * (indexname * term) list * (term * Position.T) list)
-  type mark =
-    {term: term, pos: Position.T, proposition: bool, consts: Consts.T, type_space: Name_Space.T}
+  type mark = {term: term, pos: Position.T, proposition: bool, consts: Consts.T}
   val marks_of: Proof.context -> {block: mark list, outer: mark list, statement: mark list}
   structure New_Marks: HOOKS
     where type arg = Proof.context and type state = unit
@@ -463,17 +457,6 @@ fun short_name_consts ctxt x = Short_Name_Consts.invoke (Context.Proof ctxt) (ct
 fun exclude_consts names2 =
   map_consts (fn (names1, consts, thy_consts) => (Symset.union names1 names2, consts, thy_consts));
 
-(*whether a type may print by the name x: a package that reads some type names in its own way
-  refuses those that would not read back*)
-structure Printable_Type = Hooks(type arg = Proof.context * string type state = bool);
-
-fun printable_type ctxt x = Printable_Type.invoke (Context.Proof ctxt) (ctxt, x) true;
-
-(*the short name by which a type constructor is written in a type here: a package that reads some
-  type names in its own way gives one that reads back as this type constructor with the same
-  arguments*)
-structure Short_Type_Name = Hooks(type arg = Proof.context * string type state = xstring option);
-
 
 (* name spaces *)
 
@@ -487,25 +470,14 @@ val intern_type = Name_Space.intern o type_space;
 val intern_const = Name_Space.intern o const_space;
 
 fun extern_class ctxt = Name_Space.extern ctxt (class_space ctxt);
-fun extern_type ctxt = Name_Space.extern_if (printable_type ctxt) ctxt (type_space ctxt);
+fun extern_type ctxt = Name_Space.extern ctxt (type_space ctxt);
 fun extern_const ctxt = Name_Space.extern_if (printable_const ctxt) ctxt (const_space ctxt);
 fun extern_fixed ctxt x = if Name.is_skolem x then Variable.revert_fixed ctxt x else x;
-
-(*a type constructor as a type is printed: by its short name where a package gives one, except
-  under names_long; otherwise as extern_type, which also serves where only the name of a type
-  constructor is read*)
-fun extern_type_syntax ctxt c =
-  (case
-    if Config.get ctxt Name_Space.names_long then NONE
-    else Short_Type_Name.invoke (Context.Proof ctxt) (ctxt, c) NONE
-   of
-    SOME x => x
-  | NONE => extern_type ctxt c);
 
 fun extern_entity ctxt =
   Lexicon.unmark_entity
    {case_class = extern_class ctxt,
-    case_type = extern_type_syntax ctxt,
+    case_type = extern_type ctxt,
     case_const = extern_const ctxt,
     case_fixed = extern_fixed ctxt,
     case_default = I};
@@ -1171,16 +1143,14 @@ val bind_term = maybe_bind_term o apsnd SOME;
 
 (* the slot *)
 
-(*a stored mark, with the constants and the type names of the context where it took effect;
+(*a stored mark, with the constants of the context where it took effect;
   its term is checked in the block and outer parts of the slot, parsed in the statement part
   and in the bracket of a command.  proposition: the term is the proposition after which the mark
   is written, not a structure; only a mark of the statement part can be one.*)
-type mark =
-  {term: term, pos: Position.T, proposition: bool, consts: Consts.T, type_space: Name_Space.T};
+type mark = {term: term, pos: Position.T, proposition: bool, consts: Consts.T};
 
 fun stored_mark ctxt {term, pos, proposition} : mark =
-  {term = term, pos = pos, proposition = proposition, consts = consts_of ctxt,
-    type_space = type_space ctxt};
+  {term = term, pos = pos, proposition = proposition, consts = consts_of ctxt};
 
 fun stored_marks ctxt : (term * Position.T) list -> mark list =
   map (fn (t, pos) => stored_mark ctxt {term = t, pos = pos, proposition = false});
@@ -1413,9 +1383,8 @@ fun merge_bracket ctxt =
           #2 (Syntax.check_terms_marks ctxt'
             (map (fn {term, pos, ...}: mark => structure_mark pos term) bracket));
         val marks =
-          map2 (fn {pos, proposition, consts, type_space, ...}: mark => fn (t, _) =>
-            {term = t, pos = pos, proposition = proposition, consts = consts,
-              type_space = type_space}) bracket checked
+          map2 (fn {pos, proposition, consts, ...}: mark => fn (t, _) =>
+            {term = t, pos = pos, proposition = proposition, consts = consts}) bracket checked
           |> filter (fn {term, ...} =>
               forall (Variable.is_fixed ctxt') (Term.add_free_names term []));
       in

@@ -660,7 +660,7 @@ fun prep_full_context_statement
     val (_, insts', eqnss', tables, rewrites, (table, inherited), ctxt3) =
       fold prep_insts_cumulative raw_insts (0, [], [], [], [], ([], []), ctxt2);
 
-    (*the marks of a piece hold for the type names of the pieces after it.  abbrevs: the
+    (*the marks of a piece hold for the pieces after it.  abbrevs: the
       variables of abbrevs and of structure "(is ?X)" so far, each with its latest term as
       parsed; it stands for that term in the parsed terms after it, until an "(is ...)" pattern
       of assumes or defines names it*)
