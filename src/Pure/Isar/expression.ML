@@ -14,7 +14,7 @@ sig
   type expression = (xstring * Position.T, string) expr * (binding * string option * mixfix) list
 
   (* Processing of context statements *)
-  val parse_context: Proof.context -> (indexname * 'a) list -> Proof.context
+  val parse_context: Proof.context -> (indexname * term) list -> Proof.context
   val check_abbrevs: Proof.context -> (indexname * term) list list -> (indexname * term) list list
   val expand_abbrevs: (indexname * term) list -> term -> term
   val cert_statement: Element.context_i list -> Element.statement_i ->
@@ -261,7 +261,8 @@ fun hide_abbrevs bs =
 
 fun parse_context ctxt [] = ctxt
   | parse_context ctxt bs =
-      hide_abbrevs bs ctxt |> Proof_Context.set_mode Proof_Context.mode_schematic;
+      hide_abbrevs bs ctxt |> Proof_Context.set_mode Proof_Context.mode_schematic
+      |> Syntax_Phases.set_disambiguation (expand_abbrevs bs);
 
 fun read_structure ctxt m =
   let val (t, pos) = Proof_Context.read_structure_mark ctxt m
