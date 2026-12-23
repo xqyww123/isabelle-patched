@@ -25,10 +25,10 @@ sig
   val infer: Proof.context -> term list -> term list
   val infer_counts: Proof.context -> term list -> (string * int) list
   val infer_operation_counts: Proof.context -> term list -> (string * int) list
-  val plain_reading: Proof.context -> (int list * term) list -> term list -> term list option
   val audit_reading: (Proof.context -> term list -> term list) -> Proof.context -> term list ->
-   {reading: term list Exn.result, inference: string, decisions: (int list * term) list,
-    failed: int list list, relative: (unit -> term list) option}
+   {reading: term list Exn.result, inference: string,
+    decisions: (int list * term) list, failed: int list list, refined: (int list * typ) list,
+    relative: (unit -> term list) option, plain: (unit -> term list option) option}
   val check: term list -> Proof.context -> (term list * Proof.context) option
 end;
 
@@ -613,8 +613,8 @@ fun apply_coercion co u =
       in rename (subst 0 body) u end
   | _ => co $ u);
 
-(*the markers for Deferred_Node.write_batch_by: a marker becomes the coercion that build gives for
-  it (none: the identity), or nothing without build*)
+(*the markers (Deferred_Node.markers): a marker becomes the coercion that build gives for it
+  (none: the identity), or nothing without build*)
 fun write_markers build (Free (x, Type ("fun", [S, T])) $ u) =
       (case dest_marker x of
         SOME m =>
@@ -633,11 +633,24 @@ fun dest_point (Free (x, Type ("fun", [S, T])) $ u) =
       Option.map (fn m => ((m, S, T), u)) (dest_marker x)
   | dest_point _ = NONE;
 
-(*the working batch as the first-use pass and the errors read it: its insertion points kept,
-  decided nodes written out, undecided ones as their heads applied to their arguments*)
-fun working_batch (st: state) =
-  Deferred_Node.write_batch_by true (#nodes st) (write_markers (SOME keep_marker)) (K false)
-    (K (curry Term.list_comb));
+(*a term of the working batch without its insertion points and obligations*)
+fun strip_points (t as f $ u) =
+      (case dest_point t of SOME (_, v) => strip_points v | NONE => strip_points f $ strip_points u)
+  | strip_points (Abs (x, T, b)) = Abs (x, T, strip_points b)
+  | strip_points t = t;
+
+(*terms of the working batch at depth d in the form given: its insertion points kept, decided
+  nodes written as form says, undecided ones as their heads applied to their arguments*)
+fun working_terms (st: state) form d =
+  Deferred_Node.write_terms_by form true (#nodes st) (write_markers (SOME keep_marker)) (K false)
+    (K (curry Term.list_comb)) d;
+
+(*the working batch as the errors read it: decided nodes written out*)
+fun working_batch st = working_terms st Deferred_Node.Reading 0;
+
+(*the working batch as the first-use pass reads it (7.3): decided nodes unreduced, an argument
+  that the decided term does not use with the node's insertion point at it*)
+fun pass_batch st = working_terms st Deferred_Node.Unreduced_Points 0;
 
 
 (* the places of an error (12) *)
@@ -665,10 +678,6 @@ fun own_type tye bs t =
     Abs (x, S, b) => S --> own_type tye ((x, S) :: bs) b
   | _ => type_under tye bs (case dest_point t of SOME (_, u) => u | NONE => t));
 
-fun without_points t =
-  the_single (Deferred_Node.write_batch_by true Nodetab.empty (write_markers NONE) (K false)
-    (K (curry Term.list_comb)) [t]);
-
 (*the application at the insertion point or obligation m of the terms bts, each under its
   binders; for a point around the body of an abstraction, the constraint around the abstraction.
   The operator at the type it is used at, unless m is its own point; the operand at its own type*)
@@ -676,8 +685,8 @@ fun find_place tye m bts : place option =
   let
     fun is_m t = (case dest_point t of SOME ((m', _, _), _) => m = m' | NONE => false);
     fun place bs f u =
-      SOME (bs, (without_points f, (if is_m f then own_type else type_under) tye bs f),
-        (without_points u, own_type tye bs u));
+      SOME (bs, (strip_points f, (if is_m f then own_type else type_under) tye bs f),
+        (strip_points u, own_type tye bs u));
     fun find bs outer t =
       (case t of
         Abs (x, S, b) => if is_m b then outer else find ((x, S) :: bs) outer b
@@ -712,7 +721,7 @@ fun places_text bare ctxt tye places =
 fun place_terms (st: state) batch =
   map (pair []) (working_batch st batch) @
     Nodetab.fold_rev (fn (_, ({spine, binders, ...}, Done _)) =>
-        cons (binders, the_single (working_batch st [spine]))
+        cons (binders, the_single (working_terms st Deferred_Node.Reading (length binders) [spine]))
       | _ => I) (#nodes st) [];
 
 (*the places of the markers ms, in the order of the markers*)
@@ -2333,7 +2342,7 @@ fun first_uses (env: env) (ops: 'st ops) chosen st =
         if null free then (false, chosen, st)
         else
           let
-            val (items, ordered) = first_use_reading env start (working_batch core batch) free;
+            val (items, ordered) = first_use_reading env start (pass_batch core batch) free;
             fun run not_taken [] st' = (false, chosen, #map_first_use_idx ops (keep not_taken) st')
               | run not_taken Ts st' =
                   let
@@ -3416,9 +3425,8 @@ fun apply_log (env: env) (fst as {fields, data}: fstate) : fstate =
     fun nodes_of tab p = Nodetab.fold (Nodetab.insert_set o #1) (node_occurrences tab p);
     fun marked (i, _) =
       if Nodetab.defined (#nodes core) i then
-        (case #1 (Deferred_Node.open_parent (count node_looks) i (#nodes core)) of
-          SOME j => Nodetab.insert_set j
-        | NONE => I)
+        fold Nodetab.insert_set
+          (#1 (Deferred_Node.open_parents (count node_looks) i (#nodes core)))
       else I;  (*dropped from the copy of a final round*)
     val touched_nodes =
       #touched_nodes data
@@ -4098,52 +4106,50 @@ fun first_written_types (env: env) ts st =
 (** generation of constraints **)
 
 
-(*the term with its insertion points marked, and its type, under the binders bs and below the node
-  parent; coerce: coercions are permitted at the top.  detect: a deferred node is recorded, under
-  the number that number gives, and a reference to it stands for it (11.4).  at_free c x: a free
-  variable x is reached where the permission is c.  deciding: the node whose decided application
-  this is, whose arguments the places of errors show as written*)
-fun generate_by (env: env) detect number at_free deciding coerce bs parent =
+(*the term with its insertion points marked, and its type, under the binders bs and below the nodes
+  parents; coerce: coercions are permitted at the top.  detect: a deferred node is recorded, under
+  the number that number gives, and a reference to it stands for it (11.4)*)
+fun generate_by (env: env) detect number coerce bs parents =
   let
     (*f, whose clash gets the application of t to u under bs*)
     fun at_app st (bs, (t, T), (u, U)) =
       at_places env st (fn () =>
-        let val write = Deferred_Node.user_text (#nodes st) (write_markers NONE) deciding bs
+        let val write = Deferred_Node.user_text (#nodes st) (write_markers NONE) bs
         in [(bs, (write t, T), (write u, U))] end);
 
     (*a term of type T where U is expected*)
     fun expect coerce (T, U) t st =
       if coerce then insertion_point (T, U) t st else (t, equate env (T, U) st);
 
-    fun gen bs coerce parent t st =
+    fun gen bs coerce parents t st =
       (case if detect then node_of (#ctxt env) (#kinds env) t else NONE of
-        SOME (kind, h, args) => node bs coerce parent kind h args st
-      | NONE => gen' bs coerce parent t st)
+        SOME (kind, h, args) => node bs coerce parents kind h args st
+      | NONE => gen' bs coerce parents t st)
 
     and gen' _ _ _ (t as Const (_, T)) st = (t, T, st)
-      | gen' _ coerce _ (t as Free (x, T)) st = (at_free coerce x; (t, T, st))
+      | gen' _ _ _ (t as Free (_, T)) st = (t, T, st)
       | gen' _ _ _ (t as Var (_, T)) st = (t, T, st)
       | gen' bs _ _ (t as Bound i) st =
           (t, #2 (nth bs i) handle General.Subscript =>
             error ("Loose bound variable: B." ^ string_of_int i), st)
-      | gen' bs coerce parent (Abs (x, S, b)) st =
-          let val (b', B, st') = gen ((x, S) :: bs) coerce parent b st
+      | gen' bs coerce parents (Abs (x, S, b)) st =
+          let val (b', B, st') = gen ((x, S) :: bs) coerce parents b st
           in (Abs (x, S, b'), S --> B, st') end
-      | gen' bs coerce parent (t as c $ u) st =
+      | gen' bs coerce parents (t as c $ u) st =
           (case dest_constraint t of
             SOME (A, _) =>
               (*step 2: the constraint directly around a declared variable is its type*)
-              if declared (#ctxt env) u then constrained false bs coerce parent c A u st
-              else if is_open_param env A then constrained false bs coerce parent c A u st
+              if declared (#ctxt env) u then constrained false bs coerce parents c A u st
+              else if is_open_param env A then constrained false bs coerce parents c A u st
               else
                 (case (A, dest_abs_under env u) of
                   (Type ("fun", [A1, A2]), SOME (cs, Abs (x, S, b))) =>
-                    if is_open_typ env A then constrained false bs coerce parent c A u st
+                    if is_open_typ env A then constrained false bs coerce parents c A u st
                     else
                       (*the binder rule*)
                       let
                         val (b', B, st1) =
-                          gen ((x, S) :: bs) coerce parent b (equate env (S, A1) st);
+                          gen ((x, S) :: bs) coerce parents b (equate env (S, A1) st);
                         val (b'', st2) =
                           at_app st1 (bs, (c, A --> A), (u, S --> B)) (fn () =>
                             expect (coerce andalso not (is_open_param env A2)) (B, A2) b' st1);
@@ -4151,37 +4157,37 @@ fun generate_by (env: env) detect number at_free deciding coerce bs parent =
                           fold (fn Const (_, Type ("fun", [P, _])) => equate env (P, A)
                             | _ => I) cs st2;
                       in (c $ fold_rev (fn c' => fn t' => c' $ t') cs (Abs (x, S, b'')), A, st3) end
-                | _ => constrained coerce bs coerce parent c A u st)
-          | NONE => application bs coerce parent c u st)
+                | _ => constrained coerce bs coerce parents c A u st)
+          | NONE => application bs coerce parents c u st)
 
     (*u under the written constraint c :: A; top: coercions are permitted at the constraint*)
-    and constrained top bs coerce parent c A u st =
+    and constrained top bs coerce parents c A u st =
       let
-        val (u', U, st1) = gen bs coerce parent u st;
+        val (u', U, st1) = gen bs coerce parents u st;
         val (u'', st2) = at_app st1 (bs, (c, A --> A), (u, U)) (fn () => expect top (U, A) u' st1);
       in (c $ u'', A, st2) end
 
-    and application bs coerce parent t u st =
-      let val (t', T, st1) = gen bs coerce parent t st
-      in #1 (operand bs coerce false parent (t, t', T) u st1) end
+    and application bs coerce parents t u st =
+      let val (t', T, st1) = gen bs coerce parents t st
+      in #1 (operand bs coerce false parents (t, t', T) u st1) end
 
     (*the application of the operator t (generated t', of type T) to u: the application, its
       type, the state; and the operand as generated (without its own insertion point), its type,
       the type it is expected at.  of_node: u is an argument of a node, whose head's entry governs
       u itself only; inside u the node's own permission holds, as in E(C) (11.4)*)
-    and operand bs coerce of_node parent (t, t', T) u st1 =
+    and operand bs coerce of_node parents (t, t', T) u st1 =
       let
         (*a pattern admits no coercion at its own place, as an argument forbidden by
           coercion_args; inside it, the general permission with first_use on, none with it off
           (7.3, plan 3.27 D2)*)
         val pattern = member pointer_eq (#patterns env) u;
-        val general = Deferred_Node.update_coerce_arg (#ctxt env) coerce t;
+        val general = Subtyping.update_coerce_arg (#ctxt env) coerce t;
         val coerce' = not pattern andalso general;
         val inside =
           if of_node then coerce
           else if pattern andalso Config.get (#ctxt env) first_use then general
           else coerce';
-        val (u', U, st2) = gen bs inside parent u st1;
+        val (u', U, st2) = gen bs inside parents u st1;
         val (d, st3) = fresh_walk [] st2;
         val (r, st4) = fresh_walk [] st3;
         fun here st = at_app st (bs, (t, T), (u, U));
@@ -4207,27 +4213,27 @@ fun generate_by (env: env) detect number at_free deciding coerce bs parent =
       in ((t'' $ u'', r, st6), (u', U, d)) end
 
     (*a node: its head is generated as a leaf, its arguments as the operands of its applications*)
-    and node bs coerce parent kind h args st =
+    and node bs coerce parents kind h args st =
       let
         val i = number ();
-        val (h', T, st1) = generate_by env false number at_free deciding coerce bs parent h st;
+        val (h', T, st1) = generate_by env false number coerce bs parents h st;
         fun arg a ((t, t', T), args', argTs, doms, st) =
-          let val ((t'', r, st'), (a', A, d)) = operand bs coerce true (SOME i) (t, t', T) a st
+          let val ((t'', r, st'), (a', A, d)) = operand bs coerce true [i] (t, t', T) a st
           in ((t $ a, t'', r), a' :: args', A :: argTs, d :: doms, st') end;
         val ((_, spine, R), args', argTs, doms, st2) = fold arg args ((h, h', T), [], [], [], st1);
         val entry =
           {kind = kind, head = Deferred_Node.strip_head h, spine = spine, args = rev args',
            argTs = rev argTs, headT = T, doms = rev doms, result = R, binders = bs,
-           parent = parent, coerce = coerce};
+           parents = parents, coerce = coerce};
       in
         (Deferred_Node.node_ref i R, R,
           st2 |> map_nodes (Nodetab.update (i, (entry, Open (NONE, false))))
           |> map_var_heads (Deferred_Node.add_var_head i (Deferred_Node.strip_head h)))
       end;
-  in gen bs coerce parent end;
+  in gen bs coerce parents end;
 
 (*the batch: the nodes it has are numbered by walk order*)
-fun generate env number = generate_by env true number (K (K ())) NONE true [] NONE;
+fun generate env number = generate_by env true number true [] [];
 
 
 (** deferred nodes in the two solvers (11.4 to 11.6) **)
@@ -4241,16 +4247,19 @@ fun slots (Abs (_, T, b)) = cons T #> slots b
 fun drop_open (nodes: nodes) =
   Nodetab.fold (fn (i, (_, Open _)) => Nodetab.delete i | _ => I) nodes nodes;
 
-(*the copy of a final round: the batch of the first-use pass and the spines of the decided nodes
-  written out with their nodes, which the copy no longer has*)
+(*the copy of a final round: in the batch of the first-use pass and the decided nodes, each
+  reference to an undecided node replaced by the node's application, as the copy no longer has
+  those nodes*)
 fun final_copy (st: state) =
-  let val write = the_single o working_batch st o single in
+  let val write = Deferred_Node.write_open (#nodes st) in
     st
     |> map_first_use (Option.map (fn {batch, table, not_taken, start} =>
-      {batch = working_batch st batch, table = table, not_taken = not_taken, start = start}))
+      {batch = map write batch, table = table, not_taken = not_taken, start = start}))
     |> map_nodes
       (Nodetab.map (fn _ =>
-        fn (entry, Done d) => (Deferred_Node.map_node_entry (apfst write) I entry, Done d)
+        fn (entry, Done (t, app, final)) =>
+            (Deferred_Node.map_node_entry (fn (spine, args) => (write spine, map write args)) I
+              entry, Done (t, write app, final))
          | node => node)
       #> drop_open)
   end;
@@ -4263,37 +4272,36 @@ fun join_applied (a: applied) (b: applied) : applied =
   {decided = #decided a @ #decided b, found = #found a @ #found b, types = #types a @ #types b,
    variables = #variables a @ #variables b};
 
-(*Decide t (11.4): t read at the node's place (read_decided), and the application of it to the
-  node's arguments generates at the node's place what it would in E(C); at each argument the
-  permission is compared with the node's (draft 4.2 rule 5).  The node's own operand constraints
-  stay, without their insertion points.  Then the other undecided nodes of its schematic-variable
-  head, and the nodes found in it whose head has a decision, are decided*)
+(*Decide t (11.4): t read at the node's place (read_decided), the types it writes on its outermost
+  abstractions those of the head's operands, and the application of it to the node's arguments
+  generates at the node's place what it would in E(C).  The node's own operand constraints stay,
+  without their insertion points.  Then the other undecided nodes of its schematic-variable head,
+  and the nodes found in it whose head has a decision, are decided*)
 fun decide_node (env: env) i t (st: state) : state * applied =
   let
-    val {argTs, result, coerce, binders, ...} = node_entry st i;
+    val {argTs, doms, result, coerce, binders, ...} = node_entry st i;
     val head = is_some o node_of (#ctxt env) (#kinds env);
     val ((t', eqs, olds, news), st1) =
       let
         val (read, (tables, idx)) =
           Deferred_Node.read_decided (#ctxt env) head (length binders) t (#tables st, #idx st);
       in (read, map_tables_idx (K (tables, idx)) st) end;
+    val slot_eqs =
+      map (fn (k, T) => (T, nth doms k)) (Deferred_Node.slot_types (length argTs) t t');
     val app = Term.betapplys (t', map_index (Deferred_Node.arg_placeholder i) argTs);
     val (number, numbered) = Deferred_Node.numbering i;
     val (app', U, st2) =
-      generate_by env true number
-        (Deferred_Node.check_permission
-          (Deferred_Node.permission_text (#ctxt env) (write_markers NONE) (#tye st1) (#nodes st1)
-            i t) i coerce)
-        (SOME i) coerce binders (SOME i) app (fold (equate env) eqs st1);
+      generate_by env true number coerce binders [i] app
+        (fold (equate env) (eqs @ slot_eqs) st1);
     val found = numbered ();
     val variables = news @ slots app [];
     val st3 =
       at_places env st2
         (fn () => [Deferred_Node.decided_place (#nodes st2) (write_markers NONE) i U])
         (fn () => equate env (U, result) st2)
-      |> map_nodes (Deferred_Node.place_arguments i found
-        #> Nodetab.map_entry i (apsnd (K (Done (t, app'))))
-        #> (#2 o Deferred_Node.mark_parent (count (#node_looks (#counts env))) i))
+      |> map_nodes (Deferred_Node.reparent_arguments i app'
+        #> Nodetab.map_entry i (apsnd (K (Done (t, app', false))))
+        #> (#2 o Deferred_Node.mark_parents (count (#node_looks (#counts env))) i))
       |> map_var_types (append variables)
       |> map_first_use (Option.map (fn {batch, table, not_taken, start} =>
         {batch = batch, table = table @ untyped_entries env start variables,
@@ -4311,7 +4319,9 @@ fun decide_node (env: env) i t (st: state) : state * applied =
     fold again (map (rpair t) others @ at_once)
       (st4,
        {decided = [i], found = found,
-        types = result :: argTs @ (if Term.is_open t then map #2 binders else []) @ olds,
+        types =
+          result :: argTs @ (if null slot_eqs then [] else doms) @
+            (if Term.is_open t then map #2 binders else []) @ olds,
         variables = variables})
   end;
 
@@ -4320,6 +4330,7 @@ fun decide_node (env: env) i t (st: state) : state * applied =
   the parameters U took from the table*)
 fun refine_node (env: env) i U (st: state) =
   let
+    val _ = Deferred_Node.audit_refined (#ctxt env) (i, U);
     val (U', (_, olds, tables_idx)) =
       Deferred_Node.read_decided_typ U ([], [], (#tables st, #idx st));
   in (equate env (U', #headT (node_entry st i)) (map_tables_idx (K tables_idx) st), olds) end;
@@ -4485,9 +4496,14 @@ fun final_round (env: env) (ops: 'st node_ops) batch (copy: state) st =
       Deferred_Node.kind_batch (#ctxt env) (#tye copy) nodes (write_markers (SOME build)) batch ids;
     fun undecided st i =
       (case Nodetab.lookup (#nodes (#core ops st)) i of SOME (_, Open _) => true | _ => false);
+    (*the nodes to which it applies answers are those the last check asks about (11.6)*)
     fun apply decides _ st =
-      #forced ops (fold (fn (i, t) => fn st =>
-        if undecided st i then audited_decide env ops i t st else st) decides st);
+      let
+        val (applied, st') =
+          fold (fn (i, t) => fn (is, st) =>
+              if undecided st i then (i :: is, audited_decide env ops i t st) else (is, st))
+            decides ([], st);
+      in #forced ops (#map_nodes ops (fold Deferred_Node.set_final applied) st') end;
   in
     count copies 1; count final_rounds 1; count node_looks (Nodetab.size nodes);
     Deferred_Node.final_round_by (#node_env env) (write_markers NONE) true (#tye copy) nodes
@@ -4519,8 +4535,8 @@ fun fast_nodes (env: env) batch : fstate node_steps =
       in final_round env ops batch copy fst end}
   end;
 
-(*11.6: every kind, on all its decided nodes at their final types, nodes found in decided terms
-  included, answers the term it decided*)
+(*11.6: every kind, on its nodes decided by answers of final rounds, at their final types, answers
+  the term it decided*)
 fun last_check (env: env) batch (st: state) =
   let
     val decided = Nodetab.make (Deferred_Node.decisions (#nodes st));
@@ -4543,7 +4559,10 @@ fun last_check (env: env) batch (st: state) =
               (Deferred_Node.last_check_text (#ctxt env) (write_markers NONE) (#tye st) (#nodes st)
                 (i, the (Nodetab.lookup decided i))))
       end;
-  in List.app check (Deferred_Node.by_kind (#kinds env) (#nodes st) (Nodetab.keys decided)) end;
+  in
+    List.app check
+      (Deferred_Node.by_kind (#kinds env) (#nodes st) (Deferred_Node.final_decided (#nodes st)))
+  end;
 
 
 (** insertion **)
@@ -4858,60 +4877,153 @@ val infer_counts = gen_infer_counts #1;
 val infer_operation_counts = gen_infer_counts #2;
 
 (** the audit of R1 (draft 4.5) **)
-(*plain E(C) read by the engine (check 2): the prepared batch with each decided term read at its
-  node by rules 1 to 4 (read_decided), the equations they make solved, then read by the engine's
-  ordinary rules; NONE when a node has no decision*)
-fun plain_reading ctxt decided raw_ts =
+
+(*plain E(C) read by the engine (check 2) where the solver ran (it read the batch or ended in its
+  error), in the shape of the engine's working batch, with fresh parameters and no substitution: the
+  prepared batch with each node a reference to it, numbered as the inferences number them, generated
+  by 7.3; each decided node's head generated as a leaf, whose type, with the node's answers Refine
+  (refined), gives the node's operand and result types; its arguments once, at its binders and at
+  the permission the solver recorded for it (nodes); its decided term read at its place
+  (read_decided, the types on its outermost abstractions those of the head's operands) and applied
+  to placeholders of the arguments' types (11.1 (a) to (c)); an argument that the decided term does
+  not use keeps its own operand constraint (11.1 (d)); the decided application of the node's result
+  type.  NONE when a node has no decision*)
+fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
   let
     val ((idx, ts), tables) = Type_Infer_Context.prepare_tables ctxt raw_ts;
-    val head = is_some o node_of ctxt (Deferred_Node.active_kinds ctxt);
-    fun write i d u n (tables, idx, tye) =
+    val kinds = Deferred_Node.active_kinds ctxt;
+    val head = is_some o node_of ctxt kinds;
+    (*a decided node as a reference to it; entered: by number, the node's head, arguments and
+      binders, its decided term read and applied to placeholders, the placeholders' and its
+      result's types, the equations of the reading, the arguments used*)
+    fun split {number = i, kind, head = h, args, binders = bs, decided = u, walk}
+        (entered, (tables, idx)) =
       let
-        val ((t', eqs, _, _), (tables', idx')) =
-          Deferred_Node.read_decided ctxt head d u (tables, idx);
-        val (tye', idx'') =
-          fold (Type_Infer_Context.unify ctxt (K true)) eqs (tye, idx')
-            handle Type_Infer_Context.NO_UNIFIER (msg, _) => clash 0 msg;
-      in (Term.betapplys (t', Deferred_Node.placeholders i n), (tables', idx'', tye')) end;
-    val (ts', undecided, (tables', idx', tye)) =
-      Deferred_Node.write_out ctxt (AList.lookup (op =) decided) write ts
-        (tables, idx, Vartab.empty);
+        val ((t', eqs, _, news), (tables', idx')) =
+          Deferred_Node.read_decided ctxt head (length bs) u (tables, idx);
+        val n = length args;
+        val Ps = map (fn k => Type_Infer.mk_param (idx' + k) []) (0 upto n - 1);
+        val R = Type_Infer.mk_param (idx' + n) [];
+        val app = Term.betapplys (t', map_index (Deferred_Node.arg_placeholder i) Ps);
+        val (app', (entered', tables_idx')) = walk app (entered, (tables', idx' + n + 1));
+        val used =
+          filter (fn k => Term.exists_subterm (fn Free (x, _) =>
+              Deferred_Node.dest_placeholder i x = SOME k | _ => false) app) (0 upto n - 1);
+        val node =
+         {kind = kind, head = h, args = args, binders = bs, app = app', Ps = Ps, result = R,
+          eqs = eqs, slots = Deferred_Node.slot_types n u t', news = news, decided = u,
+          used = used};
+      in (Deferred_Node.node_ref i R, (Nodetab.update (i, node) entered', tables_idx')) end;
   in
-    if null undecided then
-      SOME (#1 (infer_prepared (K ()) ctxt (expected_params tables raw_ts) tables'
-        (idx', map (Deferred_Node.norm_term tye) ts')))
-    else NONE
+    (case Deferred_Node.fold_map_decided ctxt decided split ts (Nodetab.empty, (tables, idx)) of
+      NONE => NONE
+    | SOME (us, (entered, (tables', idx'))) =>
+        let
+          val env =
+            make_env ctxt [] (Unsynchronized.ref []) (new_counts ()) (expected_params tables raw_ts)
+              us;
+          fun gen coerce bs t st =
+            generate_by env false (#1 (Deferred_Node.numbering [])) coerce bs [] t st;
+          (*a node found in a decision whose application failed is not in the solver's table*)
+          fun coerce_of i =
+            (case Nodetab.lookup nodes i of SOME (entry, _) => #coerce entry | NONE => true);
+          (*the nodes as written, for the places of an error before they are generated*)
+          val written =
+            Nodetab.map (fn i => fn {kind, head = h, args, binders, Ps, result, ...} =>
+              ({kind = kind, head = Deferred_Node.strip_head h, spine = Term.list_comb (h, args),
+                args = args, argTs = Ps, headT = dummyT, doms = [], result = result,
+                binders = binders, parents = [], coerce = coerce_of i}, Open (NONE, false)))
+              entered;
+          val st0: state =
+            {tye = Vartab.empty, idx = idx', cs = [], obls = [], recs = Origtab.empty,
+             markers = 0, created = 0, nodes = written, var_heads = Vartab.empty,
+             tables = tables', var_types = variable_types ctxt kinds ts, first_use = NONE};
+          val first_use_on = Config.get ctxt first_use;
+          val st1 =
+            if first_use_on then first_written_types env ts st0
+            else written_types env (forced env) ts st0;
+          val (us', st2) =
+            fold_map (fn u => fn st => let val (u', _, st') = gen true [] u st in (u', st') end)
+              us st1;
+          fun node (i, {kind, head = h, args, binders, app, Ps, result, eqs, slots = slot_eqs,
+              news, decided = u, used}) st =
+            let
+              val coerce = coerce_of i;
+              val (h', T, st1) = gen coerce binders h st;
+              val (ds, st2) = fold_map (fn _ => fresh_walk []) Ps st1;
+              val (args', st3) =
+                fold_map (fn (a, P) => fn st =>
+                    let val (a', A, st') = gen coerce binders a st
+                    in (a', equate env (A, P) st') end)
+                  (args ~~ Ps) (equate env (ds ---> result, T) st2);
+              (*an argument that the decided term does not use: its operand constraint, at an
+                insertion point on the spine (read by the first-use pass only, as in the engine)*)
+              fun operand (k, ((a', P), D)) st =
+                if member (op =) used k then (a', st)
+                else if Subtyping.update_coerce_arg ctxt coerce (Term.list_comb (h, take k args))
+                then insertion_point (P, D) a' st
+                else (a', equate env (P, D) st);
+              val (operands, st4) =
+                fold_map operand (map_index I (args' ~~ Ps ~~ ds)) st3
+                ||> fold (equate env) (eqs @ map (fn (k, S) => (S, nth ds k)) slot_eqs);
+              val (app', U, st5) = gen coerce binders app st4;
+              val entry: Deferred_Node.node_entry =
+               {kind = kind, head = Deferred_Node.strip_head h,
+                spine = Term.list_comb (h', operands), args = args',
+                argTs = Ps, headT = T, doms = ds, result = result, binders = binders,
+                parents = [], coerce = coerce};
+            in
+              equate env (U, result) st5
+              |> map_nodes (Nodetab.update (i, (entry, Done (u, app', false))))
+              |> fold (fn (j, A) => j = i ? (#1 o refine_node env i A)) refined
+              |> map_var_types (append (news @ slots app' []))
+            end;
+          val st3 = Nodetab.fold node entered st2;
+          val st4 =
+            if first_use_on then
+              map_first_use (K (SOME
+                {batch = us', table = untyped_entries env (#tye st3) (#var_types st3),
+                 not_taken = [], start = #tye st3})) st3
+            else st3;
+          val st5 = solve env st4;
+        in SOME (#2 (Type_Infer.finish ctxt (#tye st5) ([], insert_coercions env st5 us'))) end)
   end handle CLASH (_, msg) => error ("Type unification failed: " ^ msg ());
 
 (*the reading of E(C) relative to the choices made before the decisions (check 1): the solver's
-  working batch with each node written as its decided application as generated, generated by 7.3
-  under the substitution of st, the solver's state at its last decision, F3 taking the instance
-  that the records of st hold at the place where the engine generated the same constraint; each
-  decided node's operand types bound its arguments' types, without insertion points; solved from
-  scratch by the reference solver, with the first-use data of st (the equations of the generation
-  entered, the batch generated here)*)
+  working batch and its decided nodes generated again by 7.3 from the engine's node table, under the
+  substitution of st, the solver's state at its last decision: each decided node's arguments once,
+  at its binders and permission, each of the type the engine gave it (11.1 (a), (b)), its decided
+  application as the engine generated it, over the placeholders, of the node's result type; each
+  decided node's operand types bound its arguments' types, without insertion points; F3 taking the
+  instance that the records of st hold at the place where the engine generated the same
+  constraint; written by the writer of the reading and solved from scratch by the reference solver,
+  with the first-use data of st (the equations of the generation entered, the batch generated
+  here)*)
 fun relative_reading ctxt expected generated (st: state) =
   let
     val nodes = #nodes st;
-    fun undecided i _ _ =
-      raise Fail ("relative_reading: node " ^ Deferred_Node.spell_numbers i ^ " undecided");
-    val marked =
-      Deferred_Node.write_batch_by true nodes (write_markers (SOME keep_marker)) (K false)
-        undecided generated;
-    val plain =
-      Deferred_Node.write_batch_by true nodes (write_markers NONE) (K false) undecided generated;
+    val plain = map strip_points generated;
     val env = make_env ctxt [] (Unsynchronized.ref []) (new_counts ()) expected plain;
     val st0 =
       st |> map_cs (K []) |> map_obls (K []) |> map_recs (K Origtab.empty) |> map_created (K 0)
-      |> map_nodes (K Nodetab.empty) |> map_var_heads (K Vartab.empty)
-      |> map_var_types (K (variable_types ctxt [] plain));
+      |> map_var_heads (K Vartab.empty);
+    fun gen coerce bs t st =
+      generate_by env false (#1 (Deferred_Node.numbering [])) coerce bs [] t st;
     val (ts, st1) =
-      fold_map (fn t => fn st =>
-        let
-          val (t', _, st') =
-            generate_by env false (#1 (Deferred_Node.numbering [])) (K (K ())) NONE true [] NONE
-              t st
-        in (t', st') end) plain st0;
+      fold_map (fn t => fn st => let val (t', _, st') = gen true [] t st in (t', st') end)
+        plain st0;
+    fun again (i, ({args, argTs, result, binders, coerce, ...}, Done (_, app, _))) st =
+          let
+            val (args', st') =
+              fold_map (fn (a, A) => fn st =>
+                  let val (a', A', st') = gen coerce binders (strip_points a) st
+                  in (a', equate env (A', A) st') end)
+                (args ~~ argTs) st;
+            val (app', U, st'') = gen coerce binders (strip_points app) st';
+          in ((i, (args', app')), equate env (U, result) st'') end
+      | again (i, _) _ =
+          raise Fail ("relative_reading: node " ^ Deferred_Node.spell_numbers i ^ " undecided");
+    val (regenerated, st2) = fold_map again (Nodetab.dest nodes) st1;
     (*the engine's marker at each marker of the generation*)
     fun marker_of (Free (x, Type ("fun", _)) $ u) = Option.map (rpair u) (dest_marker x)
       | marker_of _ = NONE;
@@ -4925,17 +5037,13 @@ fun relative_reading ctxt expected generated (st: state) =
             (f $ u, f' $ u') => pairs f f' #> pairs u u'
           | (Abs (_, _, b), Abs (_, _, b')) => pairs b b'
           | _ => I));
+    fun node_pairs (i, (args', app')) =
+      (case Nodetab.lookup nodes i of
+        SOME ({args, ...}, Done (_, app, _)) => fold2 pairs args args' #> pairs app app'
+      | _ => I);
     (*the markers of the operands of a node's spine*)
     fun operand_markers spine n =
-      let
-        fun dest (t as f $ u) ms =
-              (case marker_of t of
-                SOME (_, v) => dest v ms
-              | NONE => dest f (Option.map #1 (marker_of u) :: ms))
-          | dest _ ms = ms;
-        val ms = dest spine [];
-        val k = length ms - n;
-      in if k >= 0 then drop k ms else replicate (~ k) NONE @ ms end;
+      map (Option.map #1 o marker_of) (Deferred_Node.spine_operands (write_markers NONE) n spine);
     fun operands (_, ({spine, args, argTs, doms, ...}, Done _)) =
           fold2 (fn (A, D) => fn m => fn (cs, (k, ps)) =>
               ({lhs = A, rhs = D, origin = (k, [])} :: cs,
@@ -4943,7 +5051,8 @@ fun relative_reading ctxt expected generated (st: state) =
             (argTs ~~ doms) (operand_markers spine (length args))
       | operands _ = I;
     val (operand_cs, (next, ps)) =
-      Nodetab.fold operands nodes ([], (#markers st1, fold2 pairs marked ts []));
+      Nodetab.fold operands nodes
+        ([], (#markers st2, fold node_pairs regenerated (fold2 pairs generated ts [])));
     val regen = fold Inttab.update ps Inttab.empty;
     val recs =
       Origtab.fold (fn ((m, path), r) =>
@@ -4951,22 +5060,31 @@ fun relative_reading ctxt expected generated (st: state) =
             SOME m' => Origtab.update ((m', path), r)
           | NONE => I))
         (#recs st) Origtab.empty;
-    val st2 =
-      st1 |> map_recs (K recs) |> map_cs (append operand_cs) |> map_markers (K next)
+    val nodes' =
+      fold (fn (i, (args', app')) =>
+          Nodetab.map_entry i (fn (entry, Done (t, _, final)) =>
+              (Deferred_Node.map_node_entry (fn (spine, _) => (spine, args')) I entry,
+               Done (t, app', final))
+            | node => node))
+        regenerated nodes;
+    val st3 =
+      st2 |> map_recs (K recs) |> map_cs (append operand_cs) |> map_markers (K next)
+      |> map_nodes (K nodes')
       |> map_first_use (Option.map (fn {batch = _, table, not_taken, start} =>
         {batch = ts, table = table, not_taken = not_taken, start = start}));
-    val st3 = solve env st2;
-  in #2 (Type_Infer.finish ctxt (#tye st3) ([], insert_coercions env st3 ts)) end;
+    val st4 = solve env st3;
+  in #2 (Type_Infer.finish ctxt (#tye st4) ([], insert_coercions env st4 ts)) end;
 
 (*a reading by check (the engine's check at -100, or stage 0) with what the audit needs: the
   inference that read the batch or ended in its error, its decisions (with the decisions whose
-  application failed, after those of the decided nodes), and, when the solver read it, the reading
-  of E(C) relative to the choices*)
+  application failed, after those of the decided nodes), the answers Refine it applied; when the
+  solver read it, the reading of E(C) relative to the choices (check 1); when the solver ran (it
+  read the batch or ended in its error), plain E(C) read by the engine (check 2)*)
 fun audit_reading check ctxt ts =
   let
     val a: Deferred_Node.audit =
      {inference = Unsynchronized.ref "", nodes = Unsynchronized.ref (K Nodetab.empty),
-      tried = Unsynchronized.ref []};
+      tried = Unsynchronized.ref [], refined = Unsynchronized.ref []};
     val b: audit =
       {generated = Unsynchronized.ref [], expected = Unsynchronized.ref Vartab.empty,
        states = Unsynchronized.ref []};
@@ -4979,14 +5097,21 @@ fun audit_reading check ctxt ts =
           if AList.defined (op =) decided i orelse AList.defined (op =) ds i then ds
           else ds @ [(i, t)])
         (rev (! (#tried a))) [];
+    val refined = rev (! (#refined a));
     val relative =
       (case (reading, ! (#inference a), ! (#states b)) of
         (Exn.Res _, "solver", st :: _) =>
           SOME (fn () => relative_reading ctxt (! (#expected b)) (! (#generated b)) st)
       | _ => NONE);
+    (*only the solver's entries carry the permission at the node's place; a batch that the
+      attempt reads is read as (X1) says*)
+    val plain =
+      if ! (#inference a) = "solver"
+      then SOME (fn () => plain_reading ctxt (decided @ failed) refined nodes ts)
+      else NONE;
   in
    {reading = reading, inference = ! (#inference a), decisions = decided @ failed,
-    failed = map #1 failed, relative = relative}
+    failed = map #1 failed, refined = refined, relative = relative, plain = plain}
   end;
 
 
@@ -5209,7 +5334,7 @@ fun census_reading dir legacy ctxt ts =
       else Timing.timing (Exn.result (infer_original ctxt)) ts;
     val audit: Deferred_Node.audit =
      {inference = Unsynchronized.ref "", nodes = Unsynchronized.ref (K Nodetab.empty),
-      tried = Unsynchronized.ref []};
+      tried = Unsynchronized.ref [], refined = Unsynchronized.ref []};
     val (engine_timing, engine_result) =
       Timing.timing (Exn.result (infer_reports (Deferred_Node.put_audit (SOME audit) ctxt))) ts;
     val engine = (engine_timing, Exn.map_res #1 engine_result);
@@ -5265,7 +5390,6 @@ fun check ts ctxt =
 
 val _ =
   Theory.setup (Context.theory_map
-    (Syntax_Phases.term_check' ~100 "coercions" check #>
-     Deferred_Node.set_permission Subtyping.update_coerce_arg));
+    (Syntax_Phases.term_check' ~100 "coercions" check));
 
 end;
