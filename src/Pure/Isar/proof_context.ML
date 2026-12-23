@@ -45,6 +45,9 @@ sig
   val const_space: Proof.context -> Name_Space.T
   val lookup_free: Proof.context -> string -> string option
   val printable_const: Proof.context -> string -> bool
+  structure Short_Name_Consts: HOOKS
+    where type arg = Proof.context * string and type state = string list
+  val short_name_consts: Proof.context -> string -> string list
   val exclude_consts: Symset.T -> Proof.context -> Proof.context
   val defs_context: Proof.context -> Defs.context
   val intern_class: Proof.context -> xstring -> string
@@ -393,6 +396,13 @@ fun lookup_free ctxt x =
 fun printable_const ctxt x =
   is_none (lookup_free ctxt x) andalso
     not (Symset.member (exclude_consts_of ctxt) x);
+
+(*the constants, in that package's order, that a package reading some short names in its own way
+  reads the short name x as here where x stands for no variable, as intern_const reads names; none
+  where no such package reads it*)
+structure Short_Name_Consts = Hooks(type arg = Proof.context * string type state = string list);
+
+fun short_name_consts ctxt x = Short_Name_Consts.invoke (Context.Proof ctxt) (ctxt, x) [];
 
 fun exclude_consts names2 =
   map_consts (fn (names1, consts, thy_consts) => (Symset.union names1 names2, consts, thy_consts));
