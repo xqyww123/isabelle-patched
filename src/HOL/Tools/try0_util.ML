@@ -102,11 +102,14 @@ fun run_tac timeout_opt tac st =
   let val with_timeout =
     (case timeout_opt of SOME timeout => Timeout.apply_physical timeout | NONE => I)
   in
-    (case Exn.capture (with_timeout (Seq.pull o tac)) st of
-      Exn.Res res => Option.map fst res
-    | Exn.Exn exn =>
-        (* the thread ran out of stack, e.g. because of a looping simp rule *)
-        if Exn.is_interrupt_breakdown exn then NONE else Exn.reraise exn)
+    (*raising an interrupt leaves the thread in the state InterruptSynch, where no later
+      interrupt or timeout reaches it: restore the caller's state before going on*)
+    Thread_Attributes.uninterruptible_body (fn run =>
+      (case Exn.capture (run (with_timeout (Seq.pull o tac))) st of
+        Exn.Res res => Option.map fst res
+      | Exn.Exn exn =>
+          (* the thread ran out of stack, e.g. because of a looping simp rule *)
+          if Exn.is_interrupt_breakdown exn then NONE else Exn.reraise exn))
   end
 
 val num_goals = Thm.nprems_of o #goal o Proof.goal
