@@ -15,6 +15,7 @@ sig
   val transform_info: morphism -> info -> info
   val get_info: Proof.context -> string -> info list
   val get_info_global: theory -> string -> info list
+  val transfer_info: theory -> Proof.context -> Proof.context
   val interpretation: (string -> local_theory -> local_theory) -> theory -> theory
   type bindings = {Rep_name: binding, Abs_name: binding, type_definition_name: binding}
   val default_bindings: binding -> bindings
@@ -78,6 +79,11 @@ val get_info_global = get_info_generic o Context.Theory;
 
 fun put_info name info =
   Data.map (Symtab.cons_list (name, transform_info Morphism.trim_context_morphism info));
+
+(*the typedef info of the theory, in a proof context; entries that the context has are kept*)
+fun transfer_info thy =
+  Context.proof_map
+    (Data.map (fn tab => Symtab.merge_list (K true) (tab, Data.get (Context.Theory thy))));
 
 
 (* global interpretation *)
