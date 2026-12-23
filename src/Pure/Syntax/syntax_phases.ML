@@ -14,6 +14,7 @@ sig
   val decode_term: Proof.context ->
     Position.report_text list * term Exn.result -> Position.report_text list * term Exn.result
   val term_of_typ: Proof.context -> typ -> term
+  val set_disambiguation: (term -> term) -> Proof.context -> Proof.context
   val print_checks: Proof.context -> unit
   val typ_check: int -> string -> (Proof.context -> typ list -> typ list) ->
     Context.generic -> Context.generic
@@ -380,6 +381,16 @@ fun parse_tree ctxt root input =
 
 (* parse logical entities *)
 
+(*what the caller does to a parsed term before checking it; disambiguation checks each parse
+  tree with that done*)
+structure Disambiguation = Proof_Data
+(
+  type T = term -> term;
+  fun init _ = I;
+);
+
+val set_disambiguation = Disambiguation.put;
+
 fun parse_failed ctxt pos msg kind =
   cat_error msg ("Failed to parse " ^ kind ^
     Markup.markup_report (Context_Position.reported_text ctxt pos (Markup.bad ()) ""));
@@ -420,7 +431,8 @@ fun parse_term is_prop ctxt =
 
           (*brute-force disambiguation via type-inference*)
           fun check t =
-            (Syntax.check_term (Proof_Context.allow_dummies ctxt) (constrain t); Exn.Res t)
+            (Syntax.check_term (Proof_Context.allow_dummies ctxt)
+              (constrain (Disambiguation.get ctxt t)); Exn.Res t)
               handle exn as ERROR _ => Exn.Exn exn;
 
           fun par_map xs = Par_List.map' {name = "Syntax_Phases.parse_term", sequential = false} xs;
