@@ -94,7 +94,7 @@ sig
   val numbering: int list -> (unit -> int list) * (unit -> int list list)
   val read_decided_typ: typ -> (indexname * typ) list * typ list * (tables * int) ->
     typ * ((indexname * typ) list * typ list * (tables * int))
-  val read_decided: Proof.context -> (term -> bool) -> int -> term -> tables * int ->
+  val read_decided: Proof.context -> (term -> bool) -> term -> tables * int ->
     (term * (typ * typ) list * typ list * typ list) * (tables * int)
   val slot_types: int -> term -> term -> (int * typ) list
   val add_var_head: int list -> term -> var_heads -> var_heads
@@ -141,11 +141,17 @@ struct
 
 (** the registry of node kinds (11.2) **)
 
+(*Decide t: the node becomes t applied to its arguments.  t has no loose bound variable (the kind
+  guarantees it; not checked): a bound variable of the surrounding text that the decision needs is
+  an argument of the node*)
 datatype decision =
   Decide of term
 | Refine of typ
 | Wait;
 
+(*the view of a node that its kind is given.  args (): a bound variable of the surrounding text is
+  an index at the node's place, which refers to the same binder only among the arguments of the
+  same node; the interface gives no node depth*)
 type node = {head: term, typ: typ, args: unit -> term list, inst: typ -> typ};
 
 type node_kind =
@@ -498,26 +504,16 @@ fun read_decided_typ (Type ("dummy", [])) (schematic, olds, (tables, idx)) =
       (Type_Infer.mk_param idx S, (schematic, olds, (tables, idx + 1)))
   | read_decided_typ T acc = (T, acc);
 
-(*a term at depth d with its loose bound variables written as levels, or with levels written as
-  indices: one map does both (11.2)*)
-fun flip_levels d =
-  let
-    fun flip lev (Bound i) = if i >= lev then Bound (2 * lev + d - 1 - i) else Bound i
-      | flip lev (Abs (x, T, b)) = Abs (x, T, flip (lev + 1) b)
-      | flip lev (t $ u) = flip lev t $ flip lev u
-      | flip _ t = t;
-  in flip 0 end;
-
-(*the decided term t of a node at depth d, read as text at the node's place (11.2; draft 4.2 rules 1
-  to 4): its levels become indices; a written parameter is read through the table of the
-  preparation, and entered there when it is not in it; another schematic type variable, and dummyT,
-  become new parameters; a constant gets a new instance of its declared type, equated with the type
-  written on it, and so does a term binding; a free or schematic variable is the batch's, equated
-  with the type written on it, and one the batch does not have is entered in the table; a declared
-  one stands under the constraint of its declared type at every occurrence.  head: whether a
-  schematic variable heads nodes (its parameter is no variable's).  Result: the term, the equations,
-  the parameters of the batch it reads, the types of its new variables; the tables and the index*)
-fun read_decided ctxt head d t (tables, idx) =
+(*the decided term t of a node, read as text (11.2; draft 4.2 rules 2 to 4): a written parameter is
+  read through the table of the preparation, and entered there when it is not in it; another
+  schematic type variable, and dummyT, become new parameters; a constant gets a new instance of its
+  declared type, equated with the type written on it, and so does a term binding; a free or
+  schematic variable is the batch's, equated with the type written on it, and one the batch does
+  not have is entered in the table; a declared one stands under the constraint of its declared type
+  at every occurrence.  head: whether a schematic variable heads nodes (its parameter is no
+  variable's).  Result: the term, the equations, the parameters of the batch it reads, the types of
+  its new variables; the tables and the index*)
+fun read_decided ctxt head t (tables, idx) =
   let
     val state = Unsynchronized.ref (tables: tables, idx: int);
     val eqs = Unsynchronized.ref ([]: (typ * typ) list);
@@ -552,25 +548,25 @@ fun read_decided ctxt head d t (tables, idx) =
             let val (D', st') = read_written D (! state) in state := st'; Type.constraint D' v end
         | NONE => v)
       end;
-    fun term lev (Const ("_type_constraint_", T) $ u) =
-          let val A = typ (domain_type T) in Const ("_type_constraint_", A --> A) $ term lev u end
-      | term _ (Const (c, T)) =
+    fun term (Const ("_type_constraint_", T) $ u) =
+          let val A = typ (domain_type T) in Const ("_type_constraint_", A --> A) $ term u end
+      | term (Const (c, T)) =
           (case Type_Infer_Context.const_type ctxt c of
             SOME D =>
               let val D' = instance D
               in if T = dummyT then () else equate (D', typ T); Const (c, D') end
           | NONE => error ("Undeclared constant: " ^ quote c))
-      | term _ (Free (x, T)) = variable (fn P => Free (x, P)) (x, ~1) T
-      | term _ (Var (xi, T)) =
+      | term (Free (x, T)) = variable (fn P => Free (x, P)) (x, ~1) T
+      | term (Var (xi, T)) =
           (case Proof_Context.def_type ctxt xi of
             SOME (Type ("_polymorphic_", [U])) =>
               let val U' = instance U
               in if T = dummyT then () else equate (U', typ T); Var (xi, U') end
           | _ => variable (fn P => Var (xi, P)) xi T)
-      | term lev (Bound i) = if i >= lev then Bound (2 * lev + d - 1 - i) else Bound i
-      | term lev (Abs (x, T, b)) = Abs (x, typ T, term (lev + 1) b)
-      | term lev (f $ u) = term lev f $ term lev u;
-    val t' = term 0 t;
+      | term (Bound i) = Bound i
+      | term (Abs (x, T, b)) = Abs (x, typ T, term b)
+      | term (f $ u) = term f $ term u;
+    val t' = term t;
   in ((t', rev (! eqs), ! olds, rev (! news)), ! state) end;
 
 (*the types that the decided term t writes on its outermost abstractions, at most n, as t' (t read
@@ -731,9 +727,7 @@ fun write_terms_by form constraints (nodes: nodes) (markers: markers) kept node 
     and redex i app =
       let
         val {argTs, spine, ...} = entry i;
-        fun abs (k, T) b =
-          Abs ("y" ^ string_of_int (k + 1), T,
-            Term.abstract_over (arg_placeholder i (k, T), Term.incr_boundvars 1 b));
+        fun abs (k, T) = Term.lambda_name ("y" ^ string_of_int (k + 1), arg_placeholder i (k, T));
         val args =
           if form = Unreduced_Points then
             let
@@ -782,8 +776,7 @@ fun decided_place (nodes: nodes) markers i U =
 
 (* the texts of errors (12) *)
 
-(*node i as written, its arguments, and the decided term t read at its place and applied to them,
-  all quoted*)
+(*node i as written, its arguments, and the decided term t applied to them, all quoted*)
 fun node_text ctxt markers tye (nodes: nodes) i t =
   let
     val ({spine, args, binders, ...}, _) = the (Nodetab.lookup nodes i);
@@ -791,8 +784,7 @@ fun node_text ctxt markers tye (nodes: nodes) i t =
       write_terms_by Reading false nodes markers (K true) (K (curry Term.list_comb))
         (length binders);
     val args' = write args;
-    val reading =
-      the_list (Option.map (fn t => Term.betapplys (flip_levels (length binders) t, args')) t);
+    val reading = the_list (Option.map (fn t => Term.betapplys (t, args')) t);
     val (ts, _) =
       the_single (Type_Infer_Context.prep_outputs ctxt tye
         [(binders, write [spine] @ args' @ reading, [])]);
@@ -842,11 +834,11 @@ val rigid = not o Type_Infer.is_param;
 fun norm_term tye = Term.map_types (norm_typ tye);
 
 (*the arguments of node i as they stand in the reading: no coercion, no marker, an inner
-  undecided node as a node, a bound variable of the surrounding text as its level; the types read
-  are counted.  markers: they drop the solver's markers*)
+  undecided node as a node, a bound variable of the surrounding text as its index at the node's
+  place; the types read are counted.  markers: they drop the solver's markers*)
 fun node_args markers (counts: counts) tye (nodes: nodes) i =
   let val ({args, binders, ...}, _) = the (Nodetab.lookup nodes i) in
-    map (flip_levels (length binders) o norm_term tye)
+    map (norm_term tye)
       (write_terms_by Reading false nodes markers (K false) (K (curry Term.list_comb))
         (length binders) args)
     |> tap (fn ts =>
@@ -1084,8 +1076,8 @@ fun infer_nodes
     fun set_status i status =
       Unsynchronized.change nodes (Nodetab.map_entry i (apsnd (K status)));
 
-    (*Decide: t read at the node's place, the types on its outermost abstractions those of the
-      head's operands, and the decided application walked (11.3, 11.4); then the other nodes of
+    (*Decide: t read, the types on its outermost abstractions those of the head's operands, and
+      the decided application walked at the node's place (11.3, 11.4); then the other nodes of
       its schematic-variable head, and the nodes found in it whose head has a decision, are
       decided*)
     fun decide i t =
@@ -1093,7 +1085,7 @@ fun infer_nodes
         ({argTs, doms, binders, ...}, Open _) =>
           let
             val _ = audit_tried ctxt (i, t);
-            val (t', eqs, _, _) = on_tables (read_decided ctxt head (length binders) t);
+            val (t', eqs, _, _) = on_tables (read_decided ctxt head t);
             val _ = List.app unify eqs;
             val _ = List.app (fn (k, T) => unify (T, nth doms k)) (slot_types (length argTs) t t');
             val (number, numbered) = numbering i;
@@ -1264,12 +1256,12 @@ fun fold_map_decided ctxt decided f ts acc =
 
 (*E(C) as a term for ordinary type inference (check 3 of the audit, draft 4.5): each decided node
   unreduced as (\<lambda>y1 \<dots> yn. t y1 \<dots> yn) a1 \<dots> an, which contract_explicit contracts.  t
-  is the decided term as its kind wrote it, its levels as indices, each of its type variables that
-  is no parameter a written parameter of its own at this node (rule 2's new instance); the slots
-  are the types t writes on its outermost abstractions.  Where t leaves an argument unused, the
-  abstraction stands under the type of the node's head (a new instance of its declared type, the
-  types written on it or in it) and a new instance of each answer Refine the node got (11.1 (d)).
-  NONE when a node has no decision*)
+  is the decided term as its kind wrote it, each of its type variables that is no parameter a
+  written parameter of its own at this node (rule 2's new instance); the slots are the types t
+  writes on its outermost abstractions.  Where t leaves an argument unused, the abstraction stands
+  under the type of the node's head (a new instance of its declared type, the types written on it
+  or in it) and a new instance of each answer Refine the node got (11.1 (d)).  NONE when a node has
+  no decision*)
 fun explicit ctxt decided refined ts =
   let
     fun rename tag =
@@ -1288,13 +1280,13 @@ fun explicit ctxt decided refined ts =
           | _ => []));
     fun slots n (Abs (_, T, b)) = if n > 0 then T :: slots (n - 1) b else []
       | slots n _ = replicate n dummyT;
-    fun node {number = i, head = h, args, binders, decided = u, walk, ...} () =
+    fun node {number = i, head = h, args, decided = u, walk, ...} () =
       let
         val tag = spell_numbers i;
-        val u' = Term.map_types (rename tag) (flip_levels (length binders) u);
+        val u' = Term.map_types (rename tag) u;
         val phs = map_index (fn (k, _) => arg_placeholder i (k, dummyT)) args;
         val (body, ()) = walk (Term.betapplys (u', phs)) ();
-        fun abs (ph, S) b = Abs ("_ec_y", S, Term.abstract_over (ph, Term.incr_boundvars 1 b));
+        fun abs (ph, S) b = Abs ("_ec_y", S, Term.abstract_over (ph, b));
         val ec = fold_rev abs (phs ~~ slots (length phs) u') body;
         val Ts =
           if forall (fn ph => Term.exists_subterm (equal ph) body) phs then []

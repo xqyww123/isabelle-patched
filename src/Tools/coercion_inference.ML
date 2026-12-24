@@ -4369,11 +4369,11 @@ fun join_applied (a: applied) (b: applied) : applied =
   {decided = #decided a @ #decided b, found = #found a @ #found b, types = #types a @ #types b,
    variables = #variables a @ #variables b};
 
-(*Decide t (11.4): t read at the node's place (read_decided), the types it writes on its outermost
-  abstractions those of the head's operands, and the application of it to the node's arguments
-  generates at the node's place what it would in E(C).  The node's own operand constraints stay,
-  without their insertion points.  Then the other undecided nodes of its schematic-variable head,
-  and the nodes found in it whose head has a decision, are decided*)
+(*Decide t (11.4): t read (read_decided), the types it writes on its outermost abstractions those
+  of the head's operands, and the application of it to the node's arguments generates at the
+  node's place what it would in E(C).  The node's own operand constraints stay, without their
+  insertion points.  Then the other undecided nodes of its schematic-variable head, and the nodes
+  found in it whose head has a decision, are decided*)
 fun decide_node (env: env) i t (st: state) : state * applied =
   let
     val {argTs, doms, result, coerce, binders, ...} = node_entry st i;
@@ -4381,7 +4381,7 @@ fun decide_node (env: env) i t (st: state) : state * applied =
     val ((t', eqs, olds, news), st1) =
       let
         val (read, (tables, idx)) =
-          Deferred_Node.read_decided (#ctxt env) head (length binders) t (#tables st, #idx st);
+          Deferred_Node.read_decided (#ctxt env) head t (#tables st, #idx st);
       in (read, map_tables_idx (K (tables, idx)) st) end;
     val slot_eqs =
       map (fn (k, T) => (T, nth doms k)) (Deferred_Node.slot_types (length argTs) t t');
@@ -4416,9 +4416,7 @@ fun decide_node (env: env) i t (st: state) : state * applied =
     fold again (map (rpair t) others @ at_once)
       (st4,
        {decided = [i], found = found,
-        types =
-          result :: argTs @ (if null slot_eqs then [] else doms) @
-            (if Term.is_open t then map #2 binders else []) @ olds,
+        types = result :: argTs @ (if null slot_eqs then [] else doms) @ olds,
         variables = variables})
   end;
 
@@ -5157,11 +5155,11 @@ val infer_operation_counts = gen_infer_counts #2;
   prepared batch with each node a reference to it, numbered as the inferences number them, generated
   by 7.3; each decided node's head generated as a leaf, whose type, with the node's answers Refine
   (refined), gives the node's operand and result types; its arguments once, at its binders and at
-  the permission the solver recorded for it (nodes); its decided term read at its place
-  (read_decided, the types on its outermost abstractions those of the head's operands) and applied
-  to placeholders of the arguments' types (11.1 (a) to (c)); an argument that the decided term does
-  not use keeps its own operand constraint (11.1 (d)); the decided application of the node's result
-  type.  NONE when a node has no decision*)
+  the permission the solver recorded for it (nodes); its decided term read (read_decided, the types
+  on its outermost abstractions those of the head's operands) and applied to placeholders of the
+  arguments' types (11.1 (a) to (c)); an argument that the decided term does not use keeps its own
+  operand constraint (11.1 (d)); the decided application of the node's result type.  NONE when a
+  node has no decision*)
 fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
   let
     val ((idx, ts), tables) = Type_Infer_Context.prepare_tables ctxt raw_ts;
@@ -5174,7 +5172,7 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
         (entered, (tables, idx)) =
       let
         val ((t', eqs, _, news), (tables', idx')) =
-          Deferred_Node.read_decided ctxt head (length bs) u (tables, idx);
+          Deferred_Node.read_decided ctxt head u (tables, idx);
         val n = length args;
         val Ps = map (fn k => Type_Infer.mk_param (idx' + k) []) (0 upto n - 1);
         val R = Type_Infer.mk_param (idx' + n) [];
