@@ -219,6 +219,30 @@ checked in the past. INCOMPATIBILITY.
 
 *** HOL ***
 
+* Coercive subtyping: a new coercion inference, selected by system
+option "coercion_legacy = false" (default true: the original
+algorithm), e.g. in the theory header via 'options'. A term that
+ordinary type inference reads is read without coercions. Otherwise a
+variable without a declared or written type takes the type of its
+first use if that fits all its uses, else the least type above the
+types that flow into it, or the greatest type below the types its uses
+require; each operator works at the least type above its typed
+operands. The inference never makes an arbitrary choice: where the
+rules leave one, or no type fits, the error names the applications
+involved; a choice is resolved by writing a type. The new inference
+treats coercions between types with arguments, into function types,
+and closed lambda-terms by the same rules as the others; declared
+coercions that a theory merge puts on a cycle are not used by it, and
+the merge issues a warning. Configuration option "coercion_trace"
+shows the coercions inserted and how each untyped variable got its
+type; command 'print_coercions' also shows whether each coercion is
+declared or derived, the variances of map functions, and the
+"coercion_args" table. Isabelle/ML structure Deferred_Node lets
+notations whose meaning depends on types (e.g. field access) take part
+in the inference. Some terms read differently or not at all: write the
+intended types. See section "Coercive subtyping" in the Isabelle/Isar
+reference manual.
+
 * Sledgehammer:
   - Update of bundled provers:
       . spass-3.8ds -- include arm64-darwin

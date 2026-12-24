@@ -125,6 +125,8 @@ sig
     (int list list -> unit -> term list) ->
     ((int list * term) list -> tables * int -> 'a -> 'a) -> int list list -> tables * int ->
     'a -> 'a
+  val node_text: Proof.context -> markers -> typ Vartab.table -> nodes -> int list ->
+    term option -> {written: string, reading: string option, args: string list}
   val last_check_text: Proof.context -> markers -> typ Vartab.table -> nodes -> int list * term ->
     unit -> string
   val decided_reports: env -> markers -> typ Vartab.table -> nodes -> tables * int ->

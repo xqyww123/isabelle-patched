@@ -1891,17 +1891,60 @@ text \<open>
 section \<open>Coercive subtyping\<close>
 
 text \<open>
-  \begin{matharray}{rcl}
+  \begin{matharray}{rcll}
     @{attribute_def (HOL) coercion} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_delete} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_enabled} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_map} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_args} & : & \<open>attribute\<close> \\
+    @{attribute_def (HOL) coercion_trace} & : & \<open>attribute\<close> & default \<open>false\<close> \\
+    @{command_def (HOL) "print_coercions"} & : & \<open>context \<rightarrow>\<close> \\
   \end{matharray}
 
   Coercive subtyping allows the user to omit explicit type conversions, also
   called \<^emph>\<open>coercions\<close>. Type inference will add them as necessary when parsing
-  a term. See \<^cite>\<open>"traytel-berghofer-nipkow-2011"\<close> for details.
+  a term. See \<^cite>\<open>"traytel-berghofer-nipkow-2011"\<close> for the original
+  algorithm.
+
+  The system option @{system_option coercion_legacy} (default \<open>true\<close>)
+  selects that original algorithm. With \<open>false\<close>, terms are read by the
+  coercion inference described below. The option may be given for a single
+  theory in its header, as in \<^verbatim>\<open>options [coercion_legacy = false]\<close>
+  (\secref{sec:begin-thy}), or for a session in its \<^verbatim>\<open>ROOT\<close> file.
+
+  A term that ordinary type inference reads is read as it reads it, without
+  coercions. Otherwise the types are found by the following rules, which
+  never make an arbitrary choice:
+
+  \<^item> A variable whose type is declared, or written at its first occurrence,
+  has that type.
+
+  \<^item> Any other variable takes the first type that reaches it, reading the
+  text from left to right and a binder context (the \<open>A\<close> of \<open>\<forall>x\<in>A\<close>, the
+  \<open>xs\<close> of \<open>map (\<lambda>x. t) xs\<close>, the scrutinee of a \<open>case\<close>) before the body of
+  the binder. A position of fixed type gives that type at once; at a type
+  parameter of an operator, the operands with known types give the least
+  type above their types that the sorts allow, once the whole application
+  has been read.
+
+  \<^item> This type is kept only if it fits all uses of the variable. Otherwise
+  the variable takes, from all its uses, the least type above the types
+  that flow into it, or the greatest type below the types its uses
+  require.
+
+  \<^item> Each operator works at the least type above its typed operands that its
+  sort allows; a coercion wraps the whole operand whose type lies below the
+  required one.
+
+  \<^item> If these rules leave a choice, or no type fits, the term is rejected
+  with an error that names the applications involved; a choice is resolved
+  by writing a type.
+
+  Terms that are read together, such as the propositions of one statement,
+  are treated as one term. For example, \<open>sqrt x = 2 \<and> x \<le> card A\<close> reads
+  \<open>x :: real\<close> and \<open>x \<le> real (card A)\<close>; \<open>sqrt y = 2 \<and> y \<le> card A \<and> P y\<close>
+  with \<open>P :: int \<Rightarrow> bool\<close> reads \<open>y :: nat\<close>: \<open>real\<close> does not fit \<open>P\<close>, and
+  \<open>\<le>\<close> works at \<open>nat\<close>, the least type above \<open>card A\<close>.
 
   \<^rail>\<open>
     @@{attribute (HOL) coercion} (@{syntax term})
@@ -1914,10 +1957,17 @@ text \<open>
   \<close>
 
   \<^descr> @{attribute (HOL) "coercion"}~\<open>f\<close> registers a new coercion function \<open>f ::
-  \<sigma>\<^sub>1 \<Rightarrow> \<sigma>\<^sub>2\<close> where \<open>\<sigma>\<^sub>1\<close> and \<open>\<sigma>\<^sub>2\<close> are type constructors without arguments.
-  Coercions are composed by the inference algorithm if needed. Note that the
-  type inference algorithm is complete only if the registered coercions form a
-  lattice.
+  \<sigma>\<^sub>1 \<Rightarrow> \<sigma>\<^sub>2\<close>, where \<open>\<sigma>\<^sub>1\<close> and \<open>\<sigma>\<^sub>2\<close> are types with different type
+  constructors at their heads; they may have arguments, \<open>\<sigma>\<^sub>2\<close> may be a
+  function type, and \<open>f\<close> may be a closed \<open>\<lambda>\<close>-term. There is one coercion for
+  each pair of type constructors: a later declaration replaces an earlier
+  one. The coercion inference above treats all these forms by the same
+  rules. It takes a fresh instance of \<open>f\<close> at each use, and connects two
+  type constructors without a declared coercion between them by composing
+  declared coercions along a path, which depends only on the coercions
+  declared, not on their order. Declared coercions that form a cycle, which
+  only a merge of theories can produce, are not used by it; the merge
+  issues a warning.
 
   \<^descr> @{attribute (HOL) "coercion_delete"}~\<open>f\<close> deletes a preceding declaration
   (using @{attribute (HOL) "coercion"}) of the function \<open>f :: \<sigma>\<^sub>1 \<Rightarrow> \<sigma>\<^sub>2\<close> as a
@@ -1934,7 +1984,11 @@ text \<open>
 
   where \<open>t\<close> is a type constructor and \<open>f\<^sub>i\<close> is of type \<open>\<alpha>\<^sub>i \<Rightarrow> \<beta>\<^sub>i\<close> or \<open>\<beta>\<^sub>i \<Rightarrow>
   \<alpha>\<^sub>i\<close>. Registering a map function overwrites any existing map function for
-  this particular type constructor.
+  this particular type constructor. The type of \<open>f\<^sub>i\<close> makes the corresponding
+  argument of \<open>t\<close> covariant (\<open>\<alpha>\<^sub>i \<Rightarrow> \<beta>\<^sub>i\<close>) or contravariant (\<open>\<beta>\<^sub>i \<Rightarrow> \<alpha>\<^sub>i\<close>). An
+  argument for which \<open>map\<close> takes no function has \<open>\<alpha>\<^sub>i = \<beta>\<^sub>i\<close>, a type variable
+  or a fixed type, and is invariant; so are all arguments of a type
+  constructor without a map function.
 
   \<^descr> @{attribute (HOL) "coercion_args"} can be used to disallow coercions to be
   inserted in certain positions in a term. For example, given the constant \<open>c
@@ -1942,15 +1996,31 @@ text \<open>
   coercions will not be inserted in the first argument of \<open>c\<close> (policy \<open>-\<close>);
   they may be inserted in the second argument (policy \<open>+\<close>) even if the
   constant \<open>c\<close> itself is in a position where coercions are disallowed; the
-  third argument inherits the allowance of coercsion insertion from the
+  third argument inherits the allowance of coercion insertion from the
   position of the constant \<open>c\<close> (policy \<open>0\<close>). The standard usage of policies is
-  the definition of syntatic constructs (usually extralogical, i.e., processed
-  and stripped during type inference), that should not be destroyed by the
-  insertion of coercions (see, for example, the setup for the case syntax in
-  \<^theory>\<open>HOL.Ctr_Sugar\<close>).
+  the definition of syntactic constructs (usually extralogical, i.e.,
+  processed and stripped during type inference), that should not be destroyed
+  by the insertion of coercions (see, for example, the setup for the case
+  syntax in \<^theory>\<open>HOL.Ctr_Sugar\<close>). With the coercion inference above, an
+  operand at a position where coercions are disallowed must have exactly the
+  type that the position requires.
 
   \<^descr> @{attribute (HOL) "coercion_enabled"} enables the coercion inference
   algorithm.
+
+  \<^descr> @{attribute (HOL) "coercion_trace"} makes the coercion inference above
+  issue a tracing message for each term that ordinary type inference cannot
+  read and that it reads: the coercions inserted, each with its two types
+  and the application where it stands; for each variable without a written
+  type, its type and how the rules gave it; and the notations that were
+  decided only after the other types were chosen.
+
+  \<^descr> @{command (HOL) "print_coercions"} prints the coercions of the context
+  as the coercion inference above uses them, each marked as declared or
+  derived (with the declared coercions it is composed of), the map functions
+  with the variance of each argument, the constants with @{attribute (HOL)
+  "coercion_args"}, and the declared coercions that form a cycle and are not
+  used.
 \<close>
 
 
