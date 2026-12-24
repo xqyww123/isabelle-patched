@@ -7,6 +7,8 @@ Type declarations (with object-logic arities) and type abbreviations.
 signature TYPEDECL =
 sig
   val read_constraint: Proof.context -> string option -> sort
+  val shadow_type_parameters: Proof.context -> string list -> (unit -> string list) ->
+    (string -> string) * (Proof.context -> Proof.context)
   val basic_typedecl: {final: bool} -> binding * int * mixfix ->
     local_theory -> string * local_theory
   val typedecl: {final: bool} -> binding * (string * sort) list * mixfix ->
@@ -25,6 +27,63 @@ struct
 
 fun read_constraint _ NONE = dummyS
   | read_constraint ctxt (SOME s) = Syntax.read_sort ctxt s;
+
+
+(* type parameters shadowing fixed variables *)
+
+local
+
+(*Reserve even undeclared variables, without parsing recursive types or selector defaults.
+  A type identifier may itself contain another apostrophe.*)
+fun reserve_source (syms, _) =
+  let
+    val scan = Scan.option (Scan.ahead Lexicon.scan_tid) --| Scan.one (not o Symbol_Pos.is_eof);
+    val ids = #1 (Scan.finite Symbol_Pos.stopper (Scan.repeat scan) syms);
+  in fold (Name.declare o Symbol_Pos.content) (map_filter I ids) end;
+
+(*Term_XML encodes free names in attributes. Do not resolve constants here.*)
+fun reserve_xml (XML.Text _) = I
+  | reserve_xml (XML.Elem ((_, atts), body)) =
+      fold (fn (_, x) => String.isPrefix "'" x ? Name.declare x) atts #>
+      fold reserve_xml body;
+
+fun reserve_input ctxt =
+  Syntax.parse_input (Context_Position.set_visible false ctxt)
+    (fold reserve_xml) (K Markup.empty) reserve_source;
+
+(*Avoid literals, because the header is re-lexed after renaming, and syntax constants,
+  because AST rules identify a variable with a constant of the same name.*)
+fun fresh_names syntax params used =
+  let
+    fun reserved a = Syntax.is_keyword syntax a orelse Syntax.is_const syntax a;
+    val names = Name.invent_types used params;
+    val bad = filter (reserved o Name.internal o #1) names;
+  in
+    if null bad then map (fn (x, a) => (a, Name.internal x)) names
+    else fresh_names syntax params (fold (Name.declare o #1) bad used)
+  end;
+
+in
+
+(*The same renaming for explicit binders and for type identifiers read in the body.
+  Apply the context operation only to readers, never to the local theory being extended.*)
+fun shadow_type_parameters ctxt params body =
+  let
+    fun fixed a =
+      Term.is_TFree (Logic.type_map (singleton (Variable.polymorphic ctxt)) (TFree (a, dummyS)));
+    val args = filter fixed (distinct (op =) params);
+  in
+    if null args then (I, I)
+    else
+      let
+        val used = Variable.names_of ctxt
+          |> fold Name.declare params |> fold (reserve_input ctxt) (body ());
+        val tab = Symtab.make (fresh_names (Proof_Context.syntax_of ctxt) args used);
+        val rename = perhaps (Symtab.lookup tab);
+      in (rename, Syntax_Phases.put_type_parameter_renaming rename) end
+  end;
+
+end;
 
 
 (* primitives *)
@@ -123,7 +182,11 @@ fun read_abbrev b ctxt raw_rhs =
 in
 
 val abbrev = gen_abbrev (K Proof_Context.cert_typ_syntax);
-val abbrev_cmd = gen_abbrev read_abbrev;
+
+fun abbrev_cmd (b, vs, mx) rhs lthy =
+  let
+    val (rename, reading) = shadow_type_parameters lthy vs (fn () => [rhs]);
+  in gen_abbrev (fn b' => read_abbrev b' o reading) (b, map rename vs, mx) rhs lthy end;
 
 end;
 
