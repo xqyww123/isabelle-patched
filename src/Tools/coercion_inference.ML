@@ -1184,14 +1184,21 @@ fun candidates_of ({candidates, ...}: selection) x =
 
 (* the errors of a round (12) *)
 
-(*the parameter that an earlier step chose, by the table chosen: that of T, or one it is assigned
-  through*)
-fun chosen_param chosen tye (TVar (xi, _)) =
-      if Vartab.defined chosen xi then SOME xi
-      else Option.mapPartial (chosen_param chosen tye) (Vartab.lookup tye xi)
-  | chosen_param _ _ _ = NONE;
+(*the chosen parameters, the keys of choices, in the value of T under tye from left to right, each
+  with whether it is all of T: a walk through the parameters T is assigned and the arguments of
+  types, which stops at a chosen parameter unless it is all of T*)
+fun chosen_in choices tye whole (X as TVar (xi, _)) =
+      let
+        val chosen = Vartab.defined choices xi;
+        val inside =
+          if chosen andalso not whole then []
+          else maps (chosen_in choices tye whole) (the_list (Vartab.lookup tye xi));
+      in if chosen then (X, xi, whole) :: inside else inside end
+  | chosen_in choices tye _ (Type (_, Ts)) = maps (chosen_in choices tye false) Ts
+  | chosen_in _ _ _ _ = [];
 
-(*the places of the markers ms, and the variables in them whose types earlier steps chose*)
+(*the places of the markers ms, and the variables in them whose types contain a parameter that
+  an earlier step chose*)
 fun places_inferred_text bare (env: env) chosen (st: state) ms =
   let
     val tye = #tye st;
@@ -1205,7 +1212,7 @@ fun places_inferred_text bare (env: env) chosen (st: state) ms =
       | f $ u => add bs f #> add bs u
       | _ => I)
     and var x T =
-      if is_some (chosen_param chosen tye T) then insert (eq_fst (op =)) (x, T) else I;
+      if null (chosen_in chosen tye true T) then I else insert (eq_fst (op =)) (x, T);
     val vars = rev (fold (fn (bs, (t, _), (u, _)) => add bs t #> add bs u) places []);
     val names = Deferred_Node.enumerate (map (quote o #1) vars);
     val types = Deferred_Node.enumerate (map (typ_string env tye o #2) vars);
@@ -1623,17 +1630,6 @@ fun fold_reading env f =
                 val ps = map (parts o #2) operands;
               in Part (places h > length operands andalso exists later_read ps, parts h :: ps) end
           | _ => Part (false, [])));
-    (*an application right at a place without an insertion point, seen through constraints and
-      abstractions*)
-    fun has_application t =
-      (case dest_point t of
-        SOME _ => false
-      | NONE =>
-          (case (dest_constraint t, t) of
-            (SOME (_, u), _) => has_application u
-          | (NONE, Abs (_, _, b)) => has_application b
-          | (NONE, _ $ _) => true
-          | _ => false));
     (*merged: t stands at a place where no coercion may be inserted; an application there is
       part of the application that owns the place, and gives no events of its own.  P: the parts
       of t*)
@@ -1670,19 +1666,14 @@ fun fold_reading env f =
                     SOME (p, u') => (f (Point p) (obliged (part false (u', inside P) acc)), later)
                   | NONE => (obliged (part true (u, P) acc), later))
               end;
-            val live =
-              not merged andalso
-                exists (fn (_, u) =>
-                  (case dest_point u of
-                    SOME ((_, _, T), _) => Term.exists_subtype Term.is_TVar T
-                  | NONE => has_application u)) operands;
-            val acc0 = if live then f Enter_App acc else acc;
+            val acc0 = if merged then acc else f Enter_App acc;
             val (acc', later) =
               fold operand (operands ~~ pos)
                 (if later_read ph then (acc0, [(false, (h, ph))])
                  else (part false (h, ph) acc0, []));
           in
-            (if live then f Leave_App else I) (fold (fn (own, uP) => part own uP) (rev later) acc')
+            (if merged then I else f Leave_App)
+              (fold (fn (own, uP) => part own uP) (rev later) acc')
           end
       | application _ _ _ _ _ = raise Fail "fold_reading";
   in fn t => visit [] false NONE false t (parts t) end;
@@ -4763,23 +4754,11 @@ fun trace_message (env: env) ({choices, operators, entries}: trace_data) ts ts' 
           SOME p => concat [text "As the operator of ", p, text ": "]
         | NONE => text "From all its uses: "),
         bounds_text subject (step = 1) bounds];
-    (*the chosen parameters in the value of T from left to right, each with whether it is all of
-      T: a walk through the parameters T is assigned and the arguments of types, which stops at a
-      chosen parameter unless it is all of T*)
-    fun chosen_in whole (X as TVar (xi, _)) =
-          let
-            val chosen = Vartab.defined choices xi;
-            val inside =
-              if chosen andalso not whole then []
-              else maps (chosen_in whole) (the_list (Vartab.lookup tye xi));
-          in if chosen then (X, xi, whole) :: inside else inside end
-      | chosen_in _ (Type (_, Ts)) = maps (chosen_in false) Ts
-      | chosen_in _ _ = [];
     fun how P =
       let
         val first_use = Typtab.lookup entries P;
         val chosen =
-          distinct (op =) (chosen_in true P) |> map (fn (X, xi, whole) =>
+          distinct (op =) (chosen_in choices tye true P) |> map (fn (X, xi, whole) =>
             (X, whole, the (Vartab.lookup choices xi), Vartab.lookup operators xi));
         val not_fitting =
           (case first_use of
