@@ -44,6 +44,7 @@ sig
 
   val morph_ctr_sugar: morphism -> ctr_sugar -> ctr_sugar
   val transfer_ctr_sugar: theory -> ctr_sugar -> ctr_sugar
+  val transfer_ctr_sugars: theory -> Proof.context -> Proof.context
   val ctr_sugar_of: Proof.context -> string -> ctr_sugar option
   val ctr_sugar_of_global: theory -> string -> ctr_sugar option
   val ctr_sugars_of: Proof.context -> ctr_sugar list
@@ -197,6 +198,10 @@ val ctr_sugar_of_global = ctr_sugar_of_generic o Context.Theory;
 
 val ctr_sugars_of = ctr_sugars_of_generic o Context.Proof;
 val ctr_sugars_of_global = ctr_sugars_of_generic o Context.Theory;
+
+(*the constructor table of the theory, in a proof context; entries that the context has are kept*)
+fun transfer_ctr_sugars thy =
+  Context.proof_map (Data.map (fn tab => Symtab.merge (K true) (tab, Data.get (Context.Theory thy))));
 
 val ctr_sugar_of_case = ctr_sugar_of_case_generic o Context.Proof;
 val ctr_sugar_of_case_global = ctr_sugar_of_case_generic o Context.Theory;
