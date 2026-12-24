@@ -32,7 +32,8 @@ sig
     (indexname * string) list list -> Proof.context ->
     (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
   val parse_multi_specs_abbrevs: (binding * string option * mixfix) list -> multi_specs_cmd ->
-    (indexname * string) list list -> Proof.context -> (term * term list) list
+    (indexname * string) list list -> Proof.context ->
+    (Proof.context * (term * term list)) list
   val axiomatization: (binding * typ option * mixfix) list ->
     (binding * typ option * mixfix) list -> term list ->
     (Attrib.binding * term) list -> theory -> (term list * thm list) * theory
@@ -225,10 +226,13 @@ fun read_multi_specs_abbrevs xs specs =
 
 fun read_multi_specs xs specs = read_multi_specs_abbrevs xs specs (map (K []) specs);
 
-(*each clause's conclusion and premises as read_multi_specs_abbrevs parses them, not checked*)
+(*each clause's conclusion and premises as read_multi_specs_abbrevs parses them, not checked,
+  with the clause's context, in which they are to be checked*)
 fun parse_multi_specs_abbrevs xs specs abbrevss ctxt =
-  #3 (#1 (parse_specs Proof_Context.read_var parse_prop_abbrevs xs specs abbrevss ctxt))
-  |> map (fn concl :: prems => (concl, prems));
+  let
+    val ((_, clauses, propss), _) =
+      parse_specs Proof_Context.read_var parse_prop_abbrevs xs specs abbrevss ctxt;
+  in map2 (fn (_, ctxt') => fn concl :: prems => (ctxt', (concl, prems))) clauses propss end;
 
 end;
 
