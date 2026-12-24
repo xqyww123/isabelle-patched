@@ -152,7 +152,7 @@ sig
   val parsed_marks: term list -> {term: term, pos: Position.T, proposition: bool} list
   structure Implicit_Structure_Type: HOOKS
     where type arg = Proof.context * typ and type state = bool
-  val structure_text: string -> Position.T -> string
+  val written_structure: string -> Position.T -> string
   val read_structure_mark: Proof.context -> string * string option -> term * Position.T
   val mark_proposition: Proof.context -> Position.T -> string -> term -> term
   val take_structure_var: Proof.context -> binding * string option * mixfix ->
@@ -1285,9 +1285,12 @@ fun implicit_structure_type ctxt T =
 fun check_written_mark ctxt msg =
   if Implicit_Structure_Type.is_empty (Context.Proof ctxt) then error (msg ()) else ();
 
+(*a written structure, quoted, with its position*)
+fun written_structure raw_t pos =
+  quote (Input.string_of (Syntax.read_input raw_t)) ^ Position.here pos;
+
 (*the start of the messages about a written structure*)
-fun structure_text raw_t pos =
-  "The structure " ^ quote (Input.string_of (Syntax.read_input raw_t)) ^ Position.here pos;
+fun structure_text raw_t pos = "The structure " ^ written_structure raw_t pos;
 
 (*"t" :: T, with T parsed: the structure under its type, with the position of the structure*)
 fun typed_structure_mark ctxt (raw_t, T) =

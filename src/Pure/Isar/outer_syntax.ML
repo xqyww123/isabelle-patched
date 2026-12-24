@@ -263,8 +263,8 @@ fun check_bracket tr =
     NONE => tr
   | SOME (marks, pos) =>
       error (cat_lines (marks |> map (fn (raw_t, _) =>
-        Proof_Context.structure_text raw_t pos ^
-        " is marked in " ^ quote (Toplevel.name_of tr) ^ ", which is not allowed"))));
+        "Marking " ^ Proof_Context.written_structure raw_t pos ^
+        " as an implicit structure is not allowed in " ^ quote (Toplevel.name_of tr)))));
 
 
 (* parse commands *)
