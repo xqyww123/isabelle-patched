@@ -489,9 +489,10 @@ fun parse_term is_prop ctxt str =
           val ambiguity_warning = Config.get ctxt Syntax.ambiguity_warning;
           val limit = Config.get ctxt Syntax.ambiguity_limit;
 
-          (*brute-force disambiguation via type-inference*)
+          (*brute-force disambiguation via type-inference; trial readings, not visible*)
           fun check t =
-            (Syntax.check_term (Proof_Context.allow_dummies ctxt)
+            (Syntax.check_term
+              (ctxt |> Proof_Context.allow_dummies |> Context_Position.set_visible false)
               (constrain (Disambiguation.get ctxt (mark t))); Exn.Res t)
               handle exn as ERROR _ => Exn.Exn exn;
 
