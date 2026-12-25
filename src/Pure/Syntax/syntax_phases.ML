@@ -9,11 +9,13 @@ signature SYNTAX_PHASES =
 sig
   val markup_free: Proof.context -> string -> Markup.T list
   val reports_of_scope: Position.T list -> Position.report list
+  val put_type_parameter_renaming: (string -> string) -> Proof.context -> Proof.context
   val decode_sort: term -> sort
   val decode_typ: term -> typ
   val decode_term: Proof.context ->
     Position.report_text list * term Exn.result -> Position.report_text list * term Exn.result
   val term_of_typ: Proof.context -> typ -> term
+  val set_disambiguation: (term -> term) -> Proof.context -> Proof.context
   val print_checks: Proof.context -> unit
   val typ_check: int -> string -> (Proof.context -> typ list -> typ list) ->
     Context.generic -> Context.generic
@@ -148,6 +150,15 @@ fun decode_typ tm =
 
 (* parsetree_to_ast *)
 
+(*Only on the context used to read the body of a type declaration.*)
+structure Type_Parameter_Renaming = Proof_Data
+(
+  type T = string -> string;
+  fun init _ = I;
+);
+
+val put_type_parameter_renaming = Type_Parameter_Renaming.put;
+
 fun parsetree_literals (Parser.Markup (_, ts)) = maps parsetree_literals ts
   | parsetree_literals (Parser.Node _) = []
   | parsetree_literals (Parser.Tip tok) =
@@ -176,7 +187,13 @@ fun parsetree_to_ast ctxt trf parsetree =
 
     fun asts_of_token tok =
       if Lexicon.valued_token tok
-      then [Ast.Variable (Lexicon.str_of_token tok)]
+      then
+        let
+          val x = Lexicon.str_of_token tok;
+          val x' =
+            if Lexicon.kind_of_token tok = Lexicon.Type_Ident
+            then Type_Parameter_Renaming.get ctxt x else x;
+        in [Ast.Variable x'] end
       else [];
 
     fun asts_of_position c tok =
@@ -380,6 +397,16 @@ fun parse_tree ctxt root input =
 
 (* parse logical entities *)
 
+(*what the caller does to a parsed term before checking it; disambiguation checks each parse
+  tree with that done*)
+structure Disambiguation = Proof_Data
+(
+  type T = term -> term;
+  fun init _ = I;
+);
+
+val set_disambiguation = Disambiguation.put;
+
 fun parse_failed ctxt pos msg kind =
   cat_error msg ("Failed to parse " ^ kind ^
     Markup.markup_report (Context_Position.reported_text ctxt pos (Markup.bad ()) ""));
@@ -420,7 +447,8 @@ fun parse_term is_prop ctxt =
 
           (*brute-force disambiguation via type-inference*)
           fun check t =
-            (Syntax.check_term (Proof_Context.allow_dummies ctxt) (constrain t); Exn.Res t)
+            (Syntax.check_term (Proof_Context.allow_dummies ctxt)
+              (constrain (Disambiguation.get ctxt t)); Exn.Res t)
               handle exn as ERROR _ => Exn.Exn exn;
 
           fun par_map xs = Par_List.map' {name = "Syntax_Phases.parse_term", sequential = false} xs;

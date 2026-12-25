@@ -66,6 +66,11 @@ sig
   (* Activation *)
   val activate_facts: morphism option -> string * morphism -> Context.generic -> Context.generic
   val activate_declarations: string * morphism -> Proof.context -> Proof.context
+  val activate_import: string * morphism -> Proof.context -> Proof.context
+  val has_abbrevs: theory -> string list -> bool
+  val imported_abbrevs: bool -> Proof.context -> (string * morphism) list ->
+    (indexname * (int * term)) list
+  val add_abbrevs: string -> Position.T -> (indexname * term) list -> local_theory -> local_theory
   val init: string -> theory -> Proof.context
 
   (* Reasoning about locales *)
@@ -139,6 +144,10 @@ fun rename_mixin (old, new) (mixins: mixins) =
 fun compose_mixins (mixins: mixin list) =
   fold_rev Morphism.compose (map (fst o fst) mixins) Morphism.identity;
 
+datatype syntax_decl =
+  Declaration of Morphism.declaration_entity |
+  Term_Bindings of (indexname * term) list;
+
 datatype locale = Loc of {
   (* static part *)
 
@@ -154,7 +163,7 @@ datatype locale = Loc of {
   (* dynamic part *)
 
   (*syntax declarations*)
-  syntax_decls: (Morphism.declaration_entity * serial) list,
+  syntax_decls: (syntax_decl * serial) list,
   (*theorem declarations*)
   notes: ((string * Attrib.fact list) * serial) list,
   (*locale dependencies (sublocale relation) in reverse order*)
@@ -229,7 +238,7 @@ fun register_locale
       mk_locale ((parameters, spec, (apply2 o Option.map) Thm.trim_context intros,
           map Thm.trim_context axioms,
           map Element.trim_context_ctxt hyp_spec),
-        ((map (fn decl => (Morphism.entity_reset_context decl, serial ())) syntax_decls,
+        ((map (fn decl => (Declaration (Morphism.entity_reset_context decl), serial ())) syntax_decls,
           map (fn (a, facts) => ((a, map Attrib.trim_context_fact facts), serial ())) notes),
           (map (fn (name, morph) => make_dep (name, (morph, Morphism.identity))) dependencies,
             Inttab.empty)))) #> snd);
@@ -502,15 +511,17 @@ fun trace kind (name, morph) context =
   tracing (Context.proof_of context) ("Activating " ^ kind ^ " of " ^
     (pretty_reg (Context.proof_of context) Morphism.identity (name, morph) |> Pretty.string_of));
 
-fun activate_syntax_decls (name, morph) context =
+fun activate_syntax_decls bind (name, morph) context =
   let
     val _ = trace "syntax" (name, morph) context;
     val thy = Context.theory_of context;
     val {syntax_decls, ...} = the_locale thy name;
-    val form_syntax_decl =
-      Morphism.form o Morphism.transform morph o Morphism.entity_set_context thy;
+    fun activate (Declaration decl, _) =
+          Morphism.form (Morphism.transform morph (Morphism.entity_set_context thy decl))
+      | activate (Term_Bindings bs, _) = bind ?
+          Element.init (Element.transform_ctxt (Morphism.set_context thy morph) (Element.Abbrevs bs));
   in
-    fold_rev (form_syntax_decl o #1) syntax_decls context
+    fold_rev activate syntax_decls context
       handle ERROR msg => activate_err msg "syntax" (name, morph) context
   end;
 
@@ -563,13 +574,46 @@ fun activate_facts export dep context =
   |-> Idents.put
   |> Context_Position.restore_visible_generic context;
 
-fun activate_declarations dep = Context.proof_map (fn context =>
+fun gen_activate_declarations bind dep = Context.proof_map (fn context =>
   context
   |> Context_Position.set_visible_generic false
   |> pair (Idents.get context)
-  |> roundup (Context.theory_of context) activate_syntax_decls Morphism.identity dep
+  |> roundup (Context.theory_of context) (activate_syntax_decls bind) Morphism.identity dep
   |-> Idents.put
   |> Context_Position.restore_visible_generic context);
+
+val activate_declarations = gen_activate_declarations true;
+
+(* The types of an import are still open while its header is read:
+   Expression selects the term bindings itself. *)
+val activate_import = gen_activate_declarations false;
+
+fun has_abbrevs thy names =
+  let
+    fun has name (found, seen) =
+      if found orelse Symtab.defined seen name then (found, seen)
+      else
+        let val {syntax_decls, dependencies, ...} = the_locale thy name in
+          (exists (fn (Term_Bindings _, _) => true | _ => false) syntax_decls,
+            Symtab.update (name, ()) seen)
+          |> fold (has o #name) dependencies
+        end;
+  in #1 (fold has names (false, Symtab.empty)) end;
+
+(* A new target starts like init, not with the theory's registrations. Keep
+   terms in the parameter space of their direct import until instantiation. *)
+fun imported_abbrevs strict ctxt deps =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val marked = if strict then Idents.get (Context.Proof ctxt) else empty_idents;
+    fun collect i (name, morph) =
+      let
+        val term = Morphism.term (Morphism.set_context thy morph);
+        fun add (Term_Bindings bs, _) = fold (AList.update (op =) o apsnd (pair i o term)) bs
+          | add _ = I;
+      in fold_rev add (#syntax_decls (the_locale thy name)) end;
+    fun collect_import (i, (name, phi)) = roundup thy (collect i) phi (name, Morphism.identity);
+  in fold_index collect_import deps (marked, []) |> snd end;
 
 fun init name thy =
   let
@@ -686,9 +730,22 @@ fun add_facts loc kind facts ctxt =
 fun add_declaration loc {syntax, pos} decl =
   let val decl0 = Morphism.entity_reset_context decl in
     syntax ?
-      Proof_Context.background_theory ((change_locale loc o apfst o apfst) (cons (decl0, serial ())))
+      Proof_Context.background_theory ((change_locale loc o apfst o apfst) (cons (Declaration decl0, serial ())))
     #> add_facts loc "" [(Binding.empty_atts, Attrib.internal_declaration pos decl0)]
   end;
+
+
+fun add_abbrevs _ _ [] = I
+  | add_abbrevs loc pos bs = fn lthy =>
+      let
+        val decl = Term_Bindings (map (apsnd (Morphism.term (Local_Theory.target_morphism lthy))) bs);
+      in
+        lthy
+        |> Local_Theory.background_theory
+          ((change_locale loc o apfst o apfst) (cons (decl, serial ())))
+        |> Local_Theory.declaration {syntax = false, pervasive = false, pos = pos}
+          (fn phi => Element.init (Element.transform_ctxt phi (Abbrevs bs)))
+      end;
 
 
 (*** Reasoning about locales ***)
