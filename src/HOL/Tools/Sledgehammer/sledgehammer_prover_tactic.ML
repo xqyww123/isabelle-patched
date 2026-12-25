@@ -70,12 +70,8 @@ fun run_tactic_prover mode name ({slices, timeout, ...} : params)
       let
         val run_timeout = slice_timeout slice_size slices timeout
         val (locals, globals) = List.partition (fn ((_, (sc, _)), _) => sc <> Global) non_chained
-        fun is_cartouche str = String.isPrefix "\<open>" str andalso String.isSuffix "\<close>" str
-        fun xref_of_fact (((name, _), thm) : Sledgehammer_Fact.fact) : Try0.xref =
-          if is_cartouche name then
-            (Facts.Fact (Pretty.pure_string_of (Thm.pretty_thm ctxt thm)), [])
-          else
-            Sledgehammer_Util.xref_of_name ctxt name
+        fun xref_of_fact (((name, _), _) : Sledgehammer_Fact.fact) : Try0.xref =
+          Sledgehammer_Util.xref_of_name ctxt name
         val usings_xrefs = map xref_of_fact (sort_by (fst o fst) locals)
         val direct_xrefs = map xref_of_fact (sort_by (fst o fst) globals)
         val facts : Try0.facts = {usings = usings_xrefs, directs = direct_xrefs, simps = [],
