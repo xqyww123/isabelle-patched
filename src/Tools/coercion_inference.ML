@@ -4369,19 +4369,21 @@ fun join_applied (a: applied) (b: applied) : applied =
   {decided = #decided a @ #decided b, found = #found a @ #found b, types = #types a @ #types b,
    variables = #variables a @ #variables b};
 
-(*Decide t (11.4): t read (read_decided), the types it writes on its outermost abstractions those
-  of the head's operands, and the application of it to the node's arguments generates at the
-  node's place what it would in E(C).  The node's own operand constraints stay, without their
-  insertion points.  Then the other undecided nodes of its schematic-variable head, and the nodes
-  found in it whose head has a decision, are decided*)
+(*Decide t (11.4): t read (read_decided), once for its schematic-variable head (node_reading); at
+  the node, the types t writes on its outermost abstractions those of the head's operands, and the
+  application of the reading to the node's arguments generates at the node's place what it would
+  in E(C).  The node's own operand constraints stay, without their insertion points.  Then the
+  other undecided nodes of its schematic-variable head, and the nodes found in it whose head has a
+  decision, are decided*)
 fun decide_node (env: env) i t (st: state) : state * applied =
   let
-    val {argTs, doms, result, coerce, binders, ...} = node_entry st i;
+    val entry as {argTs, doms, result, coerce, binders, ...} = node_entry st i;
     val head = is_some o node_of (#ctxt env) (#kinds env);
+    val decision = Deferred_Node.head_decision (#var_heads st) entry;
     val ((t', eqs, olds, news), st1) =
       let
         val (read, (tables, idx)) =
-          Deferred_Node.read_decided (#ctxt env) head t (#tables st, #idx st);
+          Deferred_Node.node_reading (#ctxt env) head decision t (#tables st, #idx st);
       in (read, map_tables_idx (K (tables, idx)) st) end;
     val slot_eqs =
       map (fn (k, T) => (T, nth doms k)) (Deferred_Node.slot_types (length argTs) t t');
@@ -4391,7 +4393,9 @@ fun decide_node (env: env) i t (st: state) : state * applied =
       generate_by env true number coerce binders [i] app
         (fold (equate env) (eqs @ slot_eqs) st1);
     val found = numbered ();
-    val variables = news @ slots app [];
+    (*a shared reading's slots are entered once, by the first node that keeps them*)
+    val variables =
+      news @ slots app [] |> is_some decision ? filter_out (member (op =) (#var_types st));
     val st3 =
       at_places env st2
         (fn () => [Deferred_Node.decided_place (#nodes st2) (write_markers NONE) i U])
@@ -4403,11 +4407,12 @@ fun decide_node (env: env) i t (st: state) : state * applied =
       |> map_first_use (Option.map (fn {batch, table, not_taken, start} =>
         {batch = batch, table = table @ untyped_entries env start variables,
          not_taken = not_taken, start = start}));
-    val (others, var_heads) = Deferred_Node.head_decided i t (#var_heads st3) (#nodes st3);
+    val (others, var_heads) =
+      Deferred_Node.head_decided i (t, t') (#var_heads st3) (#nodes st3);
     val st4 = map_var_heads (K var_heads) st3;
     val at_once =
       found |> map_filter (fn j =>
-        Option.map (pair j) (Deferred_Node.head_decision var_heads (node_entry st4 j)));
+        Option.map (pair j o #1) (Deferred_Node.head_decision var_heads (node_entry st4 j)));
     fun again (j, t_j) (st, a) =
       (case Nodetab.lookup (#nodes st) j of
         SOME (_, Open _) => decide_node env j t_j st ||> join_applied a
@@ -5156,10 +5161,10 @@ val infer_operation_counts = gen_infer_counts #2;
   by 7.3; each decided node's head generated as a leaf, whose type, with the node's answers Refine
   (refined), gives the node's operand and result types; its arguments once, at its binders and at
   the permission the solver recorded for it (nodes); its decided term read (read_decided, the types
-  on its outermost abstractions those of the head's operands) and applied to placeholders of the
-  arguments' types (11.1 (a) to (c)); an argument that the decided term does not use keeps its own
-  operand constraint (11.1 (d)); the decided application of the node's result type.  NONE when a
-  node has no decision*)
+  on its outermost abstractions those of the head's operands), once for a schematic-variable head,
+  and applied to placeholders of the arguments' types (11.1 (a) to (c)); an argument that the
+  decided term does not use keeps its own operand constraint (11.1 (d)); the decided application
+  of the node's result type.  NONE when a node has no decision*)
 fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
   let
     val ((idx, ts), tables) = Type_Infer_Context.prepare_tables ctxt raw_ts;
@@ -5167,17 +5172,24 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
     val head = is_some o node_of ctxt kinds;
     (*a decided node as a reference to it; entered: by number, the node's head, arguments and
       binders, its decided term read and applied to placeholders, the placeholders' and its
-      result's types, the equations of the reading, the arguments used*)
+      result's types, the equations of the reading, the arguments used.  readings: a
+      schematic-variable head's decision and its one reading, made at the first of its nodes that
+      split is given (the equations and the new variables are that node's)*)
     fun split {number = i, kind, head = h, args, binders = bs, decided = u, walk}
-        (entered, (tables, idx)) =
+        (entered, readings, (tables, idx)) =
       let
+        val var = (case Deferred_Node.strip_head h of Var (xi, _) => SOME xi | _ => NONE);
         val ((t', eqs, _, news), (tables', idx')) =
-          Deferred_Node.read_decided ctxt head u (tables, idx);
+          Deferred_Node.node_reading ctxt head (Option.mapPartial (Vartab.lookup readings) var) u
+            (tables, idx);
+        val readings' =
+          readings |> (case var of SOME xi => Vartab.default (xi, (u, t')) | NONE => I);
         val n = length args;
         val Ps = map (fn k => Type_Infer.mk_param (idx' + k) []) (0 upto n - 1);
         val R = Type_Infer.mk_param (idx' + n) [];
         val app = Term.betapplys (t', map_index (Deferred_Node.arg_placeholder i) Ps);
-        val (app', (entered', tables_idx')) = walk app (entered, (tables', idx' + n + 1));
+        val (app', (entered', readings'', tables_idx')) =
+          walk app (entered, readings', (tables', idx' + n + 1));
         val used =
           filter (fn k => Term.exists_subterm (fn Free (x, _) =>
               Deferred_Node.dest_placeholder i x = SOME k | _ => false) app) (0 upto n - 1);
@@ -5185,11 +5197,16 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
          {kind = kind, head = h, args = args, binders = bs, app = app', Ps = Ps, result = R,
           eqs = eqs, slots = Deferred_Node.slot_types n u t', news = news, decided = u,
           used = used};
-      in (Deferred_Node.node_ref i R, (Nodetab.update (i, node) entered', tables_idx')) end;
+      in
+        (Deferred_Node.node_ref i R, (Nodetab.update (i, node) entered', readings'', tables_idx'))
+      end;
   in
-    (case Deferred_Node.fold_map_decided ctxt decided split ts (Nodetab.empty, (tables, idx)) of
+    (case
+      Deferred_Node.fold_map_decided ctxt decided split ts
+        (Nodetab.empty, Vartab.empty, (tables, idx))
+     of
       NONE => NONE
-    | SOME (us, (entered, (tables', idx'))) =>
+    | SOME (us, (entered, _, (tables', idx'))) =>
         let
           val env =
             make_env ctxt [] (Unsynchronized.ref []) (new_counts ()) (expected_params tables raw_ts)

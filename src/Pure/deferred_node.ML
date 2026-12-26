@@ -69,7 +69,7 @@ sig
   val set_final: int list -> nodes -> nodes
   val final_decided: nodes -> int list list
   type tables = {params: typ Vartab.table, vars: typ Vartab.table}
-  type var_heads = (int list list * term option) Vartab.table
+  type var_heads = (int list list * (term * term) option) Vartab.table
   val due_again: tables -> typ Vartab.table -> node_entry * node_status -> bool
   type audit =
    {inference: string Unsynchronized.ref,
@@ -94,12 +94,12 @@ sig
   val numbering: int list -> (unit -> int list) * (unit -> int list list)
   val read_decided_typ: typ -> (indexname * typ) list * typ list * (tables * int) ->
     typ * ((indexname * typ) list * typ list * (tables * int))
-  val read_decided: Proof.context -> (term -> bool) -> term -> tables * int ->
-    (term * (typ * typ) list * typ list * typ list) * (tables * int)
   val slot_types: int -> term -> term -> (int * typ) list
   val add_var_head: int list -> term -> var_heads -> var_heads
-  val head_decision: var_heads -> node_entry -> term option
-  val head_decided: int list -> term -> var_heads -> nodes -> int list list * var_heads
+  val head_decision: var_heads -> node_entry -> (term * term) option
+  val head_decided: int list -> term * term -> var_heads -> nodes -> int list list * var_heads
+  val node_reading: Proof.context -> (term -> bool) -> (term * term) option -> term ->
+    tables * int -> (term * (typ * typ) list * typ list * typ list) * (tables * int)
   val reparent_arguments: int list -> term -> nodes -> nodes
   type markers = term -> (term * (term -> term)) option
   datatype form = Reading | Unreduced | Unreduced_Points
@@ -346,9 +346,9 @@ fun final_decided (nodes: nodes) =
   a free or schematic variable, its parameter*)
 type tables = {params: typ Vartab.table, vars: typ Vartab.table};
 
-(*a schematic variable that heads deferred nodes: its nodes, and its decision once it has one
-  (11.4)*)
-type var_heads = (int list list * term option) Vartab.table;
+(*a schematic variable that heads deferred nodes: its nodes, and once it has a decision, the decided
+  term and its one reading (read_decided), which all its nodes share (11.2, 11.4)*)
+type var_heads = (int list list * (term * term) option) Vartab.table;
 
 (*a written parameter (11.2) read through the table of the preparation; one that is not in it is
   entered with a new parameter (draft 4.2 rule 2)*)
@@ -586,24 +586,32 @@ fun slot_types n t t' =
 fun add_var_head i (Var (xi, _)) = Vartab.map_default (xi, ([], NONE)) (apfst (fn is => is @ [i]))
   | add_var_head _ _ = I;
 
-(*the decision of the schematic-variable head of a node, once it has one (11.4)*)
+(*the decision of the schematic-variable head of a node and its reading, once it has one (11.4)*)
 fun head_decision (var_heads: var_heads) ({head, ...}: node_entry) =
   (case head of
     Var (xi, _) => Option.mapPartial #2 (Vartab.lookup var_heads xi)
   | _ => NONE);
 
-(*after the decision of node i on t: the other undecided nodes of its schematic-variable head, if
-  this is the head's first decision, with the decision recorded*)
-fun head_decided i t (var_heads: var_heads) (nodes: nodes) =
+(*after the decision of node i on t, read as t': the other undecided nodes of its
+  schematic-variable head, if this is the head's first decision, with the decision recorded*)
+fun head_decided i (t, t') (var_heads: var_heads) (nodes: nodes) =
   (case #head (#1 (the (Nodetab.lookup nodes i))) of
     Var (xi, _) =>
       (case Vartab.lookup var_heads xi of
         SOME (is, NONE) =>
           (filter (fn j => j <> i andalso
               (case Nodetab.lookup nodes j of SOME (_, Open _) => true | _ => false)) is,
-           Vartab.update (xi, (is, SOME t)) var_heads)
+           Vartab.update (xi, (is, SOME (t, t'))) var_heads)
       | _ => ([], var_heads))
   | _ => ([], var_heads));
+
+(*the reading of the decided term t of a node, as read_decided gives it.  decision: that of its
+  schematic-variable head (head_decision), whose one reading it then is (11.2): it enters no
+  equation and no variable, its parameters are all the batch's.  Else t is read now*)
+fun node_reading ctxt head decision t tables_idx =
+  (case decision of
+    SOME (_, t') => ((t', [], map TVar (Term.add_tvars t' []), []), tables_idx)
+  | NONE => read_decided ctxt head t tables_idx);
 
 (*the terms that hold the placeholders of node i directly, with the indices of those placeholders:
   the nodes found in its decided application app, met through app, and i itself for app outside
@@ -1076,16 +1084,17 @@ fun infer_nodes
     fun set_status i status =
       Unsynchronized.change nodes (Nodetab.map_entry i (apsnd (K status)));
 
-    (*Decide: t read, the types on its outermost abstractions those of the head's operands, and
-      the decided application walked at the node's place (11.3, 11.4); then the other nodes of
-      its schematic-variable head, and the nodes found in it whose head has a decision, are
-      decided*)
+    (*Decide: t read, once for its schematic-variable head (node_reading); at the node, the types
+      on its outermost abstractions those of the head's operands, and the decided application
+      walked at the node's place (11.3, 11.4); then the other nodes of its schematic-variable
+      head, and the nodes found in it whose head has a decision, are decided*)
     fun decide i t =
       (case node_at i of
-        ({argTs, doms, binders, ...}, Open _) =>
+        (entry as {argTs, doms, binders, ...}, Open _) =>
           let
+            val decision = head_decision (! var_heads) entry;
             val _ = audit_tried ctxt (i, t);
-            val (t', eqs, _, _) = on_tables (read_decided ctxt head t);
+            val (t', eqs, _, _) = on_tables (node_reading ctxt head decision t);
             val _ = List.app unify eqs;
             val _ = List.app (fn (k, T) => unify (T, nth doms k)) (slot_types (length argTs) t t');
             val (number, numbered) = numbering i;
@@ -1101,12 +1110,12 @@ fun infer_nodes
             val (marked, nodes') = mark_parents (count node_looks) i (! nodes);
             val _ = nodes := nodes';
             val _ = List.app look marked;
-            val (others, var_heads') = head_decided i t (! var_heads) (! nodes);
+            val (others, var_heads') = head_decided i (t, t') (! var_heads) (! nodes);
             val _ = var_heads := var_heads';
           in
             List.app (fn j => decide j t) others;
             found |> List.app (fn j =>
-              Option.app (decide j) (head_decision (! var_heads) (#1 (node_at j))))
+              Option.app (decide j o #1) (head_decision (! var_heads) (#1 (node_at j))))
           end
       | _ => ())
     and refine i U =
@@ -1117,25 +1126,30 @@ fun infer_nodes
             let val (U', (_, _, st')) = read_decided_typ U ([], [], st) in (U', st') end);
       in unify (U', #headT (#1 (the (Nodetab.lookup (! nodes) i)))) end
 
-    (*a node left undecided waits on the parameters of its stamp; before its Refine is applied, so
-      that a Refine that changes the type has it looked at again*)
+    (*a node whose schematic-variable head has a decision (a node of the batch walked after it)
+      takes that decision without an examination (draft 4.3); a node left undecided waits on the
+      parameters of its stamp; before its Refine is applied, so that a Refine that changes the type
+      has it looked at again*)
     and examine i =
-      let
-        val (decision, reads) = on_tables (examine_node env no_markers (tye ()) (! nodes) i);
-        val T = norm_typ (tye ()) (#headT (#1 (node_at i)));
-        fun wait () =
-          Unsynchronized.change waiting
-            (fold (fn (xi, _) =>
-                if Type_Infer.is_param xi
-                then Vartab.map_default (xi, Nodetab.empty) (Nodetab.insert_set i) else I)
-              (fold Term.add_tvarsT (T :: map #2 reads) []));
-      in
-        set_status i (Open (SOME (T, reads), false));
-        (case decision of
-          Decide t => decide i t
-        | Refine U => (wait (); refine i U)
-        | Wait => wait ())
-      end
+      (case head_decision (! var_heads) (#1 (node_at i)) of
+        SOME (t, _) => decide i t
+      | NONE =>
+          let
+            val (decision, reads) = on_tables (examine_node env no_markers (tye ()) (! nodes) i);
+            val T = norm_typ (tye ()) (#headT (#1 (node_at i)));
+            fun wait () =
+              Unsynchronized.change waiting
+                (fold (fn (xi, _) =>
+                    if Type_Infer.is_param xi
+                    then Vartab.map_default (xi, Nodetab.empty) (Nodetab.insert_set i) else I)
+                  (fold Term.add_tvarsT (T :: map #2 reads) []));
+          in
+            set_status i (Open (SOME (T, reads), false));
+            (case decision of
+              Decide t => decide i t
+            | Refine U => (wait (); refine i U)
+            | Wait => wait ())
+          end)
 
     (*the nodes looked at, least number first; each is examined when it is due again (11.4)*)
     and settle () =
@@ -1256,18 +1270,39 @@ fun fold_map_decided ctxt decided f ts acc =
 
 (*E(C) as a term for ordinary type inference (check 3 of the audit, draft 4.5): each decided node
   unreduced as (\<lambda>y1 \<dots> yn. t y1 \<dots> yn) a1 \<dots> an, which contract_explicit contracts.  t
-  is the decided term as its kind wrote it, each of its type variables that is no parameter a
-  written parameter of its own at this node (rule 2's new instance); the slots are the types t
-  writes on its outermost abstractions.  Where t leaves an argument unused, the abstraction stands
-  under the type of the node's head (a new instance of its declared type, the types written on it
-  or in it) and a new instance of each answer Refine the node got (11.1 (d)).  NONE when a node has
-  no decision*)
+  is the decided term as its kind wrote it, each of its type variables that is no parameter, and
+  each dummy type in it, a written parameter of its reading (rule 2's new instances): one reading
+  for a schematic-variable head, its nodes sharing these by name (11.2), else one at each node;
+  the slots are the types t writes on its outermost abstractions.  Where t leaves an argument
+  unused, and always at a node found in a decided term (the instance of its head belongs to that
+  term's reading), the abstraction stands under the type of the node's head (a new instance of its
+  declared type, the types written on it or in it) and a new instance of each answer Refine the
+  node got (11.1 (d)).  NONE when a node has no decision*)
 fun explicit ctxt decided refined ts =
   let
     fun rename tag =
       Term.map_atyps (fn T as TVar (xi as (a, j), S) =>
           if Type_Infer.is_param xi then T else TVar (("?" ^ a ^ "_ec" ^ tag, j), S)
         | T => T);
+    (*u with the written parameters of its reading tagged by tag; its dummy types numbered in the
+      order of a walk, the same for every node of a head*)
+    fun reading tag u =
+      let
+        val next = Unsynchronized.ref 0;
+        fun dummy S = (next := ! next + 1; TVar (("?'_ec" ^ tag, ! next - 1), S));
+        fun typ (Type ("dummy", [])) = dummy []
+          | typ (Type (a, Ts)) = Type (a, map typ Ts)
+          | typ (TFree ("'_dummy_", S)) = dummy S
+          | typ T = rename tag T;
+        fun term (Const ("_type_constraint_", T) $ t) =
+              let val A = typ (domain_type T) in Const ("_type_constraint_", A --> A) $ term t end
+          | term (Const (c, T)) = Const (c, typ T)
+          | term (Free (x, T)) = Free (x, typ T)
+          | term (Var (xi, T)) = Var (xi, typ T)
+          | term (Abs (x, T, b)) = Abs (x, typ T, term b)
+          | term (t $ u) = term t $ term u
+          | term t = t;
+      in term u end;
     fun head_types tag h =
       (case dest_constraint h of
         SOME (A, h') => A :: head_types tag h'
@@ -1283,13 +1318,15 @@ fun explicit ctxt decided refined ts =
     fun node {number = i, head = h, args, decided = u, walk, ...} () =
       let
         val tag = spell_numbers i;
-        val u' = Term.map_types (rename tag) u;
+        val u' =
+          reading (case strip_head h of Var (xi, _) => Term.string_of_vname xi | _ => tag) u;
         val phs = map_index (fn (k, _) => arg_placeholder i (k, dummyT)) args;
         val (body, ()) = walk (Term.betapplys (u', phs)) ();
         fun abs (ph, S) b = Abs ("_ec_y", S, Term.abstract_over (ph, b));
         val ec = fold_rev abs (phs ~~ slots (length phs) u') body;
         val Ts =
-          if forall (fn ph => Term.exists_subterm (equal ph) body) phs then []
+          if length i = 1 andalso forall (fn ph => Term.exists_subterm (equal ph) body) phs
+          then []
           else
             head_types tag h @
               map_index (fn (k, U) => rename (tag ^ "_r" ^ string_of_int k) U)
