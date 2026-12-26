@@ -24,7 +24,7 @@ sig
   val move_prems_last: int list -> thm -> thm
   val prems_last_tac: Proof.context -> {major_prem_first: bool} ->
     (thm -> int -> tactic) -> thm -> int -> tactic
-  type fill = {context: Proof.context, fact: thm, i: int, pos: Position.T}
+  type fill = {context: Proof.context, rule: thm, fact: thm, i: int, pos: Position.T}
   structure Fill_Premise: HOOKS where type arg = fill and type state = thm
   structure Copy_Rule: HOOKS where type arg = fill and type state = thm
   structure Iff_Premise_Count: HOOKS
@@ -175,9 +175,10 @@ fun prems_last_tac ctxt {major_prem_first} tac r =
 
 (* filling premises by xOF *)
 
-(*premise number i of a rule, to be filled by a fact written at pos; the rule is the state of
-  the hooks*)
-type fill = {context: Proof.context, fact: thm, i: int, pos: Position.T};
+(*Premise number i of a rule, to be filled by a fact written at pos.  The rule being filled is the
+  state of the hooks; rule: as xOF was given it, with its name, before other positions were
+  filled*)
+type fill = {context: Proof.context, rule: thm, fact: thm, i: int, pos: Position.T};
 
 (*a concept premise filled by a concept fact: session Concept fills it along parent edges*)
 structure Fill_Premise = Hooks(type arg = fill type state = thm);
