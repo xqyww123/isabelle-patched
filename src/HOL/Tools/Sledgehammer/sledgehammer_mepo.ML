@@ -691,11 +691,14 @@ fun relevance_filter ctxt thres0 decay max_facts
                 | NONE =>
                   fact_weight fudge (stature_of_item item) (const_tab_of_item const_tab item)
                     rel_const_tab chained_const_tab fact_consts)
+              (* Built before the comparison so that the boxed weight dies when unboxed; otherwise
+                 Poly/ML 5.9.2 may fail to compile this on Arm64 (asGenReg, polyml/polyml#277). *)
+              val entry = (ax, weight)
             in
               if weight >= thres then
-                relevant ((ax, weight) :: candidates) rejects hopeful
+                relevant (entry :: candidates) rejects hopeful
               else
-                relevant candidates ((ax, weight) :: rejects) hopeful
+                relevant candidates (entry :: rejects) hopeful
             end
         in
           trace_msg ctxt (fn () =>

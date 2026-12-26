@@ -398,6 +398,74 @@ fun exclude_consts names2 =
   map_consts (fn (names1, consts, thy_consts) => (Symset.union names1 names2, consts, thy_consts));
 
 
+(* default qualifiers *)
+
+structure Default_Fact_Qualifiers = Proof_Data
+(
+  type T = string list;
+  fun init _ = [];
+);
+
+val default_fact_qualifiers = Default_Fact_Qualifiers.get;
+val put_default_fact_qualifiers = Default_Fact_Qualifiers.put;
+
+(*the name that the default qualifiers choose for xname; find: the internal name of the entry that
+  a name denotes, if there is one.  The context's own names come first: an entry local.*, or an
+  alias that the context has made, which local.xname denotes as well*)
+fun resolve_default_qualifiers ctxt find xname =
+  (case default_fact_qualifiers ctxt of
+    [] => xname
+  | qualifiers =>
+      let
+        fun qualify q = Long_Name.append q xname;
+        fun own name =
+          is_some (Long_Name.dest_local name) orelse
+          find (qualify Long_Name.localN) = SOME name;
+        (*q.xname; else xname under a shorter suffix of q, if that reads a name under q: no
+          access that keeps the theory name drops an optional name component and keeps a later
+          optional one.  A suffix drops the theory name, so where other theories store the same
+          name, the name space decides which one it reads*)
+        fun under q =
+          let
+            val qs = Long_Name.explode q;
+            val below = String.isPrefix (q ^ Long_Name.separator);
+            fun shorter i =
+              let val x = qualify (Long_Name.implode (drop i qs)) in
+                if (case find x of SOME name => below name | NONE => false) then SOME x else NONE
+              end;
+          in
+            if is_some (find (qualify q)) then SOME (qualify q)
+            else get_first shorter (1 upto length qs - 1)
+          end;
+      in
+        if (case find xname of SOME name => own name | NONE => false) then xname
+        else the_default xname (get_first under qualifiers)
+      end);
+
+(*the internal name of the entry of a table that a name denotes, if there is one*)
+fun find_entry table xname =
+  let val name = Name_Space.intern (Name_Space.space_of_table table) xname
+  in if Name_Space.defined table name then SOME name else NONE end;
+
+(*in the default printing mode: an external name of name in space that is read back as it under
+  the default qualifiers; reads_back: whether an external name is read as name*)
+fun extern_qualified ctxt space reads_back name =
+  (case default_fact_qualifiers ctxt of
+    [] => Name_Space.extern ctxt space name
+  | qualifiers =>
+      let val xname = Name_Space.extern_if reads_back ctxt space name in
+        if Config.get ctxt Name_Space.names_long orelse Config.get ctxt Name_Space.names_short
+        then xname
+        else
+          qualifiers
+          |> map_filter (fn q => try (unprefix (q ^ Long_Name.separator)) name)
+          |> filter (fn x => Long_Name.count x < Long_Name.count xname)
+          |> sort (int_ord o apply2 Long_Name.count)
+          |> find_first reads_back
+          |> the_default xname
+      end);
+
+
 (* name spaces *)
 
 val class_space = Type.class_space o tsig_of;
@@ -410,7 +478,14 @@ val intern_type = Name_Space.intern o type_space;
 val intern_const = Name_Space.intern o const_space;
 
 fun extern_class ctxt = Name_Space.extern ctxt (class_space ctxt);
-fun extern_type ctxt = Name_Space.extern ctxt (type_space ctxt);
+(*a type name is read by the lexer first: a keyword is no type name*)
+fun extern_type ctxt name =
+  let
+    val types = #types (Type.rep_tsig (tsig_of ctxt));
+    fun reads_back xname =
+      not (Syntax.is_keyword (syntax_of ctxt) xname) andalso
+      find_entry types (resolve_default_qualifiers ctxt (find_entry types) xname) = SOME name;
+  in extern_qualified ctxt (type_space ctxt) reads_back name end;
 fun extern_const ctxt = Name_Space.extern_if (printable_const ctxt) ctxt (const_space ctxt);
 fun extern_fixed ctxt x = if Name.is_skolem x then Variable.revert_fixed ctxt x else x;
 
@@ -423,11 +498,13 @@ fun extern_entity ctxt =
     case_default = I};
 
 fun markup_class ctxt c = Name_Space.markups_extern ctxt (class_space ctxt) c |-> Markup.markups;
-fun markup_type ctxt c = Name_Space.markups_extern ctxt (type_space ctxt) c |-> Markup.markups;
+fun markups_extern_type ctxt c = (Name_Space.markups (type_space ctxt) c, extern_type ctxt c);
+
+fun markup_type ctxt c = markups_extern_type ctxt c |-> Markup.markups;
 fun markup_const ctxt c = Name_Space.markups_extern ctxt (const_space ctxt) c |-> Markup.markups;
 
 fun pretty_class ctxt c = Name_Space.markups_extern ctxt (class_space ctxt) c |> Pretty.marks_str;
-fun pretty_type ctxt c = Name_Space.markups_extern ctxt (type_space ctxt) c |> Pretty.marks_str;
+fun pretty_type ctxt c = markups_extern_type ctxt c |> Pretty.marks_str;
 fun pretty_const ctxt c = Name_Space.markups_extern ctxt (const_space ctxt) c |> Pretty.marks_str;
 
 
@@ -481,15 +558,6 @@ fun facts_of_fact ctxt name =
 
 (* default fact qualifiers *)
 
-structure Default_Fact_Qualifiers = Proof_Data
-(
-  type T = string list;
-  fun init _ = [];
-);
-
-val default_fact_qualifiers = Default_Fact_Qualifiers.get;
-val put_default_fact_qualifiers = Default_Fact_Qualifiers.put;
-
 (*names that are read without any lookup*)
 fun special_fact "" = SOME [Drule.dummy_thm]
   | special_fact "_" = SOME [Drule.asm_rl]
@@ -508,79 +576,23 @@ fun find_fact ctxt xname =
     | some => some)
   end;
 
-(*the name that the default qualifiers choose for xname; find: the internal name of the entry that
-  a name denotes, if there is one.  The context's own names come first: an entry local.*, or an
-  alias that the context has made, which local.xname denotes as well*)
-fun resolve_default_qualifiers ctxt find xname =
-  (case default_fact_qualifiers ctxt of
-    [] => xname
-  | qualifiers =>
-      let
-        fun qualify q = Long_Name.append q xname;
-        fun own name =
-          is_some (Long_Name.dest_local name) orelse
-          find (qualify Long_Name.localN) = SOME name;
-        (*q.xname; else xname under a shorter suffix of q, if that reads a name under q: no
-          access that keeps the theory name drops an optional name component and keeps a later
-          optional one.  A suffix drops the theory name, so where other theories store the same
-          name, the name space decides which one it reads*)
-        fun under q =
-          let
-            val qs = Long_Name.explode q;
-            val below = String.isPrefix (q ^ Long_Name.separator);
-            fun shorter i =
-              let val x = qualify (Long_Name.implode (drop i qs)) in
-                if (case find x of SOME name => below name | NONE => false) then SOME x else NONE
-              end;
-          in
-            if is_some (find (qualify q)) then SOME (qualify q)
-            else get_first shorter (1 upto length qs - 1)
-          end;
-      in
-        if (case find xname of SOME name => own name | NONE => false) then xname
-        else the_default xname (get_first under qualifiers)
-      end);
-
 fun resolve_default_fact_qualifiers ctxt xname =
   if is_some (special_fact xname) then xname
   else resolve_default_qualifiers ctxt (find_fact ctxt) xname;
 
 (*Name_Space.check, with the default qualifiers of a proof context*)
 fun check_entity (context as Context.Proof ctxt) table (xname, pos) =
-      let
-        fun find x =
-          let val name = Name_Space.intern (Name_Space.space_of_table table) x
-          in if Name_Space.defined table name then SOME name else NONE end;
-      in Name_Space.check context table (resolve_default_qualifiers ctxt find xname, pos) end
+      Name_Space.check context table
+        (resolve_default_qualifiers ctxt (find_entry table) xname, pos)
   | check_entity context table arg = Name_Space.check context table arg;
 
 (*in the default printing mode: an external name that is read back as the same fact*)
 fun extern_fact ctxt facts name =
   let
-    val space = Facts.space_of facts;
-    val qualifiers = default_fact_qualifiers ctxt;
-  in
-    if null qualifiers then Name_Space.extern ctxt space name
-    else
-      let
-        fun reads_back xname =
-          is_none (special_fact xname) andalso
-          find_fact ctxt (resolve_default_fact_qualifiers ctxt xname) = SOME name;
-        val xname = Name_Space.extern_if reads_back ctxt space name;
-        val shortened =
-          if Config.get ctxt Name_Space.names_long orelse Config.get ctxt Name_Space.names_short
-          then []
-          else
-            qualifiers
-            |> map_filter (fn q => try (unprefix (q ^ Long_Name.separator)) name)
-            |> filter reads_back
-            |> sort (int_ord o apply2 Long_Name.count);
-      in
-        (case shortened of
-          xname' :: _ => if Long_Name.count xname' < Long_Name.count xname then xname' else xname
-        | [] => xname)
-      end
-  end;
+    fun reads_back xname =
+      is_none (special_fact xname) andalso
+      find_fact ctxt (resolve_default_fact_qualifiers ctxt xname) = SOME name;
+  in extern_qualified ctxt (Facts.space_of facts) reads_back name end;
 
 fun markups_extern_fact ctxt facts name =
   (Name_Space.markups (Facts.space_of facts) name, extern_fact ctxt facts name);
@@ -710,7 +722,9 @@ fun check_type_name {proper, strict} ctxt (c, pos) =
       in (TFree (c, default_sort ctxt (c, ~1)), reports) end
   else
     let
-      val ((d, reports), decl) = Type.check_decl (Context.Proof ctxt) (tsig_of ctxt) (c, pos);
+      val tsig = tsig_of ctxt;
+      val c' = resolve_default_qualifiers ctxt (find_entry (#types (Type.rep_tsig tsig))) c;
+      val ((d, reports), decl) = Type.check_decl (Context.Proof ctxt) tsig (c', pos);
       val reports' =
         if Context_Position.is_reported ctxt pos
         then reports @ [(pos, Markup.tconst)] else reports;
