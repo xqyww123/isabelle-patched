@@ -23,6 +23,9 @@ sig
   val set_disambiguation: (term -> term) -> Proof.context -> Proof.context
   val print_checks: Proof.context -> unit
   val check_positions: Proof.context -> typ -> Term_Position.T list
+  structure Term_Check_Stages: HOOKS
+    where type arg = Proof.context * term list
+    and type state = unit -> term list * Proof.context
   val marks_term_check: int -> string ->
     (term list -> Proof.context -> term list * Proof.context) ->
     Context.generic -> Context.generic
@@ -1133,6 +1136,11 @@ fun exit_marks t =
 
 in
 
+(*around the stages of a term check: a hook gets the context and the terms that the stages get,
+  and wraps their run*)
+structure Term_Check_Stages =
+  Hooks(type arg = Proof.context * term list type state = unit -> term list * Proof.context);
+
 fun check_typs ctxt raw_tys =
   let
     val (sorting_report, tys) = Proof_Context.prepare_sortsT ctxt raw_tys;
@@ -1149,8 +1157,10 @@ fun check_terms_marks ctxt raw_ts =
     val (ts, ps) = Type_Infer_Context.prepare_positions ctxt raw_ts';
 
     val tys = map (Logic.mk_type o snd) ps;
+    val staged = (ctxt |> Positions.put ps |> Mark_Positions.put NONE, ts @ tys);
     val (ts_tys', check_ctxt) =
-      apply_term_check (ctxt |> Positions.put ps |> Mark_Positions.put NONE) (ts @ tys);
+      Term_Check_Stages.invoke (Context.Proof ctxt) staged
+        (fn () => uncurry apply_term_check staged) ();
     val (ts', tys') = chop (length ts) ts_tys';
     val typing_report =
       fold2 (fn ({pos, ...}, _) => fn ty =>
