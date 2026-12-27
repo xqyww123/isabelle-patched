@@ -191,6 +191,10 @@ sig
   val put_solvers: solver list * solver list -> Proof.context -> Proof.context
   val prems_of: Proof.context -> thm list
   val add_prems: thm list -> Proof.context -> Proof.context
+  (*prem_batches ctxt: prems_of ctxt by batches, the latest first.  A batch is the premises that
+    one call put, in the order given, with whether that call inserted their rewrite rules (the
+    simplifier assuming premises) or only put them (add_prems)*)
+  val prem_batches: Proof.context -> (thm list * bool) list
   type trace_ops
   val set_trace_ops: trace_ops -> theory -> theory
   val set_judgment: (Proof.context -> string option) -> theory -> theory
@@ -556,6 +560,8 @@ fun merge_condition_solvers (solvers1, []) = solvers1
 (*A simpset contains data required during conversion:
     rules: discrimination net of rewrite rules;
     prems: current premises;
+    batches: prems by the calls that put them, the latest first: how many premises each call
+      put, and whether it inserted their rewrite rules;
     depth: simp_depth and exceeded flag;
     congs: association list of congruence rules and
            a list of `weak' congruence constants.
@@ -579,6 +585,7 @@ datatype simpset =
   Simpset of
    {rules: rrule Net.net,
     prems: thm list,
+    batches: (int * bool) list,
     depth: int * bool Unsynchronized.ref} *
    {congs: thm Congtab.table * cong_name list,
     ext_congs: ext_entry Congtab.table * cong_name list,
@@ -599,9 +606,16 @@ datatype simpset =
 
 fun internal_ss (Simpset (_, ss2)) = ss2;
 
-fun make_ss1 (rules, prems, depth) = {rules = rules, prems = prems, depth = depth};
+fun make_ss1 (rules, prems, batches, depth) =
+  {rules = rules, prems = prems, batches = batches, depth = depth};
 
-fun map_ss1 f {rules, prems, depth} = make_ss1 (f (rules, prems, depth));
+(*batches passes through unchanged*)
+fun map_ss1 f {rules, prems, batches, depth} =
+  let val (rules', prems', depth') = f (rules, prems, depth)
+  in make_ss1 (rules', prems', batches, depth') end;
+
+(*the entry of a batch of n premises in front of batches; none for no premise*)
+fun cons_batch (n, with_rules) batches = if n = 0 then batches else (n, with_rules) :: batches;
 
 fun make_ss2 (congs, ext_congs, procs, mk_rews, term_ord, subgoal_tac, loop_tacs, solvers,
     condition_solvers) =
@@ -678,7 +692,7 @@ fun dest_extended (Simpset ({rules, ...}, {ext_congs, condition_solvers, ...})) 
 (* empty *)
 
 fun init_ss depth mk_rews term_ord subgoal_tac solvers ext_congs condition_solvers =
-  make_simpset ((Net.empty, [], depth),
+  make_simpset ((Net.empty, [], [], depth),
     ((Congtab.empty, []), ext_congs, (Net.empty, Net.empty), mk_rews, term_ord, subgoal_tac, [],
       solvers, condition_solvers));
 
@@ -702,17 +716,24 @@ fun merge_ss (ss1, ss2) =
   if pointer_eq (ss1, ss2) then ss1
   else
     let
-      val Simpset ({rules = rules1, prems = prems1, depth = depth1},
+      val Simpset ({rules = rules1, prems = prems1, batches = batches1, depth = depth1},
        {congs = (congs1, weak1), ext_congs = ext_congs1, procs = (simprocs1, congprocs1),
         mk_rews = mk_rews1, term_ord, subgoal_tac, loop_tacs = loop_tacs1,
         solvers = (unsafe_solvers1, solvers1), condition_solvers = condition_solvers1}) = ss1;
-      val Simpset ({rules = rules2, prems = prems2, depth = depth2},
+      val Simpset ({rules = rules2, prems = prems2, batches = batches2, depth = depth2},
        {congs = (congs2, weak2), ext_congs = ext_congs2, procs = (simprocs2, congprocs2),
         mk_rews = mk_rews2, loop_tacs = loop_tacs2, solvers = (unsafe_solvers2, solvers2),
         condition_solvers = condition_solvers2, ...}) = ss2;
 
       val rules' = Net.merge eq_rrule (rules1, rules2);
       val prems' = Thm.merge_thms (prems1, prems2);
+      (*as Thm.merge_thms: prems2 where prems1 is empty, else prems1 with the premises of prems2
+        that it lacks in front, entered as one batch put without rules.  That flag does not
+        matter to the key of the concept cache, which compares the simpset a call came in with
+        by identity*)
+      val batches' =
+        if null prems1 then batches2
+        else cons_batch (length prems' - length prems1, false) batches1;
       val depth' = if #1 depth1 < #1 depth2 then depth2 else depth1;
       val congs' = Congtab.merge (K true) (congs1, congs2);
       val weak' = merge (op =) (weak1, weak2);
@@ -727,7 +748,7 @@ fun merge_ss (ss1, ss2) =
       val ext_congs' = merge_ext_congs (ext_congs1, ext_congs2);
       val condition_solvers' = merge_condition_solvers (condition_solvers1, condition_solvers2);
     in
-      make_simpset ((rules', prems', depth'), ((congs', weak'), ext_congs',
+      make_simpset ((rules', prems', batches', depth'), ((congs', weak'), ext_congs',
         (simprocs', congprocs'), mk_rews', term_ord, subgoal_tac, loop_tacs',
         (unsafe_solvers', solvers'), condition_solvers'))
     end;
@@ -870,8 +891,17 @@ fun print_thm0 ctxt msg th = print_thm ctxt msg (Thm_Name.empty, th);
 fun prems_of ctxt =
   let val Simpset ({prems, ...}, _) = simpset_of ctxt in prems end;
 
-fun add_prems ths =
-  map_ss1' (fn (rules, prems, depth) => (rules, ths @ prems, depth));
+(*ths in front of prems as one batch; with_rules: whether the call inserted their rewrite rules*)
+fun put_prems with_rules ths =
+  map_ss' (fn Simpset ({rules, prems, batches, depth}, ss2) =>
+    Simpset (make_ss1 (rules, ths @ prems, cons_batch (length ths, with_rules) batches, depth),
+      ss2));
+
+val add_prems = put_prems false;
+
+fun prem_batches ctxt =
+  let val Simpset ({prems, batches, ...}, _) = simpset_of ctxt
+  in #1 (fold_map (fn (n, with_rules) => chop n #>> rpair with_rules) batches prems) end;
 
 (*premises that assume their own proposition, unlike proved facts put by add_prems*)
 fun assumed_prems ctxt =
@@ -4970,12 +5000,11 @@ and rules_of_prem prem ctxt =
 
 
 (*the one place where the traversal adds premises: the slot of the context describes
-  its set of assumed propositions.  A batch of premises goes in front of prems reversed, so
-  that prems is the reverse of the order in which their rules were inserted*)
+  its set of assumed propositions*)
 and add_rrules run (rrss, asms) ctxt =
   let
     val asms' = map_filter I asms;
-    val ctxt' = (fold o fold) insert_rrule rrss ctxt |> add_prems (rev asms');
+    val ctxt' = (fold o fold) insert_rrule rrss ctxt |> put_prems true asms';
   in if is_some (#ext run) then assume_set run ctxt asms' ctxt' else ctxt' end
 
 and disch r prem eq =
