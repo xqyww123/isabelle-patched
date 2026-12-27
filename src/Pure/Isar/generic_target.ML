@@ -52,7 +52,8 @@ sig
     local_theory -> local_theory
   structure Theory_Noted: HOOKS
     where type arg =
-      {kind: string, facts: Attrib.fact list, stored: (string * thm list) list}
+      {kind: string, facts: Attrib.fact list, stored: (string * thm list) list,
+       read: Attrib.fact list}
     and type state = local_theory
   val theory_target_abbrev: Syntax.mode -> (binding * mixfix) -> term -> term list * term list ->
     local_theory -> local_theory
@@ -412,22 +413,35 @@ fun theory_target_foundation (((b, U), mx), (b_def, rhs)) (type_params, term_par
     #> pair (lhs, def));
 
 (*sees every fact that a theory target stores, after it is stored: its kind, the facts in
-  their global form with their attributes, and what the theory stores for them; never where
-  facts are applied again (locales, interpretations)*)
+  their global form with their attributes, and what the theory stores for them; read: the same
+  facts, their sources holding what the store's application read; never where facts are applied
+  again (locales, interpretations)*)
 structure Theory_Noted =
   Hooks(
-    type arg = {kind: string, facts: Attrib.fact list, stored: (string * thm list) list}
+    type arg =
+      {kind: string, facts: Attrib.fact list, stored: (string * thm list) list,
+       read: Attrib.fact list}
     type state = local_theory);
 
-fun theory_target_notes kind global_facts local_facts =
-  Local_Theory.background_theory_result (Attrib.global_notes kind global_facts)
-  #-> (fn stored =>
-    standard_notes (op <>) kind local_facts
-    #> (fn lthy =>
-      if Theory_Noted.is_empty (Context.Proof lthy) then lthy
-      else
-        Theory_Noted.invoke (Context.Proof lthy)
-          {kind = kind, facts = global_facts, stored = stored} lthy));
+fun theory_target_notes kind global_facts local_facts lthy =
+  let
+    val hooked = not (Theory_Noted.is_empty (Context.Proof lthy));
+    (*as Element.activate_i, where a hook is registered*)
+    val sources =
+      if hooked then (Attrib.map_facts o map o map) Token.init_assignable global_facts
+      else global_facts;
+  in
+    lthy
+    |> Local_Theory.background_theory_result (Attrib.global_notes kind sources)
+    |-> (fn stored =>
+      standard_notes (op <>) kind local_facts
+      #> (fn lthy' =>
+        if not hooked then lthy'
+        else
+          Theory_Noted.invoke (Context.Proof lthy')
+            {kind = kind, facts = global_facts, stored = stored,
+             read = (Attrib.map_facts o map o map) Token.closure sources} lthy'))
+  end;
 
 fun theory_target_abbrev prmode (b, mx) global_rhs params =
   Local_Theory.background_theory_result
