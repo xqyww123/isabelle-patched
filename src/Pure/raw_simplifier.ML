@@ -1898,6 +1898,8 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) =
 
 fun rewrite_cterm mode prover raw_ctxt raw_ct =
   let
+    val _ = Simp_Calls.step raw_ctxt;
+
     val ct = raw_ct
       |> Thm.transfer_cterm' raw_ctxt
       |> Thm.adjust_maxidx_cterm ~1;

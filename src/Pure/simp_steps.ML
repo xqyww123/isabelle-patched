@@ -1,11 +1,12 @@
 (*  Title:      Pure/simp_steps.ML
     Author:     Qiyuan Xu
 
-Bounds on the number of counted events, and the bound on the number of
-simplifier steps.
+Bounds on the number of counted events, and the bounds on the numbers of
+simplifier steps and of simplifier calls.
 
 Each kind of event has its own counters and its own exception EXCEEDED: an
-instance of the functor Bounded_Count.
+instance of the functor Bounded_Count.  Below, the counters of a context are
+those of one kind.
 
 A bounded run "limited N f ctxt" gives f a context with a new counter in
 front of the open counters of ctxt.  Each event counts on every open counter
@@ -31,9 +32,19 @@ given or made by a simproc, a conditional one once its conditions are proved
 changed the term (congc).  An attempt that changes nothing is no step, and
 neither is a beta step, which always ends.  So a bound ends every
 simplification that keeps changing the term, but not work that changes
-nothing: conditional rules whose conditions fail, again and again down to
-simp_depth_limit; simprocs that fail; a looper that keeps making subgoals on
-which nothing is changed, which nothing ends, as without the bound.
+nothing.
+
+Simp_Calls is the instance for the calls of the simplifier
+(Raw_Simplifier.rewrite_cterm).  simp makes one for a subgoal, for each subgoal
+that a looper makes, and for each attempt at a condition of a rewrite rule or a
+premise of a congruence rule.  So a bound ends conditional rules whose
+conditions fail, again and again down to simp_depth_limit, backtracking
+through the conditions of one rule, and a looper that keeps making subgoals
+on which nothing is changed.
+
+Bounds on both end every simplification, but for a single procedure that does
+not return (a simproc, congruence procedure, solver, looper, mksimps handler,
+term order or prover of conditions).
 *)
 
 signature BOUNDED_COUNT =
@@ -178,3 +189,4 @@ fun meter ctxt =
 end;
 
 structure Simp_Steps = Bounded_Count(exception EXCEEDED);
+structure Simp_Calls = Bounded_Count(exception EXCEEDED);
