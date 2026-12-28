@@ -86,7 +86,10 @@ sig
     (5) Call mksimps_context recursively only on smaller theorems, or it loops.
     (6) Explicit simp rules (simp add:, [simp], add_simps, del_simps, mksimps) go through the
       handlers too, but their context changes are lost.  del_simps calls the handlers again,
-      so a handler must give the same rules for the same theorem.
+      so a handler must give the same rules for the same theorem.  A simpset leaves out a
+      rule that one of its own conditions gives already (A \<Longrightarrow> A \<equiv> True): for each condition A
+      of a rule it calls the handlers on A \<Longrightarrow> A, and drops their context changes and
+      exceptions.  mksimps and mksimps_context return all rules.
     (7) In mutual mode (asm_full_simp_tac: simp, auto, clarsimp), context data written while
       assuming premise P stays visible but must not be used while P itself is simplified,
       after P is rewritten, and when P \<Longrightarrow> C is rebuilt.  Code taking theorems from such
@@ -726,6 +729,7 @@ fun mk_rrule ctxt (thm, name) =
       (*weak test for loops*)
       if rewrite_rule_extra_vars prems lhs rhs orelse is_Var (Thm.term_of elhs)
       then mk_eq_True ctxt (thm, name)
+      else if Thm.term_of elhs aconv Envir.eta_contract rhs then []  (*t \<equiv> t*)
       else rrule_eq_True ctxt thm name lhs elhs rhs thm
   end |> map (fn {thm, name, lhs, elhs, perm} =>
     {thm = Thm.trim_context thm, name = name, lhs = lhs,
@@ -773,10 +777,41 @@ fun mksimps_context thm ctxt =
       end
   end;
 
+(*leave out each rule that adds nothing to one of its conditions A: mksimps makes of A \<Longrightarrow> A the
+  same rule, up to the names of schematic variables and further conditions of the rule.  To prove
+  A, the simplifier would meet the rule again, down to simp_depth_limit*)
+fun leave_out_given ctxt rews =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    (*A \<Longrightarrow> \<And>x. B x as A \<Longrightarrow> B ?x, like a stored theorem; norm_hhf below needs the simplifier*)
+    val norm =
+      perhaps (perhaps_loop (try
+        (Conv.fconv_rule (Conv.rewr_conv Drule.norm_hhf_eq) #> Variable.gen_all ctxt)));
+    (*a mksimps function may raise an exception where it makes no rule, e.g. FOL's on PROP P*)
+    fun rules_of A = these (try (#1 o mksimps_context (norm (Thm.trivial A))) ctxt);
+    (*the rules of a theorem mostly share their conditions*)
+    val given =
+      maps Thm.cprems_of rews
+      |> distinct (Pattern.equiv thy o apply2 Thm.term_of)
+      |> maps rules_of;
+    fun same_rule th th' =
+      let
+        val (conds, concl) = Logic.strip_horn (Thm.prop_of th);
+        val (conds', concl') = Logic.strip_horn (Thm.prop_of th');
+        fun among_conds [] _ = true
+          | among_conds (t :: ts) env =
+              conds |> exists (fn cond =>
+                among_conds ts (Pattern.match thy (t, cond) env) handle Pattern.MATCH => false);
+      in
+        Pattern.equiv thy (concl', concl) andalso
+        among_conds conds' (Pattern.match thy (concl', concl) (Vartab.empty, Vartab.empty))
+      end;
+  in filter_out (fn th => exists (same_rule th) given) rews end;
+
 fun extract_rews {sym} thm ctxt =
   let
     val (rews, ctxt') = mksimps_context thm ctxt;
-    val rews' = if sym then rews RL [Drule.symmetric_thm] else rews;
+    val rews' = (if sym then rews RL [Drule.symmetric_thm] else rews) |> leave_out_given ctxt;
   in (map (rpair (Thm.get_name_hint thm)) rews', ctxt') end;
 
 fun extract_safe_rrules thm ctxt =
