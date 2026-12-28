@@ -9,6 +9,7 @@ signature SYNTAX_PHASES =
 sig
   val markup_free: Proof.context -> string -> Markup.T list
   val reports_of_scope: Position.T list -> Position.report list
+  val put_type_parameter_renaming: (string -> string) -> Proof.context -> Proof.context
   val decode_sort: term -> sort
   val decode_typ: term -> typ
   val decode_term: Proof.context ->
@@ -148,6 +149,15 @@ fun decode_typ tm =
 
 (* parsetree_to_ast *)
 
+(*Only on the context used to read the body of a type declaration.*)
+structure Type_Parameter_Renaming = Proof_Data
+(
+  type T = string -> string;
+  fun init _ = I;
+);
+
+val put_type_parameter_renaming = Type_Parameter_Renaming.put;
+
 fun parsetree_literals (Parser.Markup (_, ts)) = maps parsetree_literals ts
   | parsetree_literals (Parser.Node _) = []
   | parsetree_literals (Parser.Tip tok) =
@@ -176,7 +186,13 @@ fun parsetree_to_ast ctxt trf parsetree =
 
     fun asts_of_token tok =
       if Lexicon.valued_token tok
-      then [Ast.Variable (Lexicon.str_of_token tok)]
+      then
+        let
+          val x = Lexicon.str_of_token tok;
+          val x' =
+            if Lexicon.kind_of_token tok = Lexicon.Type_Ident
+            then Type_Parameter_Renaming.get ctxt x else x;
+        in [Ast.Variable x'] end
       else [];
 
     fun asts_of_position c tok =
