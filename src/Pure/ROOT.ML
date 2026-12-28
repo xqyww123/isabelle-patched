@@ -114,6 +114,7 @@ subsection "Fundamental structures";
 ML_file "name.ML";
 ML_file "term.ML";
 ML_file "context.ML";
+ML_file "hooks.ML";
 ML_file "config.ML";
 ML_file "context_position.ML";
 ML_file "General/completion.ML";
