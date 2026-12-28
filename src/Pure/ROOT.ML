@@ -257,6 +257,7 @@ ML_file "ML/dynamic_dispatcher.ML";
 
 
 section "Bootstrap phase 3: towards theory Pure and final ML toplevel setup";
+ML_file "template_rules_export.ML";
 
 (*basic proof engine*)
 ML_file "par_tactical.ML";
