@@ -103,8 +103,8 @@ fun merge_warning (coes1, coes2) coes =
               SOME (cat_lines
                 ("Coercions form a cycle after the theory merge:" ::
                   map (fn ((a, b), _) => "  from " ^ quote a ^ " to " ^ quote b) named @
-                 ["The coercion inference does not use them, except under the option " ^
-                    quote "coercion_legacy" ^ ".",
+                 ["The new coercion inference (option " ^ quote "coercion_legacy = false" ^
+                    ") does not use them.",
                   "Delete one of them (attribute " ^ quote "coercion_delete" ^
                     ") to make the others usable."])))
         end);

@@ -1906,12 +1906,15 @@ text \<open>
   a term. See \<^cite>\<open>"traytel-berghofer-nipkow-2011"\<close> for the original
   algorithm.
 
-  By default, terms are read by the coercion inference described below. The
-  system option @{system_option coercion_legacy} (default \<open>false\<close>) set to
-  \<open>true\<close> selects the original algorithm instead, which remains available.
-  The option may be given for a single theory in its header, as in
-  \<^verbatim>\<open>options [coercion_legacy = true]\<close> (\secref{sec:begin-thy}), for a
-  session in its \<^verbatim>\<open>ROOT\<close> file, or by @{tool build} option \<^verbatim>\<open>-o\<close>.
+  By default, terms are read by that original algorithm. The system option
+  @{system_option coercion_legacy} (default \<open>true\<close>) set to \<open>false\<close> selects
+  the coercion inference described below. The option may be given for a
+  single theory in its header, as in \<^verbatim>\<open>options [coercion_legacy = false]\<close>
+  (\secref{sec:begin-thy}), for a session in its \<^verbatim>\<open>ROOT\<close> file, or by
+  @{tool build} option \<^verbatim>\<open>-o\<close>. A term with a notation whose meaning
+  depends on types (Isabelle/ML structure \<^ML_structure>\<open>Deferred_Node\<close>),
+  and the terms read together with it, are read by the inference described
+  below under either setting.
 
   A term that ordinary type inference reads is read as it reads it, without
   coercions. Otherwise the types are found by the following rules, which
