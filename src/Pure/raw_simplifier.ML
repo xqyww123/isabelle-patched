@@ -1189,13 +1189,18 @@ fun leave_out_given ctxt rews =
       let
         val (conds, concl) = Logic.strip_horn (Thm.prop_of th);
         val (conds', concl') = Logic.strip_horn (Thm.prop_of th');
-        fun among_conds [] _ = true
-          | among_conds (t :: ts) env =
-              conds |> exists (fn cond =>
-                among_conds ts (Pattern.match thy (t, cond) env) handle Pattern.MATCH => false);
+        (*each condition takes the first one that it matches, searching from after the one taken
+          last and then from the start; going back to try another could take exponential time*)
+        fun among_conds [] _ _ = true
+          | among_conds (t :: ts) conds env =
+              (case get_index (fn cond => try (Pattern.match thy (t, cond)) env) conds of
+                SOME (i, env') =>
+                  let val (before, after) = chop (i + 1) conds
+                  in among_conds ts (after @ before) env' end
+              | NONE => false);
       in
         Pattern.equiv thy (concl', concl) andalso
-        among_conds conds' (Pattern.match thy (concl', concl) (Vartab.empty, Vartab.empty))
+        among_conds conds' conds (Pattern.match thy (concl', concl) (Vartab.empty, Vartab.empty))
       end;
   in filter_out (fn th => exists (same_rule th) given) rews end;
 
@@ -1791,8 +1796,9 @@ and eq_form (Parts_plain, Parts_plain) = true
   The steps from the earlier one on wait for each other.  With simp_loop_detection = "skip": if
   they are all at one position, a cycle from u back to u, their least term in the simpset's term
   order is left as it is and the simplification goes on; otherwise u recurs inside its own
-  result, which has no normal form: an error, after the open Simp_Steps counters are filled as
-  an endless run fills them.  With "error": the exception LOOP in both cases.
+  result, which has no normal form: an error, after the open counters of Simp_Steps or
+  Simp_Visits are filled as an endless run fills them, by convention those of the kind whose
+  bounds leave less room.  With "error": the exception LOOP in both cases.
 
   Beta is no step, but a beta at the root continues the position.*)
 
@@ -1976,14 +1982,36 @@ fun rewrite_step ctxt rel t t1 t2 know watch began source prop continue leave =
                     else
                       let fun msg () = recur_text ctxt u waiting in
                         cond_tracing ctxt msg;
-                        (case Simp_Steps.room ctxt of
-                          SOME n => Simp_Steps.charge (n + 1) ctxt
-                        | NONE => ());
+                        (case (Simp_Steps.room ctxt, Simp_Visits.room ctxt) of
+                          (SOME m, SOME n) =>
+                            if n <= m then Simp_Visits.charge (n + 1) ctxt
+                            else Simp_Steps.charge (m + 1) ctxt
+                        | (SOME m, NONE) => Simp_Steps.charge (m + 1) ctxt
+                        | (NONE, SOME n) => Simp_Visits.charge (n + 1) ctxt
+                        | (NONE, NONE) => ());
                         error (msg ())
                       end
                   end)
             end)
       end);
+
+
+(* events for the bounds of Simp_Steps and Simp_Visits *)
+
+(*events of Simp_Visits beside the visits: the nodes of the term that a call begins with, and
+  those that a change from ct to ct' adds; parts that are not visited cost time too;
+  extended_cong: also the nodes of a condition (prove_condition) and of a relation (member_of,
+  normal_form)*)
+fun count_nodes ctxt nodes =
+  if is_some (Simp_Visits.count ctxt) then Simp_Visits.charge (nodes ()) ctxt else ();
+
+fun count_term ctxt ct = count_nodes ctxt (fn () => size_of_term (Thm.term_of ct));
+
+fun count_growth ctxt ct ct' = count_nodes ctxt (fn () =>
+  Int.max (size_of_term (Thm.term_of ct') - size_of_term (Thm.term_of ct), 0));
+
+(*a change by a rule is one step too*)
+fun count_step ctxt ct ct' = (Simp_Steps.step ctxt; count_growth ctxt ct ct');
 
 
 (* rewritec: conversion to apply the meta simpset to a term *)
@@ -2384,7 +2412,7 @@ fun without_loop_warning ctxt =
           steps = steps, index = index, current = current}) ctxt
   | NONE => ctxt);
 
-(*f with counters of its own, its steps and calls counted alone within the room that the bounds of
+(*f with counters of its own, its steps and visits counted alone within the room that the bounds of
   ctxt leave; NONE when either room runs out or LOOP is raised; the cache put back after it; no
   loop warning from it (the debug comparisons)*)
 fun apart (run: run) ctxt f =
@@ -2392,11 +2420,11 @@ fun apart (run: run) ctxt f =
     val restore = snapshot (cache_of run);
     fun counted ctxt0 =
       #1 (Simp_Stats.counting (fn ctxt' => f (run_with run (#prover run) ctxt') ctxt') ctxt0);
-    (*without a bound in ctxt, a large one; the loop detection can use up that of the steps*)
+    (*without a bound in ctxt, a large one; the loop detection can use up either*)
     fun within room = Int.max (the_default 1000000000 (room ctxt), 0);
     val x =
       (Simp_Steps.limited_alone (within Simp_Steps.room)
-        (Simp_Calls.limited_alone (within Simp_Calls.room) counted) (without_loop_warning ctxt)
+        (Simp_Visits.limited_alone (within Simp_Visits.room) counted) (without_loop_warning ctxt)
         |> Option.join)
         handle LOOP => NONE
           | exn => (restore (); Exn.reraise exn);
@@ -2759,8 +2787,8 @@ fun normal_form (run: run) ctxt R =
       SOME eq => eq
     | NONE =>
         let
-          (*one call of Simp_Calls: it can lead to further normal forms without rewrite_cterm*)
-          val _ = Simp_Calls.step ctxt;
+          (*events of Simp_Visits: it can lead to further normal forms without rewrite_cterm*)
+          val _ = count_nodes ctxt (fn () => size_of_term R);
           val _ = tick run Simp_Stats.Normal_Forms;
           val eq = Cong_Entailment.normal_form ctxt (#eq_conv (ext_of run)) R;
           val _ = normal_forms := add_answer run ctxt R eq (! normal_forms);
@@ -2950,6 +2978,8 @@ and member_of (run: run) ctxt cR =
                             dep = locally_assumed run ctxt (Thm.hyps_of refl @ Thm.hyps_of trans)}
                         end))
             | _ => NONE);
+          (*events of Simp_Visits: under nested extended rules R can grow at each level*)
+          val _ = count_nodes ctxt (fn () => size_of_term R);
           val _ = tick run Simp_Stats.Refl_Trans_Proofs;
           val result: member option =
             Simp_Stats.timed (#stats run) Simp_Stats.Refl_Trans_Time build;
@@ -3030,8 +3060,8 @@ and prove_condition (run: run) ctxt ct =
           (tick run Simp_Stats.Condition_Cache_Hits; Option.mapPartial (conform ct) answer)
       | NONE =>
           let
-            (*one call of Simp_Calls: it can lead to further conditions without rewrite_cterm*)
-            val _ = Simp_Calls.step ctxt;
+            (*events of Simp_Visits: it can lead to further conditions without rewrite_cterm*)
+            val _ = count_term ctxt ct;
             val _ = tick run Simp_Stats.Condition_Proofs;
             fun by_prover () =
               (*a condition with premises is protected, as Goal.init does it: in Thm.trivial
@@ -4147,7 +4177,7 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
           in
             (case opt of
               NONE => rews from_simproc rrules
-            | some => (Simp_Steps.step ctxt; some))
+            | some as SOME (r, _, _) => (count_step ctxt t (rhs_of t r); some))
           end;
 
     (*the rules usable here, unconditional before conditional, each in reversed Net order*)
@@ -4191,8 +4221,10 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
     (case eta_t of
       Abs _ $ _ =>
         if is_none tried then
-          SOME (Eq (Thm.transitive eta_thm (Thm.beta_conversion false eta_t'), plain), fresh,
-            By_Beta)
+          let
+            val thm = Thm.transitive eta_thm (Thm.beta_conversion false eta_t');
+            val _ = count_growth ctxt t (Thm.rhs_of thm);
+          in SOME (Eq (thm, plain), fresh, By_Beta) end
         else NONE
     | _ =>
       (case rews false (sort_rrules (Net.match_term rules eta_t)) of
@@ -4303,7 +4335,7 @@ fun congc prover ctxt maxt cong t =
         | SOME thm2' =>
             (*a change of the term is one step of Simp_Steps*)
             if op aconv (apply2 Thm.term_of (Thm.dest_equals (Thm.cprop_of thm2')))
-            then NONE else (Simp_Steps.step ctxt; SOME thm2')))
+            then NONE else (count_step ctxt t (Thm.rhs_of thm2'); SOME thm2')))
   end;
 
 val vA = (("A", 0), propT);
@@ -4668,7 +4700,10 @@ and try_botc run ctxt t =
   | Steps _ => raise Fail "try_botc")
 
 and subc run rel skel ext dd ctxt t0 =
-  let val Simpset (_, {congs, ext_congs, ...}) = simpset_of ctxt in
+  let
+    val _ = Simp_Visits.step ctxt;  (*a visit*)
+    val Simpset (_, {congs, ext_congs, ...}) = simpset_of ctxt;
+  in
     (case Thm.term_of t0 of
       Abs (a, _, _) =>
         let
@@ -4691,6 +4726,7 @@ and subc run rel skel ext dd ctxt t0 =
       | Abs _ =>
           let
             val thm = Thm.beta_conversion false t0;
+            val _ = count_growth ctxt t0 (Thm.rhs_of thm);
             val Mark (s, e) = know_beta run ctxt skel ext;
           in eq_then thm (subc run rel s e false ctxt (Thm.rhs_of thm)) end
       | _ => app_node run rel skel ext dd congs ext_congs t ctxt t0)
@@ -5003,7 +5039,8 @@ and apply_one run rel entry (a: taken, report: report) spine ctxt ct start =
           (case out (#arg p) of
             SOME (_, SOME (pr, _, _)) => pr
           | _ => fill run p r prem (nth cargs (#arg p)) ctxt));
-    (*one step of Simp_Steps per application that changed the term*)
+    (*one step of Simp_Steps per application that changed the term; not count_step: what the
+      arguments gained was counted when they were rewritten*)
     val _ = if null changed then () else Simp_Steps.step ctxt;
   in
     (case next of
@@ -5321,7 +5358,7 @@ fun bottomc (mode, prover, maxidx, observe) ctxt0 ct =
 
 fun rewrite_cterm_observed observe mode prover raw_ctxt raw_ct =
   let
-    val _ = Simp_Calls.step raw_ctxt;
+    val _ = count_term raw_ctxt raw_ct;
 
     val ct = raw_ct
       |> Thm.transfer_cterm' raw_ctxt
