@@ -15,9 +15,9 @@ its bound; the refused event is still counted once, so that this counter has
 reached its bound (bound + 1), and it refuses every later event while it is
 open.  Without an open counter nothing is counted.
 
-Work that is known not to end within the room of its counters need not be
-done: "reach_bound ctxt" ends it as the bound with the least room would, and
-no other counter counts anything.
+Work that is known not to end within n events need not be done:
+"reach_bound n ctxt" ends it as the innermost bound with room for at most n
+events would, and no other counter counts anything.
 
 A meter "meter ctxt" is a counter without a bound in front of the open
 counters of ctxt: it counts as they do, refuses nothing, and is never closed.
@@ -70,7 +70,7 @@ sig
   val meter: Proof.context -> Proof.context * (unit -> int)
   val step: Proof.context -> unit
   val charge: int -> Proof.context -> unit
-  val reach_bound: Proof.context -> 'a
+  val reach_bound: int -> Proof.context -> 'a
   val room: Proof.context -> int option
   val count: Proof.context -> int option
   val inherit: Proof.context -> Proof.context -> Proof.context
@@ -95,10 +95,13 @@ fun is_open ({events, ...}: counter) = ! events >= 0;
 fun room_of ({bound, events}: counter) =
   Option.map (fn b => b - ! events) bound;
 
-fun has_reached_bound counter =
-  (case room_of counter of SOME n => n < 0 | NONE => false);
+fun room_at_most n counter =
+  (case room_of counter of SOME m => m <= n | NONE => false);
 
-(*the counters of the enclosing bounded runs and the meters, innermost first*)
+val has_reached_bound = room_at_most ~1;
+
+(*the counters of the enclosing bounded runs and the meters, innermost first;
+  those that inherit adds are in front, as the inner ones*)
 structure Data = Proof_Data
 (
   type T = counter list;
@@ -141,17 +144,14 @@ fun charge k ctxt =
 
 val step = charge 1;
 
-(*EXCEEDED, as where an event is refused: each open counter with the least
-  room has reached its bound, and no other counter changes; for contexts
-  with a bound*)
-fun reach_bound ctxt =
-  let
-    val counters = open_counters ctxt;
-    val room = least_room counters;
-    fun reach (counter as {bound = SOME b, events}) =
-          if room_of counter = room then events := b + 1 else ()
-      | reach _ = ();
-  in List.app reach counters; raise EXCEEDED end;
+(*EXCEEDED, as where an event is refused: of the open counters with room for
+  at most n events, the innermost has reached its bound, and no other counter
+  changes; for contexts with such a counter*)
+fun reach_bound n ctxt =
+ (open_counters ctxt
+  |> find_first (room_at_most n)
+  |> Option.app (fn {bound, events} => events := the bound + 1);
+  raise EXCEEDED);
 
 (*the innermost open counter*)
 fun count ctxt =
