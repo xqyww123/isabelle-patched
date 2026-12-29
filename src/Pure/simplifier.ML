@@ -536,5 +536,7 @@ open Basic_Simplifier;
 
 (* for libraries that must also build without this feature *)
 
-val _ = Theory.setup @{provide_feature Raw_Simplifier.simp_loop_detection};
+val _ = Theory.setup
+  @{provide_feature Raw_Simplifier.loop_detection = Raw_Simplifier.simp_loop_detection};
+val _ = Theory.setup @{provide_feature Raw_Simplifier.catch_loop};
 val _ = Theory.setup @{provide_feature Simp_Steps.limited};

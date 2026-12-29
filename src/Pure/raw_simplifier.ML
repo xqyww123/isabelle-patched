@@ -174,7 +174,9 @@ sig
   exception SIMPLIFIER of string * thm list
   val simp_depth_limit: int Config.T
   val simp_trace_depth_limit: int Config.T
-  val simp_loop_detection: bool Config.T
+  val simp_loop_detection: string Config.T
+  exception LOOP
+  val catch_loop: (unit -> 'a) -> (unit -> 'a) -> unit -> 'a
   (*reset_simp_depth ctxt: ctxt with its simpset at simp depth 0, as outside any simplification,
     and a new exceeded flag.  A simplification started with it inside another one counts its
     depth from 0 again, so simp_depth_limit treats it as one started outside, and its tracing
@@ -1253,16 +1255,59 @@ fun hashed t = (key_hash NONE t, t);
 
 (*A rewrite step at the root of a term u (a rule or simproc instance applied by rewritec) is in
   progress while the simplifier simplifies its result.  A step made at u while a step at u is in
-  progress, at the same relation and under the same simpset value, starts a computation that
-  contains itself, which does not end.  The steps from the earlier one on wait for each other.  If
+  progress starts a computation that contains itself, which does not end, if
+
+  - u is the same term, names of bound variables included, at the same relation, under the same
+    simpset value and the same fixed variables; and
+  - since the simplifier began to look for the rule of the earlier step, no simproc and no
+    congproc has given a rule, in this call or, on a context derived from that of this call, in
+    one started inside it.  Such a procedure may have a state and give no rule the next time.
+
+  This assumes, within one call: a function that the simplifier was given (a simproc, congproc,
+  solver, subgoaler, looper, mksimps function or handler, the term order), called twice on the
+  same arguments, answers the second time as the first, and no simproc or congproc gives a rule
+  inside, if none has given one, in the sense of the second point, since the first call began.
+
+  The steps from the earlier one on wait for each other.  With simp_loop_detection = "skip": if
   they are all at one position, a cycle from u back to u, their least term in the simpset's term
   order is left as it is and the simplification goes on; otherwise u recurs inside its own
   result, which has no normal form: an error, after the open Simp_Steps counters are filled as
-  an endless run fills them.  Beta is no step, but a beta at the root continues the position.*)
+  an endless run fills them.  With "error": the exception LOOP in both cases.
 
-val simp_loop_detection = Config.declare_bool ("simp_loop_detection", \<^here>) (K true);
+  Beta is no step, but a beta at the root continues the position.*)
 
-datatype step_source = By_Beta | By_Rule of Thm_Name.T | By_Proc of string;
+val simp_loop_detection = Config.declare_string ("simp_loop_detection", \<^here>) (K "none");
+
+exception LOOP;
+
+(*f (), or g () if f () raises LOOP; for libraries that cannot name the exception*)
+fun catch_loop f g () = f () handle LOOP => g ();
+
+fun detects_loops ctxt =
+  (case Config.get ctxt simp_loop_detection of
+    "none" => false
+  | "" => false
+  | "skip" => true
+  | "error" => true
+  | bad =>
+      error ("Bad value " ^ quote bad ^ " of " ^ Config.name_of simp_loop_detection ^
+        ": expected \"none\", \"skip\" or \"error\""));
+
+(*made by the outermost call that detects loops and carried by the contexts derived from its own;
+  renewed whenever a simproc or congproc gives a rule on one of them; NONE: the context comes from
+  no such call*)
+structure Procedure_Stamp = Proof_Data
+(
+  type T = stamp Unsynchronized.ref option;
+  fun init _ = NONE;
+);
+
+fun procedure_gave_rule ctxt =
+  Option.app (fn r => r := stamp ()) (Procedure_Stamp.get ctxt);
+
+val procedure_stamp = Option.map ! o Procedure_Stamp.get;
+
+datatype step_source = By_Beta | By_Rule of Thm_Name.T;
 
 (*a rewrite step in progress*)
 type loop_step =
@@ -1270,29 +1315,37 @@ type loop_step =
   first: int,             (*the id of the first step in progress at its position*)
   rel: term option,       (*the relation of the position; NONE: \<equiv>*)
   term: term,             (*what rewritec was given, eta-contracted*)
-  source: step_source,
+  name: Thm_Name.T,       (*of its rule*)
   prop: unit -> term};    (*its statement, for the texts*)
 
 (*a call of rewrite_cterm: whether its warning is shown (its caller's context is visible) and
-  whether it was given; its steps in progress, newest first, which hold in contexts with the
-  simpset under which they were made; current: what a visit is given that continues the position
-  of the newest step*)
+  whether it was given; its steps in progress, newest first, which hold while the simpset, the
+  names of the fixed variables and the Procedure_Stamp are those under which they were made;
+  current: what a visit is given that continues the position of the newest step*)
 structure Loop_Steps = Proof_Data
 (
   type T =
    {visible: bool, warned: bool Unsynchronized.ref,
-    simpset: simpset, steps: loop_step list, index: loop_step list Hashed_Termtab.table,
+    simpset: simpset, names: Name.context, stamp: stamp option,
+    steps: loop_step list, index: loop_step list Hashed_Termtab.table,
     current: cterm option} option;
   fun init _ = NONE;
 );
 
 (*ctxt at the beginning of a call; visible: its caller's context is*)
 fun start_loop_detection visible ctxt =
-  Loop_Steps.put
-    (if Config.get ctxt simp_loop_detection then
-      SOME {visible = visible, warned = Unsynchronized.ref false, simpset = simpset_of ctxt,
-        steps = [], index = Hashed_Termtab.empty, current = NONE}
-     else NONE) ctxt;
+  if detects_loops ctxt then
+    let
+      val ctxt' = ctxt
+        |> is_none (Procedure_Stamp.get ctxt) ?
+          Procedure_Stamp.put (SOME (Unsynchronized.ref (stamp ())));
+    in
+      ctxt' |> Loop_Steps.put (SOME
+       {visible = visible, warned = Unsynchronized.ref false,
+        simpset = simpset_of ctxt, names = Variable.names_of ctxt, stamp = procedure_stamp ctxt',
+        steps = [], index = Hashed_Termtab.empty, current = NONE})
+    end
+  else ctxt |> is_some (Loop_Steps.get ctxt) ? Loop_Steps.put NONE;
 
 exception LEAVE of int;  (*the id of the step whose term is left*)
 
@@ -1300,15 +1353,11 @@ fun term_text ctxt t =
   let val s = Syntax.string_of_term ctxt t
   in (case t of _ $ _ => quote s | Abs _ => quote s | _ => s) end;
 
-fun step_line ctxt ({prop, source, ...}: loop_step) =
+fun step_line ctxt ({prop, name, ...}: loop_step) =
   "  " ^ Syntax.string_of_term ctxt (prop ()) ^
-    (case source of
-      By_Rule name =>
-        (*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
-        if Thm_Name.is_empty name orelse name = ("??.unknown", 0) then ""
-        else "  (rule " ^ quote (Global_Theory.print_thm_name ctxt name) ^ ")"
-    | By_Proc name => "  (simproc " ^ quote name ^ ")"
-    | By_Beta => "");
+    (*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
+    (if Thm_Name.is_empty name orelse name = ("??.unknown", 0) then ""
+     else "  (rule " ^ quote (Global_Theory.print_thm_name ctxt name) ^ ")");
 
 fun steps_text ctxt head steps =
   cat_lines (head (length steps = 1) :: map (step_line ctxt) steps);
@@ -1329,31 +1378,37 @@ fun recur_text ctxt u steps =
       (if one then "this rewrite step needs " else "these rewrite steps need ") ^
       term_text ctxt u ^ " simplified again:") steps;
 
-(*a rewrite step of rewritec from t1 to t2 at the relation rel, in a visit given t: continue with
-  a context that has it in progress, which then simplifies t2 (the same cterm); leave (): what the
-  visit gives if its step is not made*)
-fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
+(*a rewrite step of rewritec from t1 to t2 at the relation rel, in a visit given t; began: the
+  procedure_stamp before rewritec, so that a step in whose search a procedure gave a rule holds
+  for no later one.  continue with a context that has it in progress, which then simplifies t2
+  (the same cterm); leave (): what the visit gives if its step is not made*)
+fun rewrite_step ctxt rel t t1 t2 began source prop continue leave =
   (case Loop_Steps.get ctxt of
     NONE => continue ctxt
-  | SOME {visible, warned, simpset, steps, index, current} =>
+  | SOME {visible, warned, simpset, names, stamp, steps, index, current} =>
       let
         val ss = simpset_of ctxt;
+        val names' = Variable.names_of ctxt;
         val (steps, index, current) =
-          if pointer_eq (simpset, ss) then (steps, index, current)
+          if pointer_eq (simpset, ss) andalso pointer_eq (names, names') andalso
+            stamp = procedure_stamp ctxt
+          then (steps, index, current)
           else ([], Hashed_Termtab.empty, NONE);
         val continuing = (case current of SOME c => pointer_eq (c, t) | NONE => false);
         fun put steps' index' current' =
-          Loop_Steps.put (SOME {visible = visible, warned = warned, simpset = ss,
+          Loop_Steps.put (SOME
+           {visible = visible, warned = warned, simpset = ss, names = names', stamp = began,
             steps = steps', index = index', current = SOME current'}) ctxt;
       in
         (case source of
           By_Beta => if continuing then continue (put steps index t2) else continue ctxt
-        | _ =>
+        | By_Rule name =>
             let
               val u = Envir.eta_contract (Thm.term_of t1);  (*the step's term*)
               val key = hashed u;
+              (*the index ignores names of bound variables*)
               val found =
-                find_first (fn s => eq_option (op aconv) (#rel s, rel))
+                find_first (fn s => #term s = u andalso #rel s = rel)
                   (Hashed_Termtab.lookup_list index key);
             in
               (case found of
@@ -1362,7 +1417,7 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
                     val id = (case steps of [] => 0 | s :: _ => #id s + 1);
                     val first = if continuing then #first (hd steps) else id;
                     val step =
-                      {id = id, first = first, rel = rel, term = u, source = source, prop = prop};
+                      {id = id, first = first, rel = rel, term = u, name = name, prop = prop};
                   in
                     continue (put (step :: steps) (Hashed_Termtab.cons_list (key, step) index) t2)
                       handle LEAVE i => if i = id then leave () else raise LEAVE i
@@ -1376,7 +1431,9 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
                         EQUAL => Term_Ord.fast_term_ord (#term s1, #term s2)
                       | order => order);
                   in
-                    if continuing andalso id0 >= #first (hd steps) then
+                    if Config.get ctxt simp_loop_detection = "error" then
+                      (cond_tracing ctxt (fn () => recur_text ctxt u waiting); raise LOOP)
+                    else if continuing andalso id0 >= #first (hd steps) then
                       let
                         val least =
                           foldl1 (fn (s1, s2) => if is_less (ord (s2, s1)) then s2 else s1) waiting;
@@ -1544,7 +1601,8 @@ fun rewritec (prover, maxt) ctxt t =
               in case res of
                 NONE => (cond_tracing' ctxt simp_debug (fn () => "FAILED"); proc_rews ps)
               | SOME raw_thm =>
-                  (cond_tracing ctxt (fn () =>
+                  (procedure_gave_rule ctxt;
+                   cond_tracing ctxt (fn () =>
                      print_thm0 ctxt ("Procedure " ^ quote name ^ " produced rewrite rule:") raw_thm);
                    (case rews (mk_procrule ctxt raw_thm) of
                      NONE =>
@@ -1552,7 +1610,7 @@ fun rewritec (prover, maxt) ctxt t =
                          print_term ctxt ("IGNORED result of simproc " ^ quote name ^
                              " -- does not match") (Thm.term_of t));
                        proc_rews ps)
-                   | SOME (thm, skel, _) => SOME (thm, skel, By_Proc name)))
+                   | some => some))
               end))
           else proc_rews ps;
   in
@@ -1609,7 +1667,8 @@ fun app_congprocs ctxt ct =
               (case res of
                 NONE => (cond_tracing' ctxt simp_debug (fn () => "FAILED"); proc_congs ps)
               | SOME raw_thm =>
-                  (cond_tracing ctxt (fn () =>
+                  (procedure_gave_rule ctxt;
+                   cond_tracing ctxt (fn () =>
                      print_thm0 ctxt ("Procedure " ^ quote name ^ " produced congruence rule:")
                        raw_thm);
                    SOME (raw_thm, skel0)))
@@ -1659,15 +1718,17 @@ fun transitive1 NONE NONE = NONE
 fun transitive2 thm = transitive1 (SOME thm);
 fun transitive3 thm = transitive1 thm o SOME;
 
-fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) =
+fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stamp_ref) =
   let
-    (*the steps of rewritec go through rewrite_step: the loop detection*)
+    (*the steps of rewritec go through rewrite_step: the loop detection; stamp_ref: the
+      Procedure_Stamp of the call*)
     fun botc skel ctxt t =
       if is_Var skel then NONE
       else
         let
           val thm1 = subc skel ctxt t;
           val t1 = (case thm1 of SOME th1 => Thm.rhs_of th1 | NONE => t);
+          val began = Option.map ! stamp_ref;
         in
           (case rewritec (prover, maxidx) ctxt t1 of
             SOME (thm2, skel2, source) =>
@@ -1675,7 +1736,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx) =
                 val t2 = Thm.rhs_of thm2;
                 val thm12 = (case thm1 of SOME th1 => Thm.transitive th1 thm2 | NONE => thm2);
               in
-                rewrite_step ctxt NONE t t1 t2 source
+                rewrite_step ctxt NONE t t1 t2 began source
                   (fn () => Thm.prop_of thm2)
                   (fn ctxt' => transitive2 thm12 (botc skel2 ctxt' t2)) (fn () => thm1)
               end
@@ -1918,7 +1979,9 @@ fun rewrite_cterm mode prover raw_ctxt raw_ct =
         print_term ctxt "SIMPLIFIER INVOKED ON THE FOLLOWING TERM:" (Thm.term_of ct));
   in
     ct
-    |> bottomc (mode, Option.map (Drule.flexflex_unique (SOME ctxt)) oo prover, maxidx) ctxt
+    |> bottomc
+      (mode, Option.map (Drule.flexflex_unique (SOME ctxt)) oo prover, maxidx,
+        Procedure_Stamp.get ctxt) ctxt
     |> Thm.solve_constraints
   end;
 
