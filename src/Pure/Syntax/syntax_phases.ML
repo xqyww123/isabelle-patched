@@ -49,6 +49,8 @@ sig
   val term_uncheck': int -> string ->
     (term list -> Proof.context -> (term list * Proof.context) option) ->
     Context.generic -> Context.generic
+  val add_term_check_reports: (unit -> Position.report_text list) ->
+    Proof.context -> Proof.context
 end
 
 structure Syntax_Phases: SYNTAX_PHASES =
@@ -1030,6 +1032,19 @@ fun term_uncheck key name f = term_uncheck' key name (simple_check (op aconv) f)
 end;
 
 
+(* reports of term check stages *)
+
+(*what a stage learned about the text that holds only if the whole check succeeds:
+  check_terms_marks emits it with its typing report*)
+structure Check_Reports = Proof_Data
+(
+  type T = (unit -> Position.report_text list) list;
+  fun init _ = [];
+);
+
+fun add_term_check_reports f = Check_Reports.map (cons f);
+
+
 local
 
 (*the positions of the terms under check, each with the inference parameter that has taken
@@ -1157,7 +1172,8 @@ fun check_terms_marks ctxt raw_ts =
     val (ts, ps) = Type_Infer_Context.prepare_positions ctxt raw_ts';
 
     val tys = map (Logic.mk_type o snd) ps;
-    val staged = (ctxt |> Positions.put ps |> Mark_Positions.put NONE, ts @ tys);
+    val staged =
+      (ctxt |> Check_Reports.put [] |> Positions.put ps |> Mark_Positions.put NONE, ts @ tys);
     val (ts_tys', check_ctxt) =
       Term_Check_Stages.invoke (Context.Proof ctxt) staged
         (fn () => uncurry apply_term_check staged) ();
@@ -1170,8 +1186,10 @@ fun check_terms_marks ctxt raw_ts =
         else I) ps tys' [];
 
     val _ =
-      if Context_Position.reports_enabled ctxt
-      then Output.report (sorting_report @ typing_report) else ();
+      if Context_Position.reports_enabled ctxt then
+       (Output.report (sorting_report @ typing_report);
+        Position.reports_text (maps (fn f => f ()) (rev (Check_Reports.get check_ctxt))))
+      else ();
 
     val (ts'', marks) = split_list (map exit_marks ts') ||> maps (map #1);
     val no_positions = map (K Position.none) marks;
@@ -1236,7 +1254,13 @@ end;
 
 val _ = Context.>>
  (Syntax_Phases.typ_check 0 "standard" Proof_Context.standard_typ_check #>
-  Syntax_Phases.term_check 0 "standard"
-    (fn ctxt => Type_Infer_Context.infer_types ctxt #> map (Proof_Context.expand_abbrevs ctxt)) #>
+  Syntax_Phases.term_check' 0 "standard" (fn ts => fn ctxt =>
+    let
+      val (ts1, reports) = Deferred_Node.infer_types_reports ctxt ts;
+      val ts' = map (Proof_Context.expand_abbrevs ctxt) ts1;
+    in
+      if eq_list (op aconv) (ts, ts') then NONE
+      else SOME (ts', fold Syntax_Phases.add_term_check_reports (the_list reports) ctxt)
+    end) #>
   Syntax_Phases.term_check 100 "standard_finish" Proof_Context.standard_term_check_finish #>
   Syntax_Phases.term_uncheck 0 "standard" Proof_Context.standard_term_uncheck);

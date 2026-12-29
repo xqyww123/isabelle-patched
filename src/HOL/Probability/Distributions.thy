@@ -385,7 +385,7 @@ qed
 
 lemma exponential_distributedI:
   assumes X[measurable]: "X \<in> borel_measurable M" and [arith]: "0 < l"
-    and X_distr: "\<And>a. 0 \<le> a \<Longrightarrow> emeasure M {x\<in>space M. X x \<le> a} = 1 - exp (- a * l)"
+    and X_distr: "\<And>a. 0 \<le> a \<Longrightarrow> emeasure M {x\<in>space M. X x \<le> a} = 1 - ennreal (exp (- a * l))"
   shows "distributed M lborel X (exponential_density l)"
 proof (rule erlang_distributedI)
   fix a :: real assume "0 \<le> a" then show "emeasure M {x \<in> space M. X x \<le> a} = ennreal (erlang_CDF 0 l a)"
@@ -831,13 +831,13 @@ proof -
   have *: "?pI ?gauss = (\<integral>\<^sup>+x. ?gauss x * ?I x \<partial>lborel)"
     by (intro nn_integral_cong_AE AE_I[where N="{0}"]) (auto split: split_indicator)
 
-  have "?pI ?gauss * ?pI ?gauss = (\<integral>\<^sup>+x. \<integral>\<^sup>+s. ?gauss x * ?gauss s * ?I s * ?I x \<partial>lborel \<partial>lborel)"
+  have "?pI ?gauss * ?pI ?gauss = (\<integral>\<^sup>+x. \<integral>\<^sup>+xa. ?gauss x * ?gauss xa * ?I xa * ?I x \<partial>lborel \<partial>lborel)"
     by (auto simp: nn_integral_cmult[symmetric] nn_integral_multc[symmetric] * ennreal_mult[symmetric]
              intro!: nn_integral_cong split: split_indicator)
-  also have "\<dots> = (\<integral>\<^sup>+x. \<integral>\<^sup>+s. ?ff x s * ?I s * ?I x \<partial>lborel \<partial>lborel)"
+  also have "\<dots> = (\<integral>\<^sup>+x. \<integral>\<^sup>+xa. ?ff x xa * ?I xa * ?I x \<partial>lborel \<partial>lborel)"
   proof (rule nn_integral_cong, cases)
     fix x :: real assume "x \<noteq> 0"
-    then show "(\<integral>\<^sup>+s. ?gauss x * ?gauss s * ?I s * ?I x \<partial>lborel) = (\<integral>\<^sup>+s. ?ff x s * ?I s * ?I x \<partial>lborel)"
+    then show "(\<integral>\<^sup>+xa. ?gauss x * ?gauss xa * ?I xa * ?I x \<partial>lborel) = (\<integral>\<^sup>+xa. ?ff x xa * ?I xa * ?I x \<partial>lborel)"
       by (subst nn_integral_real_affine[where t="0" and c="x"])
          (auto simp: mult_exp_exp nn_integral_cmult[symmetric] field_simps zero_less_mult_iff ennreal_mult[symmetric]
                intro!: nn_integral_cong split: split_indicator)

@@ -1229,7 +1229,7 @@ fun gen_add_inductive_abbrevs_cmd mk_def verbose coind cnames_syn pnames_syn int
   let
     val ((vars, intrs), _) = lthy
       |> Proof_Context.set_mode Proof_Context.mode_abbrev
-      |> Specification.read_multi_specs_abbrevs (cnames_syn @ pnames_syn) intro_srcs abbrevss;
+      |> Specification.read_multi_specs_for cnames_syn pnames_syn intro_srcs abbrevss;
     val (cs, ps) = chop (length cnames_syn) vars;
     val monos = Attrib.eval_thms lthy raw_monos;
     val flags =
