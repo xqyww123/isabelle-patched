@@ -198,12 +198,12 @@ sig
   val set_judgment: (Proof.context -> string option) -> theory -> theory
   (*extended_cong: the symmetry rule of a relation instance V where it is used,
     V x y \<Longrightarrow> conds \<Longrightarrow> V y x with its own variables above the given index*)
-  val set_symmetry: (Proof.context -> int -> term -> thm option) -> theory -> theory
-  val symmetry: Proof.context -> int -> term -> thm option
+  val set_symmetry: (Proof.context -> int -> cterm -> thm option) -> theory -> theory
+  val symmetry: Proof.context -> int -> cterm -> thm option
   (*extended_cong: the transitivity rule of a relation instance V where it is used,
     conds \<Longrightarrow> V x y \<Longrightarrow> V y z \<Longrightarrow> V x z with its own variables above the given index*)
-  val set_transitivity: (Proof.context -> int -> term -> thm option) -> theory -> theory
-  val transitivity: Proof.context -> int -> term -> thm option
+  val set_transitivity: (Proof.context -> int -> cterm -> thm option) -> theory -> theory
+  val transitivity: Proof.context -> int -> cterm -> thm option
   val rewrite_cterm: bool * bool * bool ->
     (Proof.context -> thm -> thm option) -> Proof.context -> conv
   (*extended_cong: the premises of an implication rewritten by rewrite_cterm (true, true, true)
@@ -273,14 +273,20 @@ type rrule =
   fo: bool,         (*use first-order matching*)
   perm: bool,       (*the rewrite rule is permutative*)
   uncond: bool,     (*the rewrite rule has no conditions*)
-  relation: {rel: term, rhs: term, position_fixed: bool} option};
+  relation: {rel: cterm, lhs: cterm, rhs: cterm, position_fixed: bool} option};
     (*extended_cong: SOME for a rule  conds \<Longrightarrow> U lhs rhs  of a registered
-      relation U; position_fixed: U has a variable or type variable that lhs lacks.
+      relation U; lhs, rhs: the two related terms as the theorem states them;
+      position_fixed: U has a variable or type variable that lhs lacks.
       NONE: a rule of \<equiv>*)
+
+fun trim_context_relation {rel, lhs, rhs, position_fixed} =
+  {rel = Thm.trim_context_cterm rel, lhs = Thm.trim_context_cterm lhs,
+    rhs = Thm.trim_context_cterm rhs, position_fixed = position_fixed};
 
 fun trim_context_rrule ({thm, name, lhs, elhs, extra, fo, perm, uncond, relation}: rrule) =
   {thm = Thm.trim_context thm, name = name, lhs = lhs, elhs = Thm.trim_context_cterm elhs,
-    extra = extra, fo = fo, perm = perm, uncond = uncond, relation = relation};
+    extra = extra, fo = fo, perm = perm, uncond = uncond,
+    relation = Option.map trim_context_relation relation};
 
 (*
 Remarks:
@@ -982,7 +988,7 @@ fun concl_is_eq thm =
   the functions, as for the judgment*)
 structure Symmetry = Theory_Data
 (
-  type T = Proof.context -> int -> term -> thm option;
+  type T = Proof.context -> int -> cterm -> thm option;
   val empty: T = fn _ => fn _ => K NONE;
   fun merge (symmetry, _) = symmetry;
 );
@@ -992,7 +998,7 @@ fun symmetry ctxt = Symmetry.get (Proof_Context.theory_of ctxt) ctxt;
 
 structure Transitivity = Theory_Data
 (
-  type T = Proof.context -> int -> term -> thm option;
+  type T = Proof.context -> int -> cterm -> thm option;
   val empty: T = fn _ => fn _ => K NONE;
   fun merge (transitivity, _) = transitivity;
 );
@@ -1004,11 +1010,11 @@ fun transitivity ctxt = Transitivity.get (Proof_Context.theory_of ctxt) ctxt;
   conds \<Longrightarrow> C \<Longrightarrow> U r l,  C the conditions of that rule; NONE: U has no symmetry rule, or its
   first premise does not match the conclusion in beta-eta normal form.  The rule is instantiated
   by that match: nothing is unified*)
-fun turn_round ctxt U thm =
-  symmetry ctxt (Thm.maxidx_of thm) U
+fun turn_round ctxt cU thm =
+  symmetry ctxt (Thm.maxidx_of thm) cU
   |> Option.mapPartial (fn sym =>
       try Thm.match
-        (Thm.cprem_of sym 1, Thm.cterm_of ctxt (Envir.beta_eta_contract (Thm.concl_of thm)))
+        (Thm.cprem_of sym 1, Thm.rhs_of (Drule.beta_eta_conversion (Thm.cconcl_of thm)))
       |> Option.map (fn insts =>
           Thm.instantiate_beta insts sym
           |> Thm.bicompose (SOME ctxt) {flatten = false, match = false, incremented = true}
@@ -1031,12 +1037,15 @@ fun rel_rrules {orient} ctxt (thm, name) =
       | SOME (U, (l, r)) =>
           let
             val prems = Logic.strip_imp_prems (Thm.prop_of th);
-            val elhs = Thm.dest_arg (Thm.cprop_of (Thm.eta_conversion (Thm.cterm_of ctxt l)));
+            val cert = Thm.cterm_of ctxt;
+            val cU = cert U and cl = cert l;
+            val elhs = Thm.rhs_of (Thm.eta_conversion cl);
             val perm = is_perm (Thm.term_of elhs) (Envir.eta_contract r);
             val position_fixed = rewrite_rule_extra_vars [] l U;
             val rrule =
               {thm = th, name = name, lhs = l, elhs = elhs, perm = perm,
-                relation = SOME {rel = U, rhs = r, position_fixed = position_fixed}};
+                relation =
+                  SOME {rel = cU, lhs = cl, rhs = cert r, position_fixed = position_fixed}};
             val rrules =
               if perm then [rrule]
               else if
@@ -1044,15 +1053,15 @@ fun rel_rrules {orient} ctxt (thm, name) =
                 Thm.term_of elhs aconv Envir.eta_contract r
               then []
               else [rrule];
-          in {rel = U, lhs = l, rhs = r, prems = prems, perm = perm, rrules = rrules} end);
-    val {rel = U, lhs = l, rhs = r, prems, perm, rrules} = rule thm;
+          in {rel = cU, lhs = l, rhs = r, prems = prems, perm = perm, rrules = rrules} end);
+    val {rel = cU, lhs = l, rhs = r, prems, perm, rrules} = rule thm;
   in
     if perm orelse not orient then rrules
     else
       let val reorient = #reorient (get_mk_rews ctxt) ctxt in
         if not (reorient prems l r) then rrules
         else
-          (case turn_round ctxt U thm of
+          (case turn_round ctxt cU thm of
             NONE => []
           | SOME thm' =>
               (*the turned theorem is tested with its own premises*)
@@ -1075,7 +1084,8 @@ fun mk_rrule ctxt (thm, name) =
         else rrule_eq_True ctxt thm name lhs elhs rhs thm
     end) |> map (fn {thm, name, lhs, elhs, perm, relation} =>
     {thm = Thm.trim_context thm, name = name, lhs = lhs,
-      elhs = Thm.trim_context_cterm elhs, perm = perm, relation = relation});
+      elhs = Thm.trim_context_cterm elhs, perm = perm,
+      relation = Option.map trim_context_relation relation});
 
 fun orient_rrule ctxt (thm, name) =
   if not (concl_is_eq thm) then rel_rrules {orient = true} ctxt (thm, name)
@@ -1156,7 +1166,7 @@ fun flipped_rews ctxt rews =
         |> Option.map (fn (U, _) => (U, th));
     fun rules th = #1 (mksimps_context th ctxt);
     fun turned (U, th) =
-      (case turn_round ctxt U th of
+      (case turn_round ctxt (Thm.cterm_of ctxt U) th of
         SOME th' => rules th'
       | NONE => raise NO_SYMMETRY (U, th));
   in
@@ -1739,7 +1749,7 @@ and form =
 and mark = Mark of term * ext (*a datatype, not a pair: a pair argument of Same, Kept, Skip would
                                 be packed into the constructor's cell and rebuilt by a match*)
 withtype node =
- {rels: term list,            (*the relations at which this very term is known to make no step
+ {rels: cterm list,           (*the relations at which this very term is known to make no step
                                 here; [] when it was left at \<equiv>*)
   eq_complete: bool,          (*simplifying the term at \<equiv> also makes no step*)
   descent: bool,              (*today's descent handled the node*)
@@ -1756,7 +1766,7 @@ and eq_ext (Today, Today) = true
       eq_list (eq_pair (op =) eq_mark) (Vars.dest tab1, Vars.dest tab2)
   | eq_ext (Open f1, Open f2) = eq_form (f1, f2)
   | eq_ext (Done n1, Done n2) =
-      #rels n1 = #rels n2 andalso #eq_complete n1 = #eq_complete n2 andalso
+      eq_list (op aconvc) (#rels n1, #rels n2) andalso #eq_complete n1 = #eq_complete n2 andalso
       #descent n1 = #descent n2 andalso #dep n1 = #dep n2 andalso #made n1 = #made n2 andalso
       eq_form (#form n1, #form n2)
   | eq_ext (Kept m1, Kept m2) = eq_mark (m1, m2)
@@ -2311,7 +2321,8 @@ datatype entailment =
   | No_Path;                           (*the engine has none; nothing but \<equiv> entails \<equiv>;
                                          \<equiv> entails only a relation with a member*)
 
-(*one per call, never in a context*)
+(*one per call, never in a context: a theorem or cterm kept here can carry sorts of any term or
+  rule of the call, beyond those it contains*)
 type cache =
  {conditions: thm option store Unsynchronized.ref,     (*key: the condition, beta-eta contracted*)
   normal_forms: thm option store Unsynchronized.ref,   (*key: the relation; answers only*)
@@ -2319,9 +2330,9 @@ type cache =
   entails: (entailment * int list) store Unsynchronized.ref,   (*key: the two relations*)
   same: (bool * int list) store Unsynchronized.ref,      (*same_relation; key: the relations*)
   no_paths: unit Termtab.table Unsynchronized.ref,       (*the engine's "no path", for the call*)
-  premise_relations: term list Termtab.table Unsynchronized.ref,   (*the engine's; as no_paths*)
-  rthms: (thm * (cterm * cterm) * bool) Inttab.table Unsynchronized.ref,
-    (*incremented extended rules with the two sides of their conclusion, by id*)
+  premise_relations: cterm list Termtab.table Unsynchronized.ref,  (*the engine's; as no_paths*)
+  rthms: (thm * (cterm * cterm) * (cterm * cterm list) * bool) Inttab.table Unsynchronized.ref,
+    (*rthm_of; by id*)
   typed_rules: typed_rule list Inttab.table Unsynchronized.ref,   (*by id*)
   specific: bool Intpairtab.table Unsynchronized.ref,    (*by the ids of two rules*)
   kept: kept Kept_Tab.table Unsynchronized.ref,
@@ -2782,8 +2793,8 @@ fun check_proposition ctxt ct th =
 
 (*R \<equiv> R', or NONE when R is in normal form: Cong_Entailment.normal_form with this call's
   traversal at \<equiv>, kept for the set of assumed propositions here and this depth*)
-fun normal_form (run: run) ctxt R =
-  let val normal_forms = #normal_forms (cache_of run) in
+fun normal_form (run: run) ctxt cR =
+  let val R = Thm.term_of cR and normal_forms = #normal_forms (cache_of run) in
     (case lookup_record run ctxt (! normal_forms) R of
       SOME eq => eq
     | NONE =>
@@ -2791,18 +2802,13 @@ fun normal_form (run: run) ctxt R =
           (*events of Simp_Visits: it can lead to further normal forms without rewrite_cterm*)
           val _ = count_nodes ctxt (fn () => size_of_term R);
           val _ = tick run Simp_Stats.Normal_Forms;
-          val eq = Cong_Entailment.normal_form ctxt (#eq_conv (ext_of run)) R;
+          val eq = Cong_Entailment.normal_form ctxt (#eq_conv (ext_of run)) cR;
           val _ = normal_forms := add_answer run ctxt R eq (! normal_forms);
         in eq end)
   end;
 
-fun normal_term R NONE = R
-  | normal_term _ (SOME eq) = Thm.term_of (Thm.rhs_of eq);
-
-(*R x y \<equiv> R' x y from R \<equiv> R', for variables x, y: both sides statements (beta-eta normal)*)
-fun statement_eq eq (cx, cy) =
-  Drule.fun_cong_rule (Drule.fun_cong_rule eq cx) cy
-  |> Conv.fconv_rule (Conv.binop_conv Drule.beta_eta_conversion);
+fun normal_relation cR NONE = cR
+  | normal_relation _ (SOME eq) = Thm.rhs_of eq;
 
 (*A \<Longrightarrow> B from A \<equiv> A', B \<equiv> B' and p: A' \<Longrightarrow> B' (up to beta-eta); nothing is assumed, so A
   and B may hold schematic variables, which Thm.assume refuses*)
@@ -2811,11 +2817,12 @@ fun convert_implication eA eB p =
     (fit (Drule.mk_implies (Thm.rhs_of eA, Thm.rhs_of eB)) p);
 
 (*two new free variables of the type the relations relate*)
-fun related_frees ctxt Rs =
+fun related_frees ctxt cRs =
   let
-    val T = Term.domain_type (Term.fastype_of (hd Rs));
-    val [x, y] = Name.invent (fold Term.declare_free_names Rs (Variable.names_of ctxt)) "x" 2;
-  in (Free (x, T), Free (y, T)) end;
+    val cT = Thm.dest_ctyp0 (Thm.ctyp_of_cterm (hd cRs));
+    val names = fold (Term.declare_free_names o Thm.term_of) cRs (Variable.names_of ctxt);
+    val [x, y] = Name.invent names "x" 2;
+  in (Thm.free (x, cT), Thm.free (y, cT)) end;
 
 (*(f, dep) with f (t, u):  kappa t u \<Longrightarrow> N t u,  from the normal-form equation of
   kappa, a way from kappa' x y to N' x y, and the normal-form equation eqN of N (made once
@@ -2823,22 +2830,21 @@ fun related_frees ctxt Rs =
   propositions used.  NONE: the way fails*)
 fun into_fn run ctxt kappa eqK (N, eqN) reach =
   let
-    val (fx, fy) = related_frees ctxt [kappa, N];
-    val (cx, cy) = (Thm.cterm_of ctxt fx, Thm.cterm_of ctxt fy);
+    val (cx, cy) = related_frees ctxt [kappa, N];
     val eK =
       (case eqK of
-        SOME eq => statement_eq eq (cx, cy)
-      | NONE => Thm.reflexive (Thm.cterm_of ctxt (Envir.beta_eta_contract (kappa $ fx $ fy))));
+        SOME eq => Cong_Entailment.apply_eq eq (cx, cy)
+      | NONE => Thm.reflexive (Cong_Entailment.statement_of kappa (cx, cy)));
   in
     reach (cx, cy) (Thm.rhs_of eK) |> Option.map (fn p =>
       let
         val eN =
           (case eqN of
-            SOME eq => statement_eq eq (cx, cy)
+            SOME eq => Cong_Entailment.apply_eq eq (cx, cy)
           | NONE => Thm.reflexive (Thm.dest_arg (Thm.cprop_of p)));
         val th = convert_implication eK eN p;
         val idx = Thm.maxidx_of th + 1;
-        val (x, T) = dest_Free fx and (y, _) = dest_Free fy;
+        val (x, T) = dest_Free (Thm.term_of cx) and (y, _) = dest_Free (Thm.term_of cy);
         val th' = Thm.generalize (Names.empty, Names.make2_set x y) idx th;
       in
         (fn (ct, cu) =>
@@ -2851,7 +2857,8 @@ fun into_fn run ctxt kappa eqK (N, eqN) reach =
 fun reach_same _ ck = SOME (Thm.trivial ck);
 
 (*the key of a question about two relations*)
-fun pair_key name A B = Term.list_comb (Const (name, dummyT), [A, B]);
+fun pair_key name A B =
+  Term.list_comb (Const (name, dummyT), [Thm.term_of A, Thm.term_of B]);
 
 (*the locally assumed propositions of normal-form equations*)
 fun eqs_dep run ctxt eqs = locally_assumed run ctxt (maps Thm.hyps_of (map_filter I eqs));
@@ -2894,7 +2901,7 @@ fun entailment_condition ctxt ct =
                 fun related t = t aconv x orelse t aconv y;
                 fun read prop =
                   (case Cong_Entailment.read_statement ctxt' prop of
-                    SOME (R, ab) => if Term.exists_subterm related R then NONE else SOME (R, ab)
+                    SOME (R, ab) => if Term.exists_subterm related R then NONE else SOME ab
                   | NONE => NONE);
                 fun certified (a, b) =
                   if a aconv x andalso b aconv y then SOME (cx, cy)
@@ -2902,10 +2909,13 @@ fun entailment_condition ctxt ct =
                   else NONE;
               in
                 (case (read prem, read concl) of
-                  (SOME (A, ab), SOME (B, ab')) =>
+                  (SOME ab, SOME ab') =>
                     if eq_pair (op aconv) (op aconv) (ab, ab') then
-                      certified ab
-                      |> Option.map (fn cab => (Thm.dest_arg1 body, (cx, cy), cab, A, B))
+                      certified ab |> Option.map (fn cab =>
+                        let
+                          val (cprem, cconcl) = Thm.dest_implies body;
+                          val relation = Cong_Entailment.relation_of cab;
+                        in (cprem, (cx, cy), cab, relation cprem, relation cconcl) end)
                     else NONE
                 | _ => NONE)
               end
@@ -2937,14 +2947,14 @@ fun engine_paths (run: run) ctxt A B =
 (*the relations that entail N by one rule, from the engine: kept as no_paths*)
 fun premise_relations (run: run) ctxt N =
   let val known = #premise_relations (cache_of run) in
-    (case Termtab.lookup (! known) N of
+    (case Termtab.lookup (! known) (Thm.term_of N) of
       SOME Rs => Rs
     | NONE =>
         let
           val Rs = Cong_Entailment.premise_relations ctxt N;
           (*events of Simp_Visits: they can be larger than N, at each level*)
-          val _ = count_nodes ctxt (fn () => fold (Integer.add o size_of_term) Rs 0);
-          val _ = known := Termtab.update (N, Rs) (! known);
+          val _ = count_nodes ctxt (fn () => fold (Integer.add o size_of_term o Thm.term_of) Rs 0);
+          val _ = known := Termtab.update (Thm.term_of N, Rs) (! known);
         in Rs end)
   end;
 
@@ -2972,7 +2982,7 @@ and member_of (run: run) ctxt cR =
         let
           val maxidx = Int.max (#maxidx run, Thm.maxidx_of_cterm cR);
           fun build () =
-            (case (Cong_Entailment.reflexivity ctxt maxidx R, transitivity ctxt maxidx R) of
+            (case (Cong_Entailment.reflexivity ctxt maxidx cR, transitivity ctxt maxidx cR) of
               (SOME refl0, SOME trans0) =>
                 (case discharge run ctxt (Thm.nprems_of refl0) refl0 of
                   NONE => NONE
@@ -3032,12 +3042,12 @@ and proved_path run ctxt {first, ties} (cx, cy) =
   equal, which needs no proof.  A path with conditions is proved in the second stage, where the
   other way can follow.  Kept: a theorem when entailed, else an answer; nothing when pending*)
 and entailment_staged (run: run) ctxt A B : (entailment * int list) staged =
-  if is_eq_relation A then
+  if is_eq_relation (Thm.term_of A) then
     Pending (fn () =>
-      (case member_of run ctxt (Thm.cterm_of ctxt B) of
+      (case member_of run ctxt B of
         SOME (m: member) => (Entailed (#of_eq m), #dep m)
       | NONE => (No_Path, [])))
-  else if is_eq_relation B then Answered (No_Path, [])
+  else if is_eq_relation (Thm.term_of B) then Answered (No_Path, [])
   else
     let
       val entails = #entails (cache_of run);
@@ -3062,9 +3072,9 @@ and entailment_staged (run: run) ctxt A B : (entailment * int list) staged =
       fun in_normal_form () =
         let
           val eqs as (eqA, eqB) = (normal_form run ctxt A, normal_form run ctxt B);
-          val A' = normal_term A eqA and B' = normal_term B eqB;
+          val A' = normal_relation A eqA and B' = normal_relation B eqB;
         in
-          if A' aconv B' then Answered (into eqs reach_same)
+          if A' aconvc B' then Answered (into eqs reach_same)
           else
             by_paths eqs
               (if is_none eqA andalso is_none eqB then NONE else engine_paths run ctxt A' B')
@@ -3074,13 +3084,14 @@ and entailment_staged (run: run) ctxt A B : (entailment * int list) staged =
         SOME answer => Answered answer
       | NONE =>
           map_staged record
-            (if not (Cong_Entailment.may_entail ctxt A B) then Answered (No_Path, [])
+            (if not (Cong_Entailment.may_entail ctxt (Thm.term_of A) (Thm.term_of B))
+             then Answered (No_Path, [])
              else
               let
                 val written = by_paths (NONE, NONE) (engine_paths run ctxt A B);
                 val normal_forms_first =
                   (case written of
-                    Pending _ => Cong_Entailment.same_shape A B
+                    Pending _ => Cong_Entailment.same_shape (Thm.term_of A) (Thm.term_of B)
                   | Answered _ => false);
               in
                 if normal_forms_first then or_else (in_normal_form ()) (K written)
@@ -3136,7 +3147,7 @@ and prove_condition (run: run) ctxt ct =
               tried: its simplification asks for the same paths again*)
             fun by_entailment (cprem, (cx, cy), related, A, B) =
               let val close = Thm.forall_intr cx o Thm.forall_intr cy in
-                if A aconv B then SOME (close (Thm.trivial cprem))
+                if A aconvc B then SOME (close (Thm.trivial cprem))
                 else
                   (case force (entailment_staged run (inc_simp_depth ctxt) A B) of
                     (Entailed f, _) => SOME (close (f related))
@@ -3162,45 +3173,28 @@ and prove_condition (run: run) ctxt ct =
 
 (* relations compared at a place *)
 
-(*a relation instance, beta-eta normal as the engine keeps relations (a value matched in the
-  term may be an eta-redex); the same term when it is normal already; applied to the
-  instantiation alone it prepares it once for several relations*)
-fun inst_relation (instT, insts) =
-  let val inst = (TVars.map (K Thm.typ_of) instT, Vars.map (K Thm.term_of) insts)
-  in fn R => Envir.beta_eta_contract (Term_Subst.instantiate inst R) end;
-
 fun incr_var inc ((x, i), T) = ((x, i + inc), Logic.incr_tvar inc T);
 
-(*an environment from matching a rule's relation against a position's: it may bind the rule's
+(*an instantiation from matching a rule's relation against a position's: it may set the rule's
   own variables, which lie above maxidx; the term's variables are constants to every match.
-  The match binds a variable of the term that stands under a binder to its own eta-expansion:
+  The match sets a variable of the term that stands under a binder to its own eta-expansion:
   that is the variable itself*)
-fun own_env maxidx (tyenv, tenv) =
-  Vartab.forall (fn (ai as (_, i), (S, T)) => i > maxidx orelse T = TVar (ai, S)) tyenv andalso
-  Vartab.forall (fn (xi as (_, i), (T, u)) =>
-    i > maxidx orelse Envir.eta_contract u aconv Var (xi, T)) tenv;
+fun own_insts maxidx (instT, insts) =
+  TVars.forall (fn (v as ((_, i), _), cT) => i > maxidx orelse Thm.typ_of cT = TVar v) instT andalso
+  Vars.forall (fn (v as ((_, i), _), ct) =>
+    i > maxidx orelse Envir.eta_contract (Thm.term_of ct) aconv Var v) insts;
 
-(*an instantiation extended by a match of its remaining variables (a position-fixed relation)*)
-fun extend_inst ctxt (tyenv, tenv) (instT, insts) =
-  let
-    val normT = Envir.norm_type tyenv;
-    val instT' =
-      Vartab.fold (fn (ai, (S, T)) => TVars.update ((ai, S), Thm.ctyp_of ctxt (normT T))) tyenv
-        instT;
-    val insts' =
-      if Vartab.is_empty tyenv then insts
-      else Vars.build (Vars.fold (fn ((xi, T), ct) => Vars.update ((xi, normT T), ct)) insts);
-  in
-    (instT', Vartab.fold (fn (xi, (T, u)) =>
-      Vars.update ((xi, normT T), Thm.cterm_of ctxt u)) tenv insts')
-  end;
+(*an instantiation extended by a match of its remaining variables (a position-fixed relation):
+  the left side has determined the types of its variables, so nothing in it changes*)
+fun extend_insts (instT', insts') (instT, insts) =
+  (TVars.fold TVars.add instT' instT, Vars.fold Vars.add insts' insts);
 
 (*A and B are the same relation here: as terms, else by their normal forms.  The answer comes
   with the locally assumed propositions of the two normal-form equations, whatever it is;
   kept as a theorem when they are the same, else as an answer*)
 fun same_relation run ctxt A B : bool * int list =
-  if A aconv B then (true, [])
-  else if is_eq_relation A orelse is_eq_relation B then (false, [])
+  if A aconvc B then (true, [])
+  else if is_eq_relation (Thm.term_of A) orelse is_eq_relation (Thm.term_of B) then (false, [])
   else
     let
       val same = #same (cache_of run);
@@ -3212,7 +3206,7 @@ fun same_relation run ctxt A B : bool * int list =
           let
             val eqA = normal_form run ctxt A and eqB = normal_form run ctxt B;
             val answer as (b, dep) =
-              (normal_term A eqA aconv normal_term B eqB, eqs_dep run ctxt [eqA, eqB]);
+              (normal_relation A eqA aconvc normal_relation B eqB, eqs_dep run ctxt [eqA, eqB]);
             val _ =
               same := (if b then add_theorem key (answer, dep) else add_answer run ctxt key answer)
                 (! same);
@@ -3222,7 +3216,7 @@ fun same_relation run ctxt A B : bool * int list =
 (*A entails B here, in the stages and with the locally assumed propositions of
   entailment_staged*)
 fun entails_staged run ctxt A B : (bool * int list) staged =
-  if A aconv B then Answered (true, [])
+  if A aconvc B then Answered (true, [])
   else
     entailment_staged run ctxt A B
     |> map_staged (apfst (fn Entailed _ => true | _ => false));
@@ -3232,10 +3226,10 @@ fun entails_here run ctxt A B = force (entails_staged run ctxt A B);
 (*how U reaches the position's relation, the member n, here: the target, in the stages and
   with the locally assumed propositions of entailment_staged*)
 fun reach_staged (run: run) ctxt U (n: member) : (target option * int list) staged =
-  if is_eq_relation U then Answered (SOME To_Eq, [])
-  else if U aconv rel_term n then Answered (SOME (Into (n, NONE)), [])
+  if is_eq_relation (Thm.term_of U) then Answered (SOME To_Eq, [])
+  else if U aconvc #rel n then Answered (SOME (Into (n, NONE)), [])
   else
-    entailment_staged run ctxt U (rel_term n)
+    entailment_staged run ctxt U (#rel n)
     |> map_staged (apfst (fn Entailed f => SOME (Into (n, SOME f)) | _ => NONE));
 
 fun reach run ctxt U n = force (reach_staged run ctxt U n);
@@ -3249,11 +3243,10 @@ fun instances_at (run: run) ctxt position_fixed (inst, U) N =
   if not position_fixed then [(inst, U)]
   else
     let
-      val thy = Proof_Context.theory_of ctxt;
       fun at R =
-        (case try (Pattern.match thy (U, R)) (Vartab.empty, Vartab.empty) of
-          SOME env =>
-            if own_env (#maxidx run) env then SOME (extend_inst ctxt env inst, R) else NONE
+        (case try Thm.match (U, R) of
+          SOME insts =>
+            if own_insts (#maxidx run) insts then SOME (extend_insts insts inst, R) else NONE
         | NONE => NONE);
     in
       (case at N of
@@ -3349,7 +3342,8 @@ fun ext_covers ctxt (G: ext_cong) (C: ext_cong) =
 
 (* the candidates of the choice *)
 
-(*the rule above maxidx, the two sides of its conclusion, and whether its left side can be
+(*the rule above maxidx, the two sides of its conclusion, its conclusion relation and those of
+  its premises (in the order of #premises), and whether its left side can be
   matched first-order (no applied variable and no abstraction: Thm.first_order_match expands
   the pattern against an abstraction of the term, but not the term against one of the
   pattern); cached by id*)
@@ -3361,26 +3355,17 @@ fun rthm_of (run: run) ctxt (rule: ext_cong) =
         val inc = #maxidx run + 1;
         val rthm = Thm.incr_indexes inc (Thm.transfer' ctxt (#thm rule));
         val concl = Drule.strip_imp_concl (Thm.cprop_of rthm);
+        fun relation R = Thm.cterm_of ctxt (Logic.incr_indexes ([], inc) R);
+        val rels as (kappa, _) =
+          (relation (#concl rule), map (relation o #rel) (#premises rule));
         val sides =
           if is_eq_relation (#concl rule) then Thm.dest_equals concl
-          else
-            let
-              val i = Thm.maxidx_of rthm + 1;
-              val kappa = Logic.incr_indexes ([], inc + i + 1) (#concl rule);
-              val T = Term.domain_type (Term.fastype_of kappa);
-              val pat =
-                Thm.cterm_of ctxt
-                  (Envir.beta_eta_contract (kappa $ Var (("l", i), T) $ Var (("r", i), T)));
-              val (_, insts) = Thm.match (pat, concl);
-              fun side x =
-                the (Vars.get_first (fn ((xi, _), ct) => if xi = (x, i) then SOME ct else NONE)
-                  insts);
-            in (side "l", side "r") end;
+          else Cong_Entailment.dest_statement kappa concl;
         val l = Thm.term_of (#1 sides);
         val fo =
           Pattern.first_order l andalso
           not (Term.exists_subterm (fn Abs _ => true | _ => false) l);
-        val x = (rthm, sides, fo);
+        val x = (rthm, sides, rels, fo);
         val _ = #rthms (cache_of run) := Inttab.update (#id rule, x) (! (#rthms (cache_of run)));
       in x end);
 
@@ -3389,27 +3374,27 @@ type candidate =
   rthm: thm,                                    (*these two from rthm_of*)
   sides: cterm * cterm,
   inst: ctyp TVars.table * cterm Vars.table,    (*from Thm.match and the position match*)
-  kappa: term};                                 (*its conclusion relation, instantiated*)
+  kappa: cterm,                                 (*its conclusion relation, instantiated*)
+  rels: cterm list};                            (*those of its premises, from rthm_of*)
 
 (*the candidates that a rule gives at t0: one for each of its instances at the position; none
   where its left side does not match.  At \<equiv> only rules concluding \<equiv> are asked, which are
   never position-fixed*)
 fun match_rule (run: run) ctxt (rel: rel) t0 (rule: ext_cong) : candidate list =
   let
-    val (rthm, sides, fo) = rthm_of run ctxt rule;
+    val (rthm, sides, (concl, rels), fo) = rthm_of run ctxt rule;
     val inst = if fo then Thm.first_order_match (#1 sides, t0) else Thm.match (#1 sides, t0);
-    val kappa = inst_relation inst (Logic.incr_indexes ([], #maxidx run + 1) (#concl rule));
+    val kappa = Cong_Entailment.inst_relation inst concl;
   in
     (case rel of
-      SOME n => instances_at run ctxt (#position_fixed rule) (inst, kappa) (rel_term n)
+      SOME n => instances_at run ctxt (#position_fixed rule) (inst, kappa) (#rel n)
     | NONE => [(inst, kappa)])
     |> map (fn (inst', kappa') =>
-        {rule = rule, rthm = rthm, sides = sides, inst = inst', kappa = kappa'})
+        {rule = rule, rthm = rthm, sides = sides, inst = inst', kappa = kappa', rels = rels})
   end handle Pattern.MATCH => [];
 
-(*the rule of c at the types of its match, certified anew: a ctyp of Thm.match carries the
-  sorts of its node*)
-fun typed_rule_of (run: run) ctxt
+(*the rule of c at the types of its match*)
+fun typed_rule_of (run: run)
     ({rule, rthm, sides = (l, r), inst = (cinstT, _), ...}: candidate) =
   let
     val typed_rules = #typed_rules (cache_of run);
@@ -3422,7 +3407,7 @@ fun typed_rule_of (run: run) ctxt
         let
           val inc = #maxidx run + 1;
           fun var v = apsnd (Term_Subst.instantiateT instT) (incr_var inc v);
-          val inst = (TVars.map (K (Thm.ctyp_of ctxt)) instT, Vars.empty);
+          val inst = (cinstT, Vars.empty);
           val inst_cterm = Thm.instantiate_cterm inst;
           val x =
             {instT = instT, rthm = Thm.instantiate inst rthm,
@@ -3449,25 +3434,22 @@ fun map_until _ [] = SOME []
 fun examine (run: run) ctxt (rel: rel) (c: candidate) =
   let
     val rule = #rule c;
-    val inc = #maxidx run + 1;
-    val inst_rel = inst_relation (#inst c);
-    fun member_rel R =
-      Option.map (fn m => (SOME m, #dep m)) (member_of run ctxt (Thm.cterm_of ctxt R));
+    fun member_rel R = Option.map (fn m => (SOME m, #dep m)) (member_of run ctxt R);
     (*a premise's relation: none for \<equiv>; the position's own member, with the propositions
       that member rests on, for the position's relation; else its member here*)
-    fun prem_rel (p: premise) =
-      let val R = inst_rel (Logic.incr_indexes ([], inc) (#rel p)) in
-        if is_eq_relation R then SOME (NONE, [])
-        else
+    fun prem_rel R0 =
+      if is_eq_relation (Thm.term_of R0) then SOME (NONE, [])
+      else
+        let val R = Cong_Entailment.inst_relation (#inst c) R0 in
           (case rel of
-            SOME n => if R aconv rel_term n then SOME (rel, #dep n) else member_rel R
+            SOME n => if R aconvc #rel n then SOME (rel, #dep n) else member_rel R
           | NONE => member_rel R)
-      end;
+        end;
     fun cond j =
       prove_condition run ctxt
         (Thm.instantiate_beta_cterm (#inst c) (Thm.cprem_of (#rthm c) (j + 1)));
   in
-    (case map_until prem_rel (#premises rule) of
+    (case map_until prem_rel (#rels c) of
       NONE => NONE
     | SOME prels =>
         (case map_until cond (#conds rule) of
@@ -3600,22 +3582,22 @@ fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken optio
     val k = Vector.length cands;
     fun cand c = Vector.sub (cands, c);
     val cs = 0 upto k - 1;
-    fun is_position kappa = (case rel of SOME n => kappa aconv rel_term n | NONE => true);
+    fun is_position kappa = (case rel of SOME n => kappa aconvc #rel n | NONE => true);
     (*the relations: 0 the position's, then the other conclusion relations in the order of the
       candidates, each once*)
     val others =
       fold (fn c => fn ks =>
           let val kappa = #kappa (cand c)
-          in if is_position kappa orelse member (op aconv) ks kappa then ks else ks @ [kappa] end)
+          in if is_position kappa orelse member (op aconvc) ks kappa then ks else ks @ [kappa] end)
         cs [];
     val m = 1 + length others;
-    fun relation i = if i = 0 then rel_term (the rel) else nth others (i - 1);
+    fun relation i = if i = 0 then #rel (the rel) else nth others (i - 1);
     val rel_index =
       Vector.tabulate (k, fn c =>
         let val kappa = #kappa (cand c)
-        in if is_position kappa then 0 else 1 + find_index (fn k' => k' aconv kappa) others end);
+        in if is_position kappa then 0 else 1 + find_index (fn k' => k' aconvc kappa) others end);
     fun rel_of c = Vector.sub (rel_index, c);
-    fun eq_rel i = i > 0 andalso is_eq_relation (relation i);
+    fun eq_rel i = i > 0 andalso is_eq_relation (Thm.term_of (relation i));
     fun specific (c, d) = c <> d andalso more_specific run thy (cand c) (cand d);
     val pairs =
       maps (fn i => map_filter (fn j => if i = j then NONE else SOME (i, j)) (0 upto m - 1))
@@ -3768,7 +3750,7 @@ fun choose (run: run) (rel: rel) (entry: ext_entry) ctxt t0 : int * (taken optio
         val rule = #rule x;
         val {prels, conds, ...} = the (Array.sub (exam_result, c));
       in
-        {rule = rule, typed = typed_rule_of run ctxt x, insts = #2 (#inst x),
+        {rule = rule, typed = typed_rule_of run x, insts = #2 (#inst x),
           conds = conds, prels = prels, target = the (Array.sub (target, rel_of c))}
       end;
   in
@@ -3793,7 +3775,7 @@ fun done run ctxt (rel: rel) descent eq_complete own_dep form =
   if is_none rel andalso descent andalso all_plain form then plain
   else if kept_arg form then Mark (skel0, Open form)  (*a level of the walk: no Done holds a Kept*)
   else
-    Mark (skel0, Done {rels = the_list (Option.map rel_term rel),
+    Mark (skel0, Done {rels = the_list (Option.map #rel rel),
       eq_complete = is_none rel orelse eq_complete,
       descent = descent, dep = assumed_part run ctxt own_dep form, made = set_here run ctxt,
       form = form});
@@ -3803,12 +3785,12 @@ fun done run ctxt (rel: rel) descent eq_complete own_dep form =
 fun weakened run ctxt (rel: rel) descent form =
   if kept_arg form then Mark (skel0, Open form)
   else
-    Mark (skel0, Done {rels = the_list (Option.map rel_term rel), eq_complete = is_none rel,
+    Mark (skel0, Done {rels = the_list (Option.map #rel rel), eq_complete = is_none rel,
       descent = descent, dep = assumed_numbers run ctxt, made = set_here run ctxt, form = form});
 
 (*a difference from the valid record old found no step: the record grows*)
 fun grow (old: node) (Mark (s, Done new)) =
-      Mark (s, Done {rels = merge (op aconv) (#rels new, #rels old),
+      Mark (s, Done {rels = merge (op aconvc) (#rels new, #rels old),
         eq_complete = #eq_complete new orelse #eq_complete old,
         descent = #descent new orelse #descent old,
         dep = merge (op =) (#dep new, #dep old), made = #made new, form = #form new})
@@ -3882,7 +3864,7 @@ datatype view =
     Skip_plain                (*nothing to do; the mark is plain: today's NONE*)
   | Skip of mark              (*nothing to do; the subterm keeps this mark*)
   | As_is                     (*no claim at the root: work on the given knowledge*)
-  | Visit of {know: mark, tried: term list option, prior: node option, descent_done: bool};
+  | Visit of {know: mark, tried: cterm list option, prior: node option, descent_done: bool};
     (*the difference (tried = SOME rels), or a mark not valid here; prior: the valid record a
       difference starts from*)
 
@@ -3908,7 +3890,7 @@ fun consult run ctxt (rel: rel) skel ext t =
         (*rules of relations that did not reach rels there may reach them here: all are tried*)
         Visit {know = Mark (skel0, Open form), tried = SOME [], prior = NONE,
           descent_done = false}
-      else if (case rel of NONE => eq_complete | SOME n => member (op aconv) rels (rel_term n))
+      else if (case rel of NONE => eq_complete | SOME n => member (op aconvc) rels (#rel n))
       then Skip (Mark (skel, ext))
       else
         Visit {know = Mark (skel0, Open form), tried = SOME rels, prior = SOME node,
@@ -3944,7 +3926,7 @@ fun entry_with_rules_at (rel: rel) tab h =
 (*the rule's right side, with its own variables*)
 fun rhs_of_rrule ({thm, relation, ...}: rrule) =
   (case relation of
-    SOME {rhs, ...} => rhs
+    SOME {rhs, ...} => Thm.term_of rhs
   | NONE => #2 (Logic.dest_equals (Logic.strip_imp_concl (Thm.prop_of thm))));
 
 (*a Var of today's skeleton or of an Env resolved; Kept leaves stay*)
@@ -4141,17 +4123,16 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
       reaches n and rewrites*)
     fun rel_rew_at n (rrule as {thm = thm0, lhs, elhs = elhs0, extra, fo, relation, ...}: rrule) =
       let
-        val {rel = U0, rhs = r0, position_fixed} = the relation;
+        val {rel = U0, lhs = l0, rhs = r0, position_fixed} = the relation;
         val thm = Thm.transfer' ctxt thm0;
-        val elhs = Thm.transfer_cterm' ctxt elhs0;
         val inc = if maxt = ~1 orelse not extra then 0 else maxt + 1;
-        val (rthm, elhs') =
-          if inc = 0 then (thm, elhs)
-          else (Thm.incr_indexes inc thm, Thm.incr_indexes_cterm inc elhs);
+        val rthm = Thm.incr_indexes inc thm;
+        fun raised ct = Thm.incr_indexes_cterm inc (Thm.transfer_cterm' ctxt ct);
+        val elhs' = raised elhs0;
         val insts0 =
           if fo then Thm.first_order_match (elhs', eta_t') else Thm.match (elhs', eta_t');
         val _ = tick run Simp_Stats.Relation_Rule_Tries;
-        val U1 = inst_relation insts0 (Logic.incr_indexes ([], inc) U0);
+        val U1 = Cong_Entailment.inst_relation insts0 (raised U0);
         val instances = instances_at run ctxt position_fixed (insts0, U1);
         fun same_conditions insts insts' =
           eq_list (op aconv)
@@ -4161,14 +4142,13 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
         fun failed_before (insts, U) =
           these tried |> exists (fn rho =>
             instances rho |> exists (fn (insts', U') =>
-              (U' aconv U orelse same_conditions insts insts') andalso
+              (U' aconvc U orelse same_conditions insts insts') andalso
                 #1 (entails_here run ctxt U' rho)));
         fun step insts U target =
           let
             val thm' = Thm.instantiate insts (Thm.rename_boundvars lhs eta_t rthm);
-            fun cert t = Thm.cterm_of ctxt (Logic.incr_indexes ([], inc) t);
-            val L = Thm.instantiate_cterm insts (cert lhs);
-            val R = Thm.instantiate_cterm insts (cert r0);
+            val L = Thm.instantiate_cterm insts (raised l0);
+            val R = Thm.instantiate_cterm insts (raised r0);
             val rhs_ref = Unsynchronized.ref R;
             (*the proved statement counts only as U L R2: the prover may have
               instantiated the right side, but no variable of the term*)
@@ -4176,11 +4156,10 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
               if Thm.prop_of thm2 aconv Thm.concl_of thm' then SOME (thm2, Thm.term_of R)
               else
                 let
-                  val T = Thm.typ_of_cterm R;
                   val i = Int.max (Thm.maxidx_of thm2, Thm.maxidx_of thm') + 1;
-                  val r = (("r", i), T);
-                  val pat =
-                    Thm.cterm_of ctxt (Envir.beta_eta_contract (U $ Thm.term_of L $ Var r));
+                  val cr = Thm.var (("r", i), Thm.ctyp_of_cterm R);
+                  val r = dest_Var (Thm.term_of cr);
+                  val pat = Cong_Entailment.statement_of U (L, cr);
                   fun only_r (instT2, insts2) =
                     TVars.forall (fn (v, cT) => Thm.typ_of cT = TVar v) instT2 andalso
                     Vars.forall (fn (v, ct) =>
@@ -4223,7 +4202,7 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
                     (case step insts U target of
                       NONE => try_instances (filter_out (same_conditions insts o #1) rest)
                     | some => some));
-      in try_instances (instances (rel_term n)) end;
+      in try_instances (instances (#rel n)) end;
 
     fun rel_rew rrule = (case rel of SOME n => rel_rew_at n rrule | NONE => NONE);
 
@@ -4570,7 +4549,7 @@ fun same_choice run ctxt (a: taken) (c: taken) =
     fun same_rel (NONE: rel, NONE: rel) = true
       | same_rel (SOME n1, SOME n2) =
           pointer_eq (n1, n2) orelse
-          let val (b, d) = same_relation run ctxt (rel_term n1) (rel_term n2)
+          let val (b, d) = same_relation run ctxt (#rel n1) (#rel n2)
           in dep := d @ ! dep; b end
       | same_rel _ = false;
     fun same_target (To_Eq, To_Eq) = true
