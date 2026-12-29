@@ -800,13 +800,18 @@ fun leave_out_given ctxt rews =
       let
         val (conds, concl) = Logic.strip_horn (Thm.prop_of th);
         val (conds', concl') = Logic.strip_horn (Thm.prop_of th');
-        fun among_conds [] _ = true
-          | among_conds (t :: ts) env =
-              conds |> exists (fn cond =>
-                among_conds ts (Pattern.match thy (t, cond) env) handle Pattern.MATCH => false);
+        (*each condition takes the first one that it matches, searching from after the one taken
+          last and then from the start; going back to try another could take exponential time*)
+        fun among_conds [] _ _ = true
+          | among_conds (t :: ts) conds env =
+              (case get_index (fn cond => try (Pattern.match thy (t, cond)) env) conds of
+                SOME (i, env') =>
+                  let val (before, after) = chop (i + 1) conds
+                  in among_conds ts (after @ before) env' end
+              | NONE => false);
       in
         Pattern.equiv thy (concl', concl) andalso
-        among_conds conds' (Pattern.match thy (concl', concl) (Vartab.empty, Vartab.empty))
+        among_conds conds' conds (Pattern.match thy (concl', concl) (Vartab.empty, Vartab.empty))
       end;
   in filter_out (fn th => exists (same_rule th) given) rews end;
 
