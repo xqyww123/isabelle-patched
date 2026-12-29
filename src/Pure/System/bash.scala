@@ -354,6 +354,12 @@ object Bash {
       super.stop()
     }
 
+    private def kill(uuid: UUID.T): Unit =
+      for (process <- _processes.value.get(uuid)) {
+        debug("kill", description = process.description, message = "(uuid=" + uuid + ")")
+        process.terminate()
+      }
+
     override def handle(connection: isabelle.Server.Connection): Unit = {
       def reply(chunks: List[String]): Unit =
         try { connection.write_byte_message(chunks.map(Bytes.apply)) }
@@ -381,11 +387,7 @@ object Bash {
       connection.read_byte_message().map(_.map(_.text)) match {
         case None =>
 
-        case Some(List(Bash.server_kill, UUID(uuid))) =>
-          for (process <- _processes.value.get(uuid)) {
-            debug("kill", description = process.description, message = "(uuid=" + uuid + ")")
-            process.terminate()
-          }
+        case Some(List(Bash.server_kill, UUID(uuid))) => kill(uuid)
 
         case Some(List(Bash.server_run, script, input, cwd, putenv,
             Value.Boolean(redirect), Value.Seconds(timeout), description)) =>
@@ -420,19 +422,24 @@ object Bash {
                   if (timeout.is_zero) Watchdog.none
                   else Watchdog(timeout, _ => { is_timeout = true; true })
 
-                Exn.capture { process.result(input = input, watchdog = watchdog, strict = false) }
-                match {
+                val outcome =
+                  Exn.capture { process.result(input = input, watchdog = watchdog, strict = false) }
+
+                // before the reply: a close after the result must not kill
+                _processes.change(processes => processes - uuid)
+
+                outcome match {
                   case Exn.Exn(exn) =>
                     reply_failure(exn, uuid = Some(uuid), description = description)
                   case Exn.Res(res) =>
                     val result = if (!res.ok && is_timeout) res.timeout_rc else res
                     reply_result(result, uuid, description = description)
                 }
-
-                _processes.change(provers => provers - uuid)
               }
 
+              // a close before the result: the client gave the process up
               connection.await_close()
+              kill(uuid)
           }
 
         case Some(_) => reply_failure(ERROR("Bash server: bad protocol message"))
