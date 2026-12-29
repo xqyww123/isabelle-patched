@@ -49,10 +49,13 @@ fun includes raw_includes lthy =
 fun context_begin_nested_cmd raw_includes raw_elems gthy =
   gthy
   |> Context.cases Named_Target.theory_init Local_Theory.assert
-  |> includes raw_includes
-  |> Expression.read_declaration ([], []) I raw_elems
-  |> (#4 o fst)
-  |> Proof_Context.merge_marks
+  |> (fn lthy => lthy
+    |> Proof_Context.set_header true
+    |> includes raw_includes
+    |> Expression.read_declaration ([], []) I raw_elems
+    |> (#4 o fst)
+    |> Proof_Context.merge_marks
+    |> Proof_Context.restore_header lthy)
   |> Local_Theory.begin_nested
   |> snd;
 

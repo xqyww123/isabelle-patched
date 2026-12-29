@@ -179,6 +179,9 @@ sig
   val is_stmt: Proof.context -> bool
   val set_stmt: bool -> Proof.context -> Proof.context
   val restore_stmt: Proof.context -> Proof.context -> Proof.context
+  val is_header: Proof.context -> bool
+  val set_header: bool -> Proof.context -> Proof.context
+  val restore_header: Proof.context -> Proof.context -> Proof.context
   val add_thms_dynamic: binding * (Context.generic -> thm list) ->
     Proof.context -> string * Proof.context
   val add_thms_lazy: string -> (binding * thm list lazy) -> Proof.context -> Proof.context
@@ -1532,6 +1535,14 @@ val inner_stmt = Config.declare_bool ("inner_stmt", \<^here>) (K false);
 fun is_stmt ctxt = Config.get ctxt inner_stmt;
 val set_stmt = Config.put inner_stmt;
 val restore_stmt = set_stmt o is_stmt;
+
+
+(* header of a context block *)
+
+val inner_header = Config.declare_bool ("inner_header", \<^here>) (K false);
+fun is_header ctxt = Config.get ctxt inner_header;
+val set_header = Config.put inner_header;
+val restore_header = set_header o is_header;
 
 
 (* facts *)
