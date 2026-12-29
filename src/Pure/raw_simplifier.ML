@@ -93,7 +93,7 @@ sig
       so a handler must give the same rules for the same theorem.  A simpset leaves out a
       rule that one of its own conditions gives already (A \<Longrightarrow> A \<equiv> True): for each condition A
       of a rule it calls the handlers on A \<Longrightarrow> A, and drops their context changes and
-      exceptions.  mksimps and mksimps_context return all rules.
+      exceptions.  mksimps_context returns all rules, mksimps only those of \<equiv>.
     (7) In mutual mode (asm_full_simp_tac: simp, auto, clarsimp), context data written while
       assuming premise P stays visible but must not be used while P itself is simplified,
       after P is rewritten, and when P \<Longrightarrow> C is rebuilt.  Code taking theorems from such
@@ -238,7 +238,9 @@ sig
   val compared_choices: unit -> int
   val checked_finishes: unit -> int
   val simp_trace_depth_limit: int Config.T
-  val simp_loop_detection: bool Config.T
+  val simp_loop_detection: string Config.T
+  exception LOOP
+  val catch_loop: (unit -> 'a) -> (unit -> 'a) -> unit -> 'a
   (*reset_simp_depth ctxt: ctxt with its simpset at simp depth 0, as outside any simplification,
     and a new exceeded flag.  A simplification started with it inside another one counts its
     depth from 0 again, so simp_depth_limit treats it as one started outside, and its tracing
@@ -1045,9 +1047,9 @@ fun turn_round ctxt U thm =
 
 (*extended_cong: the rules of a relation U from  conds \<Longrightarrow> U l r.  Without a registered
   relation reading it, today's error.  No rule when r has variables that l, conds and U lack,
-  or when l is a variable.  orient: for a premise, as orient_rrule; where reorient would turn
-  it round, the symmetry rule of U turns it, and without one there is no rule.  The companion
-  (l U r) \<equiv> True of the mksimps function always remains*)
+  when l is a variable, or when l and r are equal.  orient: for a premise, as orient_rrule;
+  where reorient would turn it round, the symmetry rule of U turns it, and without one there is
+  no rule.  The companion (l U r) \<equiv> True of the mksimps function always remains*)
 fun rel_rrules {orient} ctxt (thm, name) =
   let
     fun rule th =
@@ -1070,7 +1072,8 @@ fun rel_rrules {orient} ctxt (thm, name) =
             val rrules =
               if perm then [rrule]
               else if
-                rewrite_rule_extra_vars (U :: prems) l r orelse is_Var (Thm.term_of elhs)
+                rewrite_rule_extra_vars (U :: prems) l r orelse is_Var (Thm.term_of elhs) orelse
+                Thm.term_of elhs aconv Envir.eta_contract r
               then []
               else [rrule];
           in {rel = U, lhs = l, rhs = r, prems = prems, perm = perm, rrules = rrules} end);
@@ -1750,20 +1753,117 @@ structure Hashed_Termtab =
 fun hashed t = (key_hash NONE t, t);
 
 
+(* marks (extended_cong) *)
+
+(*the knowledge handed down with a subterm (as two arguments skel, ext), and the mark handed back
+  up with a result (Mark (skel, ext)); a mark never enters a theorem*)
+datatype ext =
+    Today                     (*skel is today's skeleton: skel0 fresh, a Var plain*)
+  | Env of mark Vars.table    (*skel is part of a right side; a Var is read in the table,
+                                plain when absent*)
+  | Open of form              (*skel = skel0; no claim at the root; the parts as the form says*)
+  | Done of node              (*skel = skel0; a recorded mark*)
+  | Kept of mark              (*skel = skel0; a leaf of the post-processing walk*)
+and form =
+    Parts_plain               (*the parts are those a plain mark of this term gives*)
+  | App of mark * mark        (*function part, argument*)
+  | Body of mark              (*the body of an abstraction*)
+and mark = Mark of term * ext (*a datatype, not a pair: a pair argument of Same, Kept, Skip would
+                                be packed into the constructor's cell and rebuilt by a match*)
+withtype node =
+ {rels: term list,            (*the relations at which this very term is known to make no step
+                                here; [] when it was left at \<equiv>*)
+  eq_complete: bool,          (*simplifying the term at \<equiv> also makes no step*)
+  descent: bool,              (*today's descent handled the node*)
+  dep: int list,              (*the locally assumed propositions, by number, that the decisions
+                                below rest on*)
+  made: int,                  (*the set of assumed propositions where the mark was made*)
+  form: form};
+
+(*the same knowledge*)
+fun eq_mark (m1 as Mark (s1, e1), m2 as Mark (s2, e2)) =
+  pointer_eq (m1, m2) orelse s1 = s2 andalso eq_ext (e1, e2)
+and eq_ext (Today, Today) = true
+  | eq_ext (Env tab1, Env tab2) =
+      eq_list (eq_pair (op =) eq_mark) (Vars.dest tab1, Vars.dest tab2)
+  | eq_ext (Open f1, Open f2) = eq_form (f1, f2)
+  | eq_ext (Done n1, Done n2) =
+      #rels n1 = #rels n2 andalso #eq_complete n1 = #eq_complete n2 andalso
+      #descent n1 = #descent n2 andalso #dep n1 = #dep n2 andalso #made n1 = #made n2 andalso
+      eq_form (#form n1, #form n2)
+  | eq_ext (Kept m1, Kept m2) = eq_mark (m1, m2)
+  | eq_ext _ = false
+and eq_form (Parts_plain, Parts_plain) = true
+  | eq_form (App (f1, a1), App (f2, a2)) = eq_mark (f1, f2) andalso eq_mark (a1, a2)
+  | eq_form (Body m1, Body m2) = eq_mark (m1, m2)
+  | eq_form _ = false;
+
+
 (* loop detection *)
 
 (*A rewrite step at the root of a term u (a rule or simproc instance applied by rewritec) is in
   progress while the simplifier simplifies its result.  A step made at u while a step at u is in
-  progress, at the same relation and under the same simpset value, starts a computation that
-  contains itself, which does not end.  The steps from the earlier one on wait for each other.  If
+  progress starts a computation that contains itself, which does not end, if
+
+  - u is the same term, names of bound variables included, at the same relation, under the same
+    simpset value and the same fixed variables;
+  - since the simplifier began to look for the rule of the earlier step, no simproc and no
+    congproc has given a rule, in this call or, on a context derived from that of this call, in
+    one started inside it.  Such a procedure may have a state and give no rule the next time; and
+  - extended_cong: the two steps give the same term with the same marks, and the call's cache
+    has not changed since the earlier one.  A mark made under a premise can hold where the
+    premise is not assumed, so that a later round skips what an earlier one rewrote.  With more
+    in the cache, a later round can get an answer that rests on other assumed propositions, or
+    make a choice again from answers that were not there, and mark its terms otherwise.  So a
+    loop that adds to the cache is found one round later, and one that changes it in every
+    round (two choices that replace each other, see select) is not found.
+
+  This assumes, within one call: a function that the simplifier was given (a simproc, congproc,
+  solver, condition solver, subgoaler, looper, mksimps function or handler, the term order),
+  called twice on the same arguments, answers the second time as the first, and no simproc or
+  congproc gives a rule inside, if none has given one, in the sense of the second point, since
+  the first call began.
+
+  The steps from the earlier one on wait for each other.  With simp_loop_detection = "skip": if
   they are all at one position, a cycle from u back to u, their least term in the simpset's term
   order is left as it is and the simplification goes on; otherwise u recurs inside its own
   result, which has no normal form: an error, after the open Simp_Steps counters are filled as
-  an endless run fills them.  Beta is no step, but a beta at the root continues the position.*)
+  an endless run fills them.  With "error": the exception LOOP in both cases.
 
-val simp_loop_detection = Config.declare_bool ("simp_loop_detection", \<^here>) (K true);
+  Beta is no step, but a beta at the root continues the position.*)
 
-datatype step_source = By_Beta | By_Rule of Thm_Name.T | By_Proc of string;
+val simp_loop_detection = Config.declare_string ("simp_loop_detection", \<^here>) (K "none");
+
+exception LOOP;
+
+(*f (), or g () if f () raises LOOP; for libraries that cannot name the exception*)
+fun catch_loop f g () = f () handle LOOP => g ();
+
+fun detects_loops ctxt =
+  (case Config.get ctxt simp_loop_detection of
+    "none" => false
+  | "" => false
+  | "skip" => true
+  | "error" => true
+  | bad =>
+      error ("Bad value " ^ quote bad ^ " of " ^ Config.name_of simp_loop_detection ^
+        ": expected \"none\", \"skip\" or \"error\""));
+
+(*made by the outermost call that detects loops and carried by the contexts derived from its own;
+  renewed whenever a simproc or congproc gives a rule on one of them; NONE: the context comes from
+  no such call*)
+structure Procedure_Stamp = Proof_Data
+(
+  type T = stamp Unsynchronized.ref option;
+  fun init _ = NONE;
+);
+
+fun procedure_gave_rule ctxt =
+  Option.app (fn r => r := stamp ()) (Procedure_Stamp.get ctxt);
+
+val procedure_stamp = Option.map ! o Procedure_Stamp.get;
+
+datatype step_source = By_Beta | By_Rule of Thm_Name.T;
 
 (*a rewrite step in progress*)
 type loop_step =
@@ -1771,29 +1871,41 @@ type loop_step =
   first: int,             (*the id of the first step in progress at its position*)
   rel: term option,       (*the relation of the position; NONE: \<equiv>*)
   term: term,             (*what rewritec was given, eta-contracted*)
-  source: step_source,
+  result: term,           (*what the step made of it*)
+  know: mark,             (*the marks of the result*)
+  unchanged: unit -> bool,
+    (*extended_cong: the call's cache holds what it held when the step was made*)
+  name: Thm_Name.T,       (*of its rule*)
   prop: unit -> term};    (*its statement, for the texts*)
 
 (*a call of rewrite_cterm: whether its warning is shown (its caller's context is visible) and
-  whether it was given; its steps in progress, newest first, which hold in contexts with the
-  simpset under which they were made; current: what a visit is given that continues the position
-  of the newest step*)
+  whether it was given; its steps in progress, newest first, which hold while the simpset, the
+  names of the fixed variables and the Procedure_Stamp are those under which they were made;
+  current: what a visit is given that continues the position of the newest step*)
 structure Loop_Steps = Proof_Data
 (
   type T =
    {visible: bool, warned: bool Unsynchronized.ref,
-    simpset: simpset, steps: loop_step list, index: loop_step list Hashed_Termtab.table,
+    simpset: simpset, names: Name.context, stamp: stamp option,
+    steps: loop_step list, index: loop_step list Hashed_Termtab.table,
     current: cterm option} option;
   fun init _ = NONE;
 );
 
 (*ctxt at the beginning of a call; visible: its caller's context is*)
 fun start_loop_detection visible ctxt =
-  Loop_Steps.put
-    (if Config.get ctxt simp_loop_detection then
-      SOME {visible = visible, warned = Unsynchronized.ref false, simpset = simpset_of ctxt,
-        steps = [], index = Hashed_Termtab.empty, current = NONE}
-     else NONE) ctxt;
+  if detects_loops ctxt then
+    let
+      val ctxt' = ctxt
+        |> is_none (Procedure_Stamp.get ctxt) ?
+          Procedure_Stamp.put (SOME (Unsynchronized.ref (stamp ())));
+    in
+      ctxt' |> Loop_Steps.put (SOME
+       {visible = visible, warned = Unsynchronized.ref false,
+        simpset = simpset_of ctxt, names = Variable.names_of ctxt, stamp = procedure_stamp ctxt',
+        steps = [], index = Hashed_Termtab.empty, current = NONE})
+    end
+  else ctxt |> is_some (Loop_Steps.get ctxt) ? Loop_Steps.put NONE;
 
 exception LEAVE of int;  (*the id of the step whose term is left*)
 
@@ -1801,15 +1913,11 @@ fun term_text ctxt t =
   let val s = Syntax.string_of_term ctxt t
   in (case t of _ $ _ => quote s | Abs _ => quote s | _ => s) end;
 
-fun step_line ctxt ({prop, source, ...}: loop_step) =
+fun step_line ctxt ({prop, name, ...}: loop_step) =
   "  " ^ Syntax.string_of_term ctxt (prop ()) ^
-    (case source of
-      By_Rule name =>
-        (*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
-        if Thm_Name.is_empty name orelse name = ("??.unknown", 0) then ""
-        else "  (rule " ^ quote (Global_Theory.print_thm_name ctxt name) ^ ")"
-    | By_Proc name => "  (simproc " ^ quote name ^ ")"
-    | By_Beta => "");
+    (*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
+    (if Thm_Name.is_empty name orelse name = ("??.unknown", 0) then ""
+     else "  (rule " ^ quote (Global_Theory.print_thm_name ctxt name) ^ ")");
 
 fun steps_text ctxt head steps =
   cat_lines (head (length steps = 1) :: map (step_line ctxt) steps);
@@ -1830,31 +1938,41 @@ fun recur_text ctxt u steps =
       (if one then "this rewrite step needs " else "these rewrite steps need ") ^
       term_text ctxt u ^ " simplified again:") steps;
 
-(*a rewrite step of rewritec from t1 to t2 at the relation rel, in a visit given t: continue with
-  a context that has it in progress, which then simplifies t2 (the same cterm); leave (): what the
-  visit gives if its step is not made*)
-fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
+(*a rewrite step of rewritec from t1 to t2 at the relation rel, in a visit given t; know: the
+  marks of t2; watch (): a test whether the call's cache still holds what it holds now; began:
+  the procedure_stamp before rewritec, so that a step in whose search a procedure gave a rule
+  holds for no later one.  continue with a context that has it in progress, which then
+  simplifies t2 (the same cterm); leave (): what the visit gives if its step is not made*)
+fun rewrite_step ctxt rel t t1 t2 know watch began source prop continue leave =
   (case Loop_Steps.get ctxt of
     NONE => continue ctxt
-  | SOME {visible, warned, simpset, steps, index, current} =>
+  | SOME {visible, warned, simpset, names, stamp, steps, index, current} =>
       let
         val ss = simpset_of ctxt;
+        val names' = Variable.names_of ctxt;
         val (steps, index, current) =
-          if pointer_eq (simpset, ss) then (steps, index, current)
+          if pointer_eq (simpset, ss) andalso pointer_eq (names, names') andalso
+            stamp = procedure_stamp ctxt
+          then (steps, index, current)
           else ([], Hashed_Termtab.empty, NONE);
         val continuing = (case current of SOME c => pointer_eq (c, t) | NONE => false);
         fun put steps' index' current' =
-          Loop_Steps.put (SOME {visible = visible, warned = warned, simpset = ss,
+          Loop_Steps.put (SOME
+           {visible = visible, warned = warned, simpset = ss, names = names', stamp = began,
             steps = steps', index = index', current = SOME current'}) ctxt;
       in
         (case source of
           By_Beta => if continuing then continue (put steps index t2) else continue ctxt
-        | _ =>
+        | By_Rule name =>
             let
               val u = Envir.eta_contract (Thm.term_of t1);  (*the step's term*)
               val key = hashed u;
+              (*the index ignores names of bound variables*)
               val found =
-                find_first (fn s => eq_option (op aconv) (#rel s, rel))
+                find_first (fn s =>
+                    #term s = u andalso #rel s = rel andalso
+                    #result s = Thm.term_of t2 andalso eq_mark (#know s, know) andalso
+                    #unchanged s ())
                   (Hashed_Termtab.lookup_list index key);
             in
               (case found of
@@ -1863,7 +1981,8 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
                     val id = (case steps of [] => 0 | s :: _ => #id s + 1);
                     val first = if continuing then #first (hd steps) else id;
                     val step =
-                      {id = id, first = first, rel = rel, term = u, source = source, prop = prop};
+                      {id = id, first = first, rel = rel, term = u, result = Thm.term_of t2,
+                        know = know, unchanged = watch (), name = name, prop = prop};
                   in
                     continue (put (step :: steps) (Hashed_Termtab.cons_list (key, step) index) t2)
                       handle LEAVE i => if i = id then leave () else raise LEAVE i
@@ -1877,7 +1996,9 @@ fun rewrite_step ctxt rel t t1 t2 source prop continue leave =
                         EQUAL => Term_Ord.fast_term_ord (#term s1, #term s2)
                       | order => order);
                   in
-                    if continuing andalso id0 >= #first (hd steps) then
+                    if Config.get ctxt simp_loop_detection = "error" then
+                      (cond_tracing ctxt (fn () => recur_text ctxt u waiting); raise LOOP)
+                    else if continuing andalso id0 >= #first (hd steps) then
                       let
                         val least =
                           foldl1 (fn (s1, s2) => if is_less (ord (s2, s1)) then s2 else s1) waiting;
@@ -1960,31 +2081,6 @@ type rel = member option;
 fun rel_term (n: member) = Thm.term_of (#rel n);
 
 (* marks *)
-
-(*the knowledge handed down with a subterm (as two arguments skel, ext), and the mark handed back
-  up with a result (Mark (skel, ext)); a mark never enters a theorem*)
-datatype ext =
-    Today                     (*skel is today's skeleton: skel0 fresh, a Var plain*)
-  | Env of mark Vars.table    (*skel is part of a right side; a Var is read in the table,
-                                plain when absent*)
-  | Open of form              (*skel = skel0; no claim at the root; the parts as the form says*)
-  | Done of node              (*skel = skel0; a recorded mark*)
-  | Kept of mark              (*skel = skel0; a leaf of the post-processing walk*)
-and form =
-    Parts_plain               (*the parts are those a plain mark of this term gives*)
-  | App of mark * mark        (*function part, argument*)
-  | Body of mark              (*the body of an abstraction*)
-and mark = Mark of term * ext (*a datatype, not a pair: a pair argument of Same, Kept, Skip would
-                                be packed into the constructor's cell and rebuilt by a match*)
-withtype node =
- {rels: term list,            (*the relations at which this very term is known to make no step
-                                here; [] when it was left at \<equiv>*)
-  eq_complete: bool,          (*simplifying the term at \<equiv> also makes no step*)
-  descent: bool,              (*today's descent handled the node*)
-  dep: int list,              (*the locally assumed propositions, by number, that the decisions
-                                below rest on*)
-  made: int,                  (*the set of assumed propositions where the mark was made*)
-  form: form};
 
 val dVar = Var (("", 0), dummyT);
 
@@ -2284,6 +2380,7 @@ type run =
   maxidx: int,                                  (*of the term being simplified*)
   ext: ext_run option,                          (*exactly when the simpset has extended rules*)
   stats: Simp_Stats.T option,                   (*the counters; NONE: not counting*)
+  stamp_ref: stamp Unsynchronized.ref option,   (*the Procedure_Stamp of the call*)
   observe: cterm list * cterm -> Proof.context -> unit};
     (*told each step of mut_impc that rewrites the conclusion after the premises: the premises,
       the last first, the conclusion, the context; nothing in a call of rewrite_cterm*)
@@ -2298,22 +2395,34 @@ fun ext_of (run: run) =
 (*run with the prover given and the counters of ctxt*)
 fun run_with (run: run) prover ctxt : run =
   {mode = #mode run, prover = prover, maxidx = #maxidx run, ext = #ext run,
-    stats = Simp_Stats.get ctxt, observe = #observe run};
+    stats = Simp_Stats.get ctxt, stamp_ref = #stamp_ref run, observe = #observe run};
 
 fun cache_of run = #cache (ext_of run);
+
+(*a test whether the call's cache still holds the answers and choices that it holds now (the
+  loop detection); what its other tables hold does not depend on when it is asked*)
+fun cache_unchanged (run: run) =
+  (case #ext run of
+    NONE => K true
+  | SOME {cache = {conditions, normal_forms, members, entails, same, kept, ...}, ...} =>
+      let
+        fun test r = let val x = ! r in fn () => pointer_eq (x, ! r) end;
+        val tests =
+          [test conditions, test normal_forms, test members, test entails, test same, test kept];
+      in fn () => forall (fn f => f ()) tests end);
 
 (*ctxt in which a term left by the loop detection gives no warning*)
 fun without_loop_warning ctxt =
   (case Loop_Steps.get ctxt of
-    SOME {warned, simpset, steps, index, current, ...} =>
+    SOME {warned, simpset, names, stamp, steps, index, current, ...} =>
       Loop_Steps.put
-        (SOME {visible = false, warned = warned, simpset = simpset, steps = steps, index = index,
-          current = current}) ctxt
+        (SOME {visible = false, warned = warned, simpset = simpset, names = names, stamp = stamp,
+          steps = steps, index = index, current = current}) ctxt
   | NONE => ctxt);
 
 (*f with counters of its own, its steps and calls counted alone within the room that the bounds of
-  ctxt leave; NONE when either room runs out; the cache put back after it; no loop warning from it
-  (the debug comparisons)*)
+  ctxt leave; NONE when either room runs out or LOOP is raised; the cache put back after it; no
+  loop warning from it (the debug comparisons)*)
 fun apart (run: run) ctxt f =
   let
     val restore = snapshot (cache_of run);
@@ -2325,7 +2434,8 @@ fun apart (run: run) ctxt f =
       (Simp_Steps.limited_alone (within Simp_Steps.room)
         (Simp_Calls.limited_alone (within Simp_Calls.room) counted) (without_loop_warning ctxt)
         |> Option.join)
-        handle exn => (restore (); Exn.reraise exn);
+        handle LOOP => NONE
+          | exn => (restore (); Exn.reraise exn);
   in restore (); x end;
 
 (*the slot of a context in a call: the call, the premise list it describes (compared by
@@ -4100,7 +4210,8 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
               in case res of
                 NONE => (cond_tracing' ctxt simp_debug (fn () => "FAILED"); proc_rews ps)
               | SOME raw_thm =>
-                  (cond_tracing ctxt (fn () =>
+                  (procedure_gave_rule ctxt;
+                   cond_tracing ctxt (fn () =>
                      print_thm0 ctxt ("Procedure " ^ quote name ^ " produced rewrite rule:") raw_thm);
                    (case rews true (mk_procrule ctxt raw_thm) of
                      NONE =>
@@ -4108,7 +4219,7 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
                          print_term ctxt ("IGNORED result of simproc " ^ quote name ^
                              " -- does not match") (Thm.term_of t));
                        proc_rews ps)
-                   | SOME (r, m', _) => SOME (r, m', By_Proc name)))
+                   | some => some))
               end))
           else proc_rews ps;
   in
@@ -4185,7 +4296,8 @@ fun apply_congprocs ctxt congprocs ct =
               (case res of
                 NONE => (cond_tracing' ctxt simp_debug (fn () => "FAILED"); proc_congs ps)
               | SOME raw_thm =>
-                  (cond_tracing ctxt (fn () =>
+                  (procedure_gave_rule ctxt;
+                   cond_tracing ctxt (fn () =>
                      print_thm0 ctxt ("Procedure " ^ quote name ^ " produced congruence rule:")
                        raw_thm);
                    SOME (raw_thm, skel0)))
@@ -4556,6 +4668,7 @@ and visit run rel skel ext tried prior dd ctxt t =
     val _ = tick run Simp_Stats.Visits;
     val r1 = subc run rel skel ext dd ctxt t;
     val t1 = rhs_of t r1;
+    val began = Option.map ! (#stamp_ref run);
   in
     (case rewritec run rel (if is_same r1 then tried else NONE) ctxt t1 (mark_of r1) of
       NONE =>
@@ -4564,7 +4677,7 @@ and visit run rel skel ext tried prior dd ctxt t =
             SOME old => if is_same r1 then with_mark r (grow old (mark_of r)) else r
           | NONE => r)
         end
-    | SOME (r2, Mark (skel2, ext2), source) =>
+    | SOME (r2, know as Mark (skel2, ext2), source) =>
         let
           val t2 = rhs_of t1 r2;
           fun prop () =
@@ -4578,7 +4691,8 @@ and visit run rel skel ext tried prior dd ctxt t =
             if is_none (#ext run) then r1
             else with_mark r1 (Mark (skel0, Open (form_of ctxt t1 (mark_of r1)))));
         in
-          rewrite_step ctxt (Option.map rel_term rel) t t1 t2 source prop
+          rewrite_step ctxt (Option.map rel_term rel) t t1 t2 know
+            (fn () => cache_unchanged run) began source prop
             (fn ctxt' => compose (compose r1 r2) (botc run rel skel2 ext2 ctxt' t2)) leave
         end)
   end
@@ -5207,20 +5321,22 @@ and nonmut_impc run skel ext ct ctxt =
 fun bottomc (mode, prover, maxidx, observe) ctxt0 ct =
   let
     val stats = Simp_Stats.get ctxt0;
+    val stamp_ref = Procedure_Stamp.get ctxt0;
     (*rewrite_cterm_observed is the only caller*)
     val _ = Simp_Stats.tick stats Simp_Stats.Simp_Calls;
   in
     if Congtab.is_empty (ext_table (simpset_of ctxt0)) then
       try_botc
         {mode = mode, prover = prover, maxidx = maxidx, ext = NONE, stats = stats,
-          observe = observe} ctxt0 ct
+          stamp_ref = stamp_ref, observe = observe} ctxt0 ct
     else
       let
         val id = serial ();
         val cache = new_cache ();
         val compare = Config.get ctxt0 extended_cong_compare_choices;
         fun run_of stats : run =
-          {mode = mode, prover = prover, maxidx = maxidx, stats = stats, observe = observe,
+          {mode = mode, prover = prover, maxidx = maxidx, stats = stats, stamp_ref = stamp_ref,
+            observe = observe,
             ext = SOME {id = id, compare = compare, cache = cache,
               eq_conv = fn ctxt => try_botc (run_of (Simp_Stats.get ctxt)) ctxt,
               root_step = fn ctxt => closure_step (run_of (Simp_Stats.get ctxt)) ctxt}};
@@ -5336,7 +5452,7 @@ fun prove_conditions prover ctxt th =
         SOME {id = id, compare = Config.get ctxt extended_cong_compare_choices, cache = cache,
           eq_conv = rewrite_cterm (false, false, false) prover,
           root_step = fn ctxt' => closure_step (run_of (Simp_Stats.get ctxt')) ctxt'},
-      stats = stats, observe = K (K ())};
+      stats = stats, stamp_ref = Procedure_Stamp.get ctxt, observe = K (K ())};
   in
     discharge (run_of (Simp_Stats.get ctxt)) (install_root cache id ctxt) (Thm.nprems_of th) th
   end;
