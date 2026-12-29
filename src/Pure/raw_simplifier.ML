@@ -1276,8 +1276,9 @@ fun hashed t = (key_hash NONE t, t);
   The steps from the earlier one on wait for each other.  With simp_loop_detection = "skip": if
   they are all at one position, a cycle from u back to u, their least term in the simpset's term
   order is left as it is and the simplification goes on; otherwise u recurs inside its own
-  result, which has no normal form: an error, after the open Simp_Steps counters are filled as
-  an endless run fills them.  With "error": the exception LOOP in both cases.
+  result, which has no normal form: an error, after the open counters of Simp_Steps or
+  Simp_Visits are filled as an endless run fills them, by convention those of the kind whose
+  bounds leave less room.  With "error": the exception LOOP in both cases.
 
   Beta is no step, but a beta at the root continues the position.*)
 
@@ -1452,14 +1453,34 @@ fun rewrite_step ctxt rel t t1 t2 began source prop continue leave =
                     else
                       let fun msg () = recur_text ctxt u waiting in
                         cond_tracing ctxt msg;
-                        (case Simp_Steps.room ctxt of
-                          SOME n => Simp_Steps.charge (n + 1) ctxt
-                        | NONE => ());
+                        (case (Simp_Steps.room ctxt, Simp_Visits.room ctxt) of
+                          (SOME m, SOME n) =>
+                            if n <= m then Simp_Visits.charge (n + 1) ctxt
+                            else Simp_Steps.charge (m + 1) ctxt
+                        | (SOME m, NONE) => Simp_Steps.charge (m + 1) ctxt
+                        | (NONE, SOME n) => Simp_Visits.charge (n + 1) ctxt
+                        | (NONE, NONE) => ());
                         error (msg ())
                       end
                   end)
             end)
       end);
+
+
+(* events for the bounds of Simp_Steps and Simp_Visits *)
+
+(*events of Simp_Visits beside the visits: the nodes of the term that a call begins with, and
+  those that a change from ct to ct' adds; parts that are not visited cost time too*)
+fun count_nodes ctxt nodes =
+  if is_some (Simp_Visits.count ctxt) then Simp_Visits.charge (nodes ()) ctxt else ();
+
+fun count_term ctxt ct = count_nodes ctxt (fn () => size_of_term (Thm.term_of ct));
+
+fun count_growth ctxt ct ct' = count_nodes ctxt (fn () =>
+  Int.max (size_of_term (Thm.term_of ct') - size_of_term (Thm.term_of ct), 0));
+
+(*a change by a rule is one step too*)
+fun count_step ctxt ct ct' = (Simp_Steps.step ctxt; count_growth ctxt ct ct');
 
 
 (* rewritec: conversion to apply the meta simpset to a term *)
@@ -1578,7 +1599,8 @@ fun rewritec (prover, maxt) ctxt t =
           let val opt = rew rrule handle Pattern.MATCH => NONE in
             (case opt of
               NONE => rews rrules
-            | SOME (thm, skel) => (Simp_Steps.step ctxt; SOME (thm, skel, By_Rule name)))
+            | SOME (thm, skel) =>
+                (count_step ctxt t (Thm.rhs_of thm); SOME (thm, skel, By_Rule name)))
           end;
 
     fun sort_rrules rrs =
@@ -1620,7 +1642,11 @@ fun rewritec (prover, maxt) ctxt t =
           else proc_rews ps;
   in
     (case eta_t of
-      Abs _ $ _ => SOME (Thm.transitive eta_thm (Thm.beta_conversion false eta_t'), skel0, By_Beta)
+      Abs _ $ _ =>
+        let
+          val thm = Thm.transitive eta_thm (Thm.beta_conversion false eta_t');
+          val _ = count_growth ctxt t (Thm.rhs_of thm);
+        in SOME (thm, skel0, By_Beta) end
     | _ =>
       (case rews (sort_rrules (Net.match_term rules eta_t)) of
         NONE => proc_rews (Net.match_term simprocs eta_t)
@@ -1708,7 +1734,7 @@ fun congc prover ctxt maxt cong t =
         | SOME thm2' =>
             (*a change of the term is one step of Simp_Steps*)
             if op aconv (apply2 Thm.term_of (Thm.dest_equals (Thm.cprop_of thm2')))
-            then NONE else (Simp_Steps.step ctxt; SOME thm2')))
+            then NONE else (count_step ctxt t (Thm.rhs_of thm2'); SOME thm2')))
   end;
 
 val vA = (("A", 0), propT);
@@ -1754,7 +1780,10 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stamp_ref) =
       | NONE => Thm.reflexive t)
 
     and subc skel ctxt t0 =
-        let val Simpset (_, {congs, ...}) = simpset_of ctxt in
+        let
+          val _ = Simp_Visits.step ctxt;  (*a visit*)
+          val Simpset (_, {congs, ...}) = simpset_of ctxt;
+        in
           (case Thm.term_of t0 of
               Abs (a, _, _) =>
                 let val ((v, t'), ctxt') = Variable.dest_abs_cterm t0 ctxt in
@@ -1766,7 +1795,9 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stamp_ref) =
               (case t of
                 Const ("Pure.imp", _) $ _  => impc t0 ctxt
               | Abs _ =>
-                  let val thm = Thm.beta_conversion false t0
+                  let
+                    val thm = Thm.beta_conversion false t0;
+                    val _ = count_growth ctxt t0 (Thm.rhs_of thm);
                   in
                     (case subc skel0 ctxt (Thm.rhs_of thm) of
                       NONE => SOME thm
@@ -1964,7 +1995,7 @@ fun bottomc ((simprem, useprem, mutsimp), prover, maxidx, stamp_ref) =
 
 fun rewrite_cterm mode prover raw_ctxt raw_ct =
   let
-    val _ = Simp_Calls.step raw_ctxt;
+    val _ = count_term raw_ctxt raw_ct;
 
     val ct = raw_ct
       |> Thm.transfer_cterm' raw_ctxt
