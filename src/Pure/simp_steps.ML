@@ -1,8 +1,8 @@
 (*  Title:      Pure/simp_steps.ML
     Author:     Qiyuan Xu
 
-Bounds on the number of counted events, and the bounds on the numbers of
-simplifier steps and of simplifier calls.
+Bounds on the number of counted events, and the bounds on the steps and on
+the work of the simplifier.
 
 Each kind of event has its own counters and its own exception EXCEEDED: an
 instance of the functor Bounded_Count.  Below, the counters of a context are
@@ -38,17 +38,24 @@ neither is a beta step, which always ends.  So a bound ends every
 simplification that keeps changing the term, but not work that changes
 nothing.
 
-Simp_Calls is the instance for the calls of the simplifier
-(Raw_Simplifier.rewrite_cterm).  simp makes one for a subgoal, for each subgoal
-that a looper makes, and for each attempt at a condition of a rewrite rule or a
-premise of a congruence rule.  So a bound ends conditional rules whose
-conditions fail, again and again down to simp_depth_limit, backtracking
-through the conditions of one rule, and a looper that keeps making subgoals
-on which nothing is changed.
+Simp_Visits is the instance for the work of the simplifier.  Its events are
 
-Bounds on both end every simplification, but for a single procedure that does
-not return (a simproc, congruence procedure, solver, looper, mksimps handler,
-term order or prover of conditions).
+- the visits: each time the simplifier enters a term at a position (subc in
+  Raw_Simplifier.bottomc); after a step of rewritec and after a beta step it
+  enters the result, but for the parts that the skeleton marks as normal;
+- the nodes (size_of_term) of the term with which each call of the simplifier
+  (Raw_Simplifier.rewrite_cterm) begins; simp makes a call for a subgoal, for
+  each subgoal that a looper makes, and for each attempt at a condition of a
+  rewrite rule or a premise of a congruence rule;
+- the nodes by which a step or a beta step makes the term larger.
+
+The nodes count since the parts of a term that are not visited, being in
+normal form or left alone by a congruence rule, cost time too.
+
+A simplification without end makes visits without end.  So a bound ends every
+simplification, but for a single ML function that does not return (a simproc,
+congruence procedure, solver, looper, subgoaler, mksimps function or handler,
+or term order).
 *)
 
 signature BOUNDED_COUNT =
@@ -206,4 +213,4 @@ fun meter ctxt =
 end;
 
 structure Simp_Steps = Bounded_Count(exception EXCEEDED);
-structure Simp_Calls = Bounded_Count(exception EXCEEDED);
+structure Simp_Visits = Bounded_Count(exception EXCEEDED);
