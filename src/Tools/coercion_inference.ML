@@ -20,7 +20,6 @@ sig
   val sweeps: int Config.T
   val sweeps0: int Config.T
   val takeover: int Config.T
-  val first_use: bool Config.T
   val check_mode: string Config.T
   val infer_clash: Proof.context -> term list -> term list  (*exception Deferred_Node.CLASH*)
   val infer: Proof.context -> term list -> term list
@@ -56,7 +55,7 @@ datatype variance = datatype Subtyping.variance;
 
 (** options **)
 
-(*the switch of the transition (10.2): the original inference (Subtyping)*)
+(*the switch (10.2): the original inference (Subtyping)*)
 val coercion_legacy = Config.declare_option_bool ("coercion_legacy", \<^here>);
 
 (*the census (10.3): the directory of its records; empty: off*)
@@ -77,11 +76,6 @@ val sweeps = Config.declare_int ("Coercion_Inference.sweeps", \<^here>) (K 10);
 val sweeps0 = Config.declare_int ("Coercion_Inference.sweeps0", \<^here>) (K 256);
 (*for the tests: "auto" hands over at the fixpoint of the sweeps with this number (never: ~1)*)
 val takeover = Config.declare_int ("Coercion_Inference.takeover", \<^here>) (K ~1);
-
-(*for the tests: an untyped variable gets the type of its first use (7.3 "first-use types", 7.6
-  C0), and a type written on the first occurrence of a variable is its type (step 2b); off: no
-  first-use pass, no C0, step 2b on every written type*)
-val first_use = Config.declare_bool ("Coercion_Inference.first_use", \<^here>) (K true);
 
 (*for tests (T14) of the incremental version: "none"; "against_sweep": it checks its forced steps
   and maintained data against a sweep at every fixpoint; "rounds_by_sweep": it computes every round
@@ -139,7 +133,6 @@ type counts =
  {rounds: int Unsynchronized.ref,
   trials: int Unsynchronized.ref,  (*fit trials: single ones and combined assignments*)
   region_visits: int Unsynchronized.ref,  (*parameters that condition 3 visits*)
-  written_trials: int Unsynchronized.ref,  (*trial constraints of step 2b*)
   steps: int Unsynchronized.ref,  (*a constraint taken from the worklist*)
   index_updates: int Unsynchronized.ref,  (*an entry of the occurrence index added or removed*)
   looks: int Unsynchronized.ref,  (*a constraint or obligation the worklist rule of 7.5 looks at*)
@@ -213,15 +206,15 @@ fun count_reads (counts as {sweep_reads, pass_reads, budget, ...}: counts) sel n
   counted once; the reads stay*)
 fun saved_counts (counts: counts) =
   let
-    val {rounds, trials, region_visits, written_trials, steps, index_updates, looks, trial_steps,
-      updates, heads, cycle_steps, against_order, order_updates, merge_entries, touched,
+    val {rounds, trials, region_visits, steps, index_updates, looks, trial_steps, updates, heads,
+      cycle_steps, against_order, order_updates, merge_entries, touched,
       waiting_steps, obligation_steps, type_nodes, examinations, node_looks, final_rounds, copies,
       first_use_passes, first_use_reads, first_use_tested, first_use_taken, first_use_visits,
       operator_rounds, pass_created, pass_stopped, pass_events, pass_entries, pass_types,
       pass_marked_heads, ...} = counts;
     val refs =
-      [rounds, trials, region_visits, written_trials, steps, index_updates, looks, trial_steps,
-       updates, heads, cycle_steps, against_order, order_updates, merge_entries, touched,
+      [rounds, trials, region_visits, steps, index_updates, looks, trial_steps, updates, heads,
+       cycle_steps, against_order, order_updates, merge_entries, touched,
        waiting_steps, obligation_steps, type_nodes, examinations, node_looks, final_rounds, copies,
        first_use_passes, first_use_reads, first_use_tested, first_use_taken, first_use_visits,
        operator_rounds, pass_created, pass_stopped, pass_events, pass_entries, pass_types,
@@ -231,7 +224,7 @@ fun saved_counts (counts: counts) =
 
 fun new_counts () : counts =
  {rounds = Unsynchronized.ref 0, trials = Unsynchronized.ref 0,
-  region_visits = Unsynchronized.ref 0, written_trials = Unsynchronized.ref 0,
+  region_visits = Unsynchronized.ref 0,
   steps = Unsynchronized.ref 0, index_updates = Unsynchronized.ref 0,
   looks = Unsynchronized.ref 0, trial_steps = Unsynchronized.ref 0,
   updates = Unsynchronized.ref 0, heads = Unsynchronized.ref 0,
@@ -416,7 +409,8 @@ fun head_text ({ctxt, ...}: env) h =
 type cstr = {lhs: typ, rhs: typ, origin: int * int list};
 type obligation = {opT: typ, dom: typ, ran: typ, marker: int};
 
-(*what the first-use pass (7.3) and C0 (7.6) keep; none with the test-only switch first_use off*)
+(*what the first-use pass (7.3) and C0 (7.6) keep; none until the batch is generated, as they are
+  made from the generated batch and its state*)
 type first_use_data =
  {batch: term list,  (*the working batch as generated*)
   table: typ list,  (*the types of the untyped variables (section 0) not yet handled*)
@@ -541,8 +535,9 @@ fun unify_eq_by (env: env) assign_first (T, U) (st: state) =
 fun unify_eq env = unify_eq_by env (K true);
 
 (*equations entered into the substitution the first-use pass starts from (7.3), on the first-use
-  data and the index of a state.  They hold in the substitution of the state, which satisfies every
-  equation of that one, so they unify*)
+  data and the index of a state; before the data are made, none is entered: their start is the
+  substitution of the generated state.  They hold in the substitution of the state, which satisfies
+  every equation of that one, so they unify*)
 fun enter_first_use _ _ (NONE, idx) = (NONE, idx)
   | enter_first_use ctxt eqs (SOME {batch, table, not_taken, start}, idx) =
       let
@@ -761,11 +756,8 @@ fun place_terms (st: state) batch =
 
 (*the places of the markers ms, in the order of the markers*)
 fun marker_places tye (st: state) ms =
-  (case #first_use st of
-    SOME {batch, ...} =>
-      let val bts = place_terms st batch
-      in map_filter (fn m => find_place tye m bts) (sort_distinct int_ord ms) end
-  | NONE => []);
+  let val bts = place_terms st (#batch (the (#first_use st)))
+  in map_filter (fn m => find_place tye m bts) (sort_distinct int_ord ms) end;
 
 (*f, whose clash, other than the guard's, gets the places that places gives*)
 fun at_places (env: env) (st: state) places f =
@@ -780,27 +772,23 @@ fun at_marker env st m = at_places env st (fn () => marker_places (#tye st) st [
   the types of the batch, taken as equal, fail the occurs check, with the types reached there; st:
   the generated state, whose substitution holds the equations of the text*)
 fun guard_text (env: env) (st: state) =
-  (case #first_use st of
-    SOME {batch, ...} =>
-      let
-        val ts = working_batch st batch;
-        val points = fold (fold_points (fn ((m, S, T), _, _) => cons (m, (S, T))) []) ts [];
-        fun try_point _ (SOME found, tye_idx) = (SOME found, tye_idx)
-          | try_point (m, TU) (NONE, tye_idx) =
-              (NONE, Type_Infer_Context.unify (#ctxt env) (K true) TU tye_idx)
-                handle Type_Infer_Context.NO_UNIFIER (msg, _) =>
-                  (if msg () = Type_Infer_Context.occurs_check_message
-                   then SOME (m, #1 tye_idx) else NONE, tye_idx);
-        val (found, _) =
-          fold try_point (sort (int_ord o apply2 #1) points)
-            (NONE, (#tye st, #idx st));
-      in
-        (case found of
-          SOME (m, tye) =>
-            places_text true (#ctxt env) tye (the_list (find_place tye m (map (pair []) ts)))
-        | NONE => "")
-      end
-  | NONE => "");
+  let
+    val ts = working_batch st (#batch (the (#first_use st)));
+    val points = fold (fold_points (fn ((m, S, T), _, _) => cons (m, (S, T))) []) ts [];
+    fun try_point _ (SOME found, tye_idx) = (SOME found, tye_idx)
+      | try_point (m, TU) (NONE, tye_idx) =
+          (NONE, Type_Infer_Context.unify (#ctxt env) (K true) TU tye_idx)
+            handle Type_Infer_Context.NO_UNIFIER (msg, _) =>
+              (if msg () = Type_Infer_Context.occurs_check_message
+               then SOME (m, #1 tye_idx) else NONE, tye_idx);
+    val (found, _) =
+      fold try_point (sort (int_ord o apply2 #1) points) (NONE, (#tye st, #idx st));
+  in
+    (case found of
+      SOME (m, tye) =>
+        places_text true (#ctxt env) tye (the_list (find_place tye m (map (pair []) ts)))
+    | NONE => "")
+  end;
 
 fun no_coercion (env: env) tye (L, R) () =
   "No coercion from " ^ typ_string env tye L ^ " to " ^ typ_string env tye R;
@@ -4098,11 +4086,6 @@ fun dest_abs_under _ (t as Abs _) = SOME ([], t)
       | NONE => NONE)
   | dest_abs_under _ _ = NONE;
 
-fun strip_open_constraints env t =
-  (case dest_constraint t of
-    SOME (A, u) => if is_open_param env A then strip_open_constraints env u else t
-  | NONE => t);
-
 (*a variable fixed without a type has the dummy type: its type is not declared (section 0)*)
 fun declared_type ctxt xi =
   (case Proof_Context.def_type ctxt xi of
@@ -4112,62 +4095,6 @@ fun declared_type ctxt xi =
 fun declared ctxt (Free (x, _)) = declared_type ctxt (x, ~1)
   | declared ctxt (Var (xi, _)) = declared_type ctxt xi
   | declared _ _ = false;
-
-(*step 2b; trial: the forced steps*)
-fun written_types (env: env) trial ts st =
-  let
-    val ctxt = #ctxt env;
-    fun add (P as TVar (xi, _)) W = Vartab.map_default (xi, (P, [])) (apsnd (insert (op =) W))
-      | add _ _ = I;
-    (*bs: the slot of each binder in scope, and whether its binder types it*)
-    fun walk bs typed t tab =
-      (case t of
-        Abs (_, S, b) => walk ((S, typed) :: bs) false b tab
-      | _ $ _ =>
-          (case dest_constraint t of
-            SOME (A, u) =>
-              let
-                val tab' =
-                  if is_open_param env A then tab
-                  else
-                    (case strip_open_constraints env u of
-                      v as Free (_, P) => if declared ctxt v then tab else add P A tab
-                    | v as Var (_, P) => if declared ctxt v then tab else add P A tab
-                    | Bound i =>
-                        (case try (nth bs) i of
-                          SOME (S, false) => if Type_Infer.is_paramT S then add S A tab else tab
-                        | _ => tab)
-                    | _ => tab);
-                val typed' =
-                  if is_open_typ env A then typed
-                  else
-                    (case A of
-                      Type ("fun", [A1, _]) => not (is_open_param env A1)
-                    | _ => false);
-              in walk bs typed' u tab' end
-          | NONE => let val (f, u) = Term.dest_comb t in walk bs false u (walk bs false f tab) end)
-      | _ => tab);
-    val tab = fold (walk [] false) ts Vartab.empty;
-
-    fun fits Wi Wj =
-      (count (#written_trials (#counts env)) 1;
-        in_trial env trial (map_cs (K [{lhs = Wi, rhs = Wj, origin = (~1, [])}]) st); true)
-        handle CLASH (code, msg) => if code = 6 then clash code msg else false;
-    fun typ_of (_, (P, Ws)) st =
-      (case Ws of
-        [W] => unify_eq env (P, W) st
-      | _ =>
-          let
-            val least = filter (fn Wi => forall (fn Wj => Wi = Wj orelse fits Wi Wj) Ws) Ws;
-            fun none () =
-              clash 0 (fn () =>
-                "the types written on a variable have no least one: " ^
-                  commas (map (typ_string env (#tye st)) Ws));
-          in
-            if null least then none ()
-            else fold (fn W => unify_eq env (P, W)) least st handle CLASH _ => none ()
-          end);
-  in Vartab.fold typ_of tab st end;
 
 (*f on the first occurrence, in reading order, of each variable without a declared type and of
   each bound variable whose binder does not type its slot, in the batch ts: on the variable, its
@@ -4193,9 +4120,9 @@ fun fold_first_occurrences (env: env) f ts acc =
       | first _ acc = acc;
   in #2 (fold (fold_reading env first) ts (Vartab.empty, acc)) end;
 
-(*step 2b with first use (design audit D3): the type written on the first occurrence, in reading
-  order, of a variable without a declared type, or of a bound variable whose binder does not type
-  its slot, is its type; a type written on a later occurrence is only a coercion target (7.3)*)
+(*step 2b (design audit D3): the type written on the first occurrence, in reading order, of a
+  variable without a declared type, or of a bound variable whose binder does not type its slot, is
+  its type; a type written on a later occurrence is only a coercion target (7.3)*)
 fun first_written_types env =
   fold_first_occurrences env (fn (_, P, SOME W) => unify_eq env (P, W) | _ => I);
 
@@ -4275,15 +4202,11 @@ fun generate_by (env: env) detect number coerce bs parents =
     and operand bs coerce of_node parents (t, t', T) u st1 =
       let
         (*a pattern admits no coercion at its own place, as an argument forbidden by
-          coercion_args; inside it, the general permission with first_use on, none with it off
-          (7.3, plan 3.27 D2)*)
+          coercion_args; inside it, the general permission (7.3, plan 3.27 D2)*)
         val pattern = member pointer_eq (#patterns env) u;
         val general = Subtyping.update_coerce_arg (#ctxt env) coerce t;
         val coerce' = not pattern andalso general;
-        val inside =
-          if of_node then coerce
-          else if pattern andalso Config.get (#ctxt env) first_use then general
-          else coerce';
+        val inside = if of_node then coerce else general;
         val (u', U, st2) = gen bs inside parents u st1;
         val (d, st3) = fresh_walk [] st2;
         val (r, st4) = fresh_walk [] st3;
@@ -4961,7 +4884,7 @@ fun infer_prepared report out ctxt expected tables (idx, ts) =
             {tye = Vartab.empty, idx = idx, cs = [], obls = [], recs = Origtab.empty,
              markers = 0, created = 0, nodes = Nodetab.empty, var_heads = Vartab.empty,
              tables = tables, var_types = variable_types ctxt (#kinds env) ts, first_use = NONE};
-          val {rounds, trials, region_visits, written_trials, steps, index_updates, looks,
+          val {rounds, trials, region_visits, steps, index_updates, looks,
             trial_steps, updates, heads, cycle_steps, against_order, order_updates, merge_entries,
             touched, waiting_steps, obligation_steps, type_nodes, sweep_reads, pass_reads,
             budget, examinations, node_looks, final_rounds, copies, first_use_passes,
@@ -4969,34 +4892,28 @@ fun infer_prepared report out ctxt expected tables (idx, ts) =
             pass_created, pass_stopped, pass_events, pass_entries, pass_types, pass_marked_heads,
             ...} = #counts env;
           val generated = Unsynchronized.ref 0;
-          val first_use_on = Config.get ctxt first_use;
           fun first_use_counts () =
-            if first_use_on then
-              [("first-use passes", ! first_use_passes),
-               ("insertion points read by first-use passes", ! first_use_reads),
-               ("first-use types tested", ! first_use_tested),
-               ("first-use types taken", ! first_use_taken)]
-            else [];
+            [("first-use passes", ! first_use_passes),
+             ("insertion points read by first-use passes", ! first_use_reads),
+             ("first-use types tested", ! first_use_tested),
+             ("first-use types taken", ! first_use_taken)];
           (*the work of the passes beside their unifications and forced steps*)
           fun pass_counts () =
-            if first_use_on then
-              [("parameters created by first-use passes", ! pass_created),
-               ("points at which a first-use pass reached the limit on created parameters",
-                 ! pass_stopped),
-               ("applications entered or left by first-use passes", ! pass_events),
-               ("table entries examined by first-use passes", ! pass_entries),
-               ("type nodes read by first-use passes", ! pass_types),
-               ("parameters marked as giving no type that have a head after a first-use pass",
-                 ! pass_marked_heads)]
-            else [];
+            [("parameters created by first-use passes", ! pass_created),
+             ("points at which a first-use pass reached the limit on created parameters",
+               ! pass_stopped),
+             ("applications entered or left by first-use passes", ! pass_events),
+             ("table entries examined by first-use passes", ! pass_entries),
+             ("type nodes read by first-use passes", ! pass_types),
+             ("parameters marked as giving no type that have a head after a first-use pass",
+               ! pass_marked_heads)];
           fun counts created =
             report (fn () =>
              (the_list (Option.map (pair "parameters created") created) @
               [("is the limit on created parameters", #limit env ()), ("rounds", ! rounds),
                ("rounds among the operators' types", ! operator_rounds), ("fit trials", ! trials),
                ("parameters visited for condition 3", ! region_visits)] @
-              (if first_use_on then first_use_counts ()
-               else [("trial constraints of step 2b", ! written_trials)]) @
+              first_use_counts () @
               (if with_nodes then
                 [("solves", 1 + ! copies), ("final rounds", ! final_rounds),
                  ("examinations", ! examinations)]
@@ -5022,19 +4939,12 @@ fun infer_prepared report out ctxt expected tables (idx, ts) =
                ("constraints and parameters read by a sweep of G", ! sweep_reads),
                ("constraints read by passes of the forced steps", ! pass_reads)] @
               first_use_counts () @ pass_counts () @
-              (if first_use_on then [("parameters visited for C0's tests", ! first_use_visits)]
-               else []) @
+              [("parameters visited for C0's tests", ! first_use_visits)] @
               (if with_nodes then
                 [("copies solved for final rounds", ! copies), ("final rounds", ! final_rounds),
                  ("examinations", ! examinations), ("deferred nodes looked at", ! node_looks)]
                else [])));
-          val fast = #solver env = "fast";
-          val st1 =
-            if first_use_on then first_written_types env ts st0
-            else
-              written_types env
-                (if fast then core_of o forced_fast env o start env Vartab.empty else forced env)
-                ts st0;
+          val st1 = first_written_types env ts st0;
           val (number, _) = Deferred_Node.numbering [];
           (*the generated batch and state with what the first-use pass starts from (7.3)*)
           fun with_first_use (us, st: state) =
@@ -5045,7 +4955,7 @@ fun infer_prepared report out ctxt expected tables (idx, ts) =
           val (ts', st2) =
             fold_map (fn t => fn st =>
               let val (t', _, st') = generate env number t st in (t', st') end) ts st1
-            |> first_use_on ? with_first_use;
+            |> with_first_use;
           val _ = generated := length (#cs st2);
           val _ = audit_start ctxt "solver" (K (#nodes st2)) expected ts';
           fun nodes_of steps = if with_nodes then SOME (steps env ts') else NONE;
@@ -5068,9 +4978,7 @@ fun infer_prepared report out ctxt expected tables (idx, ts) =
                 one that finds none).  An entry reads more for each further step; F is not known
                 at the fixpoint.  C0 that reads more stops at the budget all the same*)
               fun c0_reads ((_, _, st): int * chosen * state) =
-                (case #first_use st of
-                  SOME {table, ...} => 3 * length table * length (#cs st)
-                | NONE => 0);
+                3 * length (#table (the (#first_use st))) * length (#cs st);
               (*the incremental solver goes on from a fixpoint whose C0 would exceed the budget*)
               fun fixpoint p =
                 (point := at p;
@@ -5227,10 +5135,7 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
             {tye = Vartab.empty, idx = idx', cs = [], obls = [], recs = Origtab.empty,
              markers = 0, created = 0, nodes = written, var_heads = Vartab.empty,
              tables = tables', var_types = variable_types ctxt kinds ts, first_use = NONE};
-          val first_use_on = Config.get ctxt first_use;
-          val st1 =
-            if first_use_on then first_written_types env ts st0
-            else written_types env (forced env) ts st0;
+          val st1 = first_written_types env ts st0;
           val (us', st2) =
             fold_map (fn u => fn st => let val (u', _, st') = gen true [] u st in (u', st') end)
               us st1;
@@ -5269,11 +5174,9 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
             end;
           val st3 = Nodetab.fold node entered st2;
           val st4 =
-            if first_use_on then
-              map_first_use (K (SOME
-                {batch = us', table = untyped_entries env (#tye st3) (#var_types st3),
-                 not_taken = [], start = #tye st3})) st3
-            else st3;
+            map_first_use (K (SOME
+              {batch = us', table = untyped_entries env (#tye st3) (#var_types st3),
+               not_taken = [], start = #tye st3})) st3;
           val st5 = solve env st4;
         in SOME (#2 (Type_Infer.finish ctxt (#tye st5) ([], insert_coercions env st5 us'))) end)
   end handle CLASH (_, msg) => error ("Type unification failed: " ^ msg ());

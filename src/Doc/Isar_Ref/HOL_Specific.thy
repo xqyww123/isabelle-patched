@@ -1906,11 +1906,12 @@ text \<open>
   a term. See \<^cite>\<open>"traytel-berghofer-nipkow-2011"\<close> for the original
   algorithm.
 
-  The system option @{system_option coercion_legacy} (default \<open>true\<close>)
-  selects that original algorithm. With \<open>false\<close>, terms are read by the
-  coercion inference described below. The option may be given for a single
-  theory in its header, as in \<^verbatim>\<open>options [coercion_legacy = false]\<close>
-  (\secref{sec:begin-thy}), or for a session in its \<^verbatim>\<open>ROOT\<close> file.
+  By default, terms are read by the coercion inference described below. The
+  system option @{system_option coercion_legacy} (default \<open>false\<close>) set to
+  \<open>true\<close> selects the original algorithm instead, which remains available.
+  The option may be given for a single theory in its header, as in
+  \<^verbatim>\<open>options [coercion_legacy = true]\<close> (\secref{sec:begin-thy}), for a
+  session in its \<^verbatim>\<open>ROOT\<close> file, or by @{tool build} option \<^verbatim>\<open>-o\<close>.
 
   A term that ordinary type inference reads is read as it reads it, without
   coercions. Otherwise the types are found by the following rules, which
