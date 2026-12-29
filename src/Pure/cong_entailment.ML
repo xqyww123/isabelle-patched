@@ -69,11 +69,12 @@ sig
     (*the declared rules, as written, oldest first*)
 
   (*questions: whether a relation T entails the relation S of a position; T
-    and S in normal form.  No maxidx is passed: the engine raises the variables
-    of its rules above those of T and S.  The engine proves nothing and does not
-    consult the registry.  An answer depends only on T, S, the table and the
-    class algebra of the context's theory; it is kept in the cache of the
-    context's table value and handed back for the same question*)
+    and S beta-eta normal, their parameters as they are: a rule is found where
+    its end, kept in normal form, matches.  No maxidx is passed: the engine
+    raises the variables of its rules above those of T and S.  The engine proves
+    nothing and does not consult the registry.  An answer depends only on T, S,
+    the table and the class algebra of the context's theory; it is kept in the
+    cache of the context's table value and handed back for the same question*)
   type entailment =
    {conditions: term list,
       (*exactly the premises of the theorem before the last, in order from S;
@@ -100,11 +101,24 @@ sig
       not kept in the cache.  T == is answered only through declared rules whose
       premise relation is ==: the reflexivity of a registered relation is not in
       the table; that entailment is entailment_of_reflexivity's*)
+  val premise_relations: Proof.context -> term -> term list
+    (*S: the premise relations of the rules that conclude S, S matched as it
+      is, each with the variables that S determines instantiated, and once;
+      without those that keep a variable of their rule.  In the order of the
+      paths of one rule: rules without conditions first, then the later stored.
+      Conditions are not looked at; nothing is kept in the cache*)
+  val may_entail: Proof.context -> term -> term -> bool
+    (*T, then S; false: whatever the parameters are, T and S are not the same
+      relation and no path of rules leads from T to S*)
+  val same_shape: term -> term -> bool
+    (*false: the relations differ whatever their parameters are, and so do
+      their normal forms*)
   val trace: bool Config.T
-    (*"cong_entailment_trace": stores, silent refusals; for a question the
-      lookup at S, what each walk takes, arrivals, the stop, the answer, and
-      "kept in the cache"; for a hit the question, the answer and
-      "answered from the cache"*)
+    (*"cong_entailment_trace": stores, silent refusals; for a question to
+      entailed the lookup at S, what each walk takes, arrivals, the stop, the
+      answer, and "kept in the cache"; for a hit the question, the answer and
+      "answered from the cache"; for premise_relations S and the relations
+      given; for may_entail the question, where the answer is false*)
 end;
 
 structure Cong_Entailment: CONG_ENTAILMENT =
@@ -145,14 +159,25 @@ fun larger (size1: size, size2: size) =
 (*A body is a head applied to arguments.  An argument without loose bound
   variables is a parameter; any other argument is taken apart in the same way.*)
 
-fun head_vars R =
+(*the body of R with every parameter replaced by f*)
+fun map_parameters f R =
   let
-    fun walk (Abs (_, _, t)) = walk t
+    fun walk (Abs (a, T, t)) = walk t #>> (fn t' => Abs (a, T, t'))
       | walk t =
           let val (h, args) = Term.strip_comb t
-          in (case h of Var v => insert (op =) v | _ => I) #> fold arg args end
-    and arg t = if Term.is_open t then walk t else I;
-  in rev (walk (body_of R) []) end;
+          in fold_map arg args #>> (fn args' => Term.list_comb (h, args')) end
+    and arg t = if Term.is_open t then walk t else f t;
+  in walk (body_of R) end;
+
+(*the body of R with Term.dummy for every parameter*)
+fun without_parameters R = #1 (map_parameters (K (pair Term.dummy)) R ());
+
+fun head_vars R = rev (Term.add_vars (without_parameters R) []);
+
+(*the shape of R as a term: R without its parameters and types*)
+fun shape R = Term.map_types (K dummyT) (without_parameters R);
+
+fun same_shape T S = shape T aconv shape S;
 
 (*the statement of the shape of R about two new variables: every parameter is
   replaced by a new variable and every type variable is made schematic, since
@@ -165,17 +190,8 @@ fun shape_statement R =
       (fn TFree (a, S) => TVar ((a, idx), S) | _ => raise Same.SAME));
     val aT = related_type R';
     val l = (("l", idx), aT) and r = (("r", idx), aT);
-    fun walk (Abs (a, T, t)) n =
-          let val (t', n') = walk t n in (Abs (a, T, t'), n') end
-      | walk t n =
-          let
-            val (h, args) = Term.strip_comb t;
-            val (args', n') = fold_map arg args n;
-          in (Term.list_comb (h, args'), n') end
-    and arg t n =
-      if Term.is_open t then walk t n
-      else (Var (("p", idx + n), Term.fastype_of t), n + 1);
-    val (body, _) = walk (body_of R') 0;
+    fun new_var t n = (Var (("p", idx + n), Term.fastype_of t), n + 1);
+    val (body, _) = map_parameters new_var R' 0;
   in (Term.subst_bounds ([Var r, Var l], body), (l, r)) end;
 
 (*variables renamed in the order of their occurrence: the same term for patterns
@@ -379,17 +395,29 @@ abstype table = Table of
   var_prems: record Item_Net.T,
     (*the records whose premise relation has a variable*)
   var_concls: record Item_Net.T,
+  shapes: unit Term_Graph.T lazy,
+    (*an edge for each rule, from the shape of its premise relation to that of
+      its conclusion relation*)
   cache: cached Answers.T}
 with
 
 fun rep_table (Table args) = args;
+
+fun graph_of_shapes declared =
+  fold (fn {prem, concl, ...}: record =>
+    let val A = shape prem and B = shape concl in
+      Term_Graph.default_node (A, ()) #> Term_Graph.default_node (B, ()) #>
+      Term_Graph.add_edge (A, B)
+    end) (Item_Net.content declared) Term_Graph.empty;
 
 (*the only constructor: every table value has its own empty cache*)
 fun make_table
     (declared, ids, entries, next_entry, next_stamp, var_prems, var_concls) =
   Table {declared = declared, ids = ids, entries = entries,
     next_entry = next_entry, next_stamp = next_stamp, var_prems = var_prems,
-    var_concls = var_concls, cache = Answers.make limit};
+    var_concls = var_concls,
+    shapes = Lazy.lazy (fn () => graph_of_shapes declared),
+    cache = Answers.make limit};
 
 end;
 
@@ -1106,6 +1134,11 @@ type call =
  {ctxt: Proof.context, table: table, raise_by: int,
   raised: raised Inttab.table Unsynchronized.ref};
 
+(*maxidx: of the question*)
+fun new_call ctxt maxidx : call =
+  {ctxt = ctxt, table = #table (Data.get (Context.Proof ctxt)),
+   raise_by = maxidx + 1, raised = Unsynchronized.ref Inttab.empty};
+
 fun raise_record ({raise_by, raised, ...}: call) (record: record) : raised =
   (*a record whose two ends have entries has no variable at all, since the
     variables of its conditions are those of its ends: nothing to raise*)
@@ -1276,11 +1309,8 @@ fun maxidx_of_question T S = Term.maxidx_term T (Term.maxidx_of_term S);
 
 fun search ctxt mode T S : found list =
   let
-    val table = #table (Data.get (Context.Proof ctxt));
+    val call as {table, ...} = new_call ctxt (maxidx_of_question T S);
     val note = tracer ctxt;
-    val call: call =
-     {ctxt = ctxt, table = table, raise_by = maxidx_of_question T S + 1,
-      raised = Unsynchronized.ref Inttab.empty};
     val thy = Proof_Context.theory_of ctxt;
     val {ids, entries, next_entry, ...} = rep_table table;
     val show = Syntax.string_of_term ctxt;
@@ -1789,6 +1819,9 @@ datatype answer =
   No_Rule
 | Entails of {first: entailment, ties: unit -> entailment list};
 
+fun show_question ctxt T S =
+  Syntax.string_of_term ctxt T ^ "  <=  " ^ Syntax.string_of_term ctxt S;
+
 (*the answer to T and S that differ: from the cache, else searched and
   kept in it*)
 fun cached_answer ctxt T S : cached =
@@ -1797,8 +1830,7 @@ fun cached_answer ctxt T S : cached =
     val {declared, cache, ...} = rep_table table;
     val key = ((T, S), Sign.classes_of (Proof_Context.theory_of ctxt));
     val note = tracer ctxt;
-    val show = Syntax.string_of_term ctxt;
-    fun question () = show T ^ "  <=  " ^ show S;
+    fun question () = show_question ctxt T S;
     fun count n what =
       string_of_int n ^ " " ^ what ^ (if n = 1 then "" else "s");
     fun note_answer how cached =
@@ -1864,5 +1896,39 @@ fun entailed ctxt T S =
           ties = fn () =>
             map (entailment_of ctxt (maxidx + 1) T)
               (ties_of ctxt T S first ties)});
+
+
+(* questions about one step and about shapes *)
+
+fun premise_relations ctxt S =
+  let
+    val relations =
+      steps_back (new_call ctxt (Term.maxidx_of_term S)) S
+      |> map_filter
+        (fn (rule, _, Settled (T, _)) => SOME (key_of [#record rule], T)
+          | _ => NONE)
+      |> sort (key_ord o apply2 #1) |> map #2 |> distinct (op aconv);
+    val show = Syntax.string_of_term ctxt;
+    val _ =
+      tracer ctxt (fn () =>
+        "premise relations of " ^ show S ^ ": " ^
+        (if null relations then "none" else commas (map show relations)));
+  in relations end;
+
+fun may_entail ctxt T S =
+  let
+    val T' = shape T and S' = shape S;
+    val graph =
+      Lazy.force (#shapes (rep_table (#table (Data.get (Context.Proof ctxt)))));
+    val result =
+      T' aconv S' orelse
+        Term_Graph.defined graph T' andalso
+          member (op aconv) (Term_Graph.all_succs graph [T']) S';
+    val _ =
+      if result then ()
+      else
+        tracer ctxt (fn () =>
+          show_question ctxt T S ^ ": no rule, whatever the parameters are");
+  in result end;
 
 end;
