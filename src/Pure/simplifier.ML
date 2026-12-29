@@ -1239,7 +1239,7 @@ fun relation_solver_tac match ctxt =
         SOME (U, _) =>
           if is_eq_relation U orelse Term.exists_subterm param U then no_tac st
           else
-            (case Cong_Entailment.reflexivity ctxt (Thm.maxidx_of st) U of
+            (case Cong_Entailment.reflexivity ctxt (Thm.maxidx_of st) (Thm.cterm_of ctxt U) of
               SOME refl0 =>
                 (case prove_conditions (simp_prover ctxt) ctxt refl0 of
                   SOME refl => (if match then match_tac else resolve_tac) ctxt [refl] i st
@@ -1259,25 +1259,29 @@ val _ = Theory.setup (set_judgment (try Object_Logic.judgment_name));
 
 datatype 'a checked = Good of 'a | Bad of string;
 
-(*R x y, R y z, R x z about three new variables above maxidx and those of R*)
-fun transitivity_props maxidx R =
+(*R a b about variables of these names, above maxidx and those of R*)
+fun statement_about maxidx cR a b =
   let
-    val T = Term.domain_type (Term.fastype_of R);
-    val i = Int.max (maxidx, Term.maxidx_of_term R) + 1;
-    val x = Var (("x", i), T) and y = Var (("y", i), T) and z = Var (("z", i), T);
-    fun st a b = Envir.beta_norm (R $ a $ b);
-  in (st x y, st y z, st x z) end;
+    val cT = Thm.dest_ctyp0 (Thm.ctyp_of_cterm cR);
+    val i = Int.max (maxidx, Thm.maxidx_of_cterm cR) + 1;
+  in Cong_Entailment.statement_of cR (Thm.var ((a, i), cT), Thm.var ((b, i), cT)) end;
+
+(*what a transitivity and a symmetry rule of R have as premises and conclusion, for
+  fitting_rules*)
+fun transitivity_props maxidx cR =
+  let val st = statement_about maxidx cR in ([st "x" "y", st "y" "z"], st "x" "z") end;
+fun symmetry_props maxidx cR =
+  let val st = statement_about maxidx cR in ([st "x" "y"], st "y" "x") end;
 
 (*the instances of the rules that have premises, in this order but at any places, which with
   their conclusion match props and concl, the latest rule first, each with the places of these
   premises; the other premises are conditions*)
 fun fitting_rules ctxt rules (props, concl) =
   let
-    val target = Logic.mk_conjunction_list (props @ [concl]);
-    val ctarget = Thm.cterm_of ctxt target;
+    val target = fold_rev (curry Conjunction.mk_conjunction) props concl;
     fun instances th0 =
       let
-        val th = Thm.incr_indexes (Term.maxidx_of_term target + 1) (Thm.transfer' ctxt th0);
+        val th = Thm.incr_indexes (Thm.maxidx_of_cterm target + 1) (Thm.transfer' ctxt th0);
         val prems = Thm.prems_of th;
         (*n increasing places from i on*)
         fun places 0 _ = [[]]
@@ -1286,7 +1290,7 @@ fun fitting_rules ctxt rules (props, concl) =
               else map (cons i) (places (n - 1) (i + 1)) @ places n (i + 1);
         fun fits js =
           let val pattern = Logic.mk_conjunction_list (map (nth prems) js @ [Thm.concl_of th]) in
-            try Thm.match (Thm.cterm_of ctxt pattern, ctarget)
+            try Thm.match (Thm.cterm_of ctxt pattern, target)
             |> Option.map (fn insts => (Thm.instantiate_beta insts th, js))
           end;
       in Seq.map_filter fits (Seq.of_list (places (length props) 0)) end;
@@ -1294,9 +1298,8 @@ fun fitting_rules ctxt rules (props, concl) =
 
 (*the rules declared [trans] as transitivity rules of R, each with the places of R x y and
   R y z*)
-fun transitivity_rules ctxt maxidx R =
-  let val (xy, yz, xz) = transitivity_props maxidx R
-  in fitting_rules ctxt (Calculation.get_trans_rules ctxt) ([xy, yz], xz) end;
+fun transitivity_rules ctxt maxidx cR =
+  fitting_rules ctxt (Calculation.get_trans_rules ctxt) (transitivity_props maxidx cR);
 
 (*a variable that a condition mentions and R does not*)
 fun outside_variable R conds =
@@ -1310,33 +1313,25 @@ fun trans_conditions (trans, js) = fold nth_drop (rev js) (Thm.prems_of trans);
 (*the transitivity rule of the relation instance V where it is used (Raw_Simplifier.Transitivity):
   conds \<Longrightarrow> V x y \<Longrightarrow> V y z \<Longrightarrow> V x z from the latest fitting rule declared [trans] whose
   conditions mention no variable outside V, V as given, the rule's own variables above maxidx*)
-fun transitivity_of ctxt maxidx V =
-  transitivity_rules ctxt maxidx V
-  |> Seq.filter (is_none o outside_variable V o trans_conditions)
+fun transitivity_of ctxt maxidx cV =
+  transitivity_rules ctxt maxidx cV
+  |> Seq.filter (is_none o outside_variable (Thm.term_of cV) o trans_conditions)
   |> Seq.pull
   |> Option.map (fn ((trans, js), _) => Thm.permute_prems 0 2 (Drule.rearrange_prems js trans));
 
 val _ = Theory.setup (set_transitivity transitivity_of);
 
 (*thm has the shape of a symmetry rule of R: R x y \<Longrightarrow> conds \<Longrightarrow> R y x*)
-fun symmetry_shaped ctxt R thm =
-  let val (xy, (x, y)) = statement R
-  in is_some (Seq.pull (fitting_rules ctxt [thm] ([xy], Envir.beta_norm (R $ y $ x)))) end;
+fun symmetry_shaped ctxt cR thm =
+  is_some (Seq.pull (fitting_rules ctxt [thm] (symmetry_props ~1 cR)));
 
 (*the symmetry rule of the relation instance V where it is used (Raw_Simplifier.Symmetry):
   V x y \<Longrightarrow> conds \<Longrightarrow> V y x from the latest fitting rule declared [sym], V as given, the rule's
   own variables above maxidx*)
-fun symmetry_of ctxt maxidx V =
-  let
-    val T = Term.domain_type (Term.fastype_of V);
-    val i = Int.max (maxidx, Term.maxidx_of_term V) + 1;
-    val x = Var (("x", i), T) and y = Var (("y", i), T);
-    fun st a b = Envir.beta_norm (V $ a $ b);
-  in
-    fitting_rules ctxt (Calculation.get_sym_rules ctxt) ([st x y], st y x)
-    |> Seq.pull
-    |> Option.map (fn ((sym, js), _) => Drule.rearrange_prems js sym)
-  end;
+fun symmetry_of ctxt maxidx cV =
+  fitting_rules ctxt (Calculation.get_sym_rules ctxt) (symmetry_props maxidx cV)
+  |> Seq.pull
+  |> Option.map (fn ((sym, js), _) => Drule.rearrange_prems js sym);
 
 val _ = Theory.setup (set_symmetry symmetry_of);
 
@@ -1369,7 +1364,7 @@ fun check_registration ctxt R thm =
             (case outside p thm (Thm.prems_of thm) of
               SOME text => Bad text
             | NONE =>
-                let val fitting = transitivity_rules ctxt ~1 R in
+                let val fitting = transitivity_rules ctxt ~1 (Thm.cterm_of ctxt R) in
                   (case Seq.pull fitting of
                     NONE => Good (SOME (no_transitivity (printer ctxt [R]) R))
                   | SOME (latest, _) =>
@@ -1473,7 +1468,7 @@ fun cong_declaration add source th context =
             if is_equality ctxt R' then declare Instantiated_Equality
             (*an entailment rule into R', not a symmetry rule: as [cong entailment "R"]*)
             else if Cong_Entailment.reads_as_rule ctxt (SOME R') th andalso
-              not (symmetry_shaped ctxt R' (prepare_rule ctxt th))
+              not (symmetry_shaped ctxt (Thm.cterm_of ctxt R') (prepare_rule ctxt th))
             then
               if add then Cong_Entailment.declare_rule rewrite (SOME R') th context
               else Cong_Entailment.delete_rule th context
@@ -1593,9 +1588,10 @@ fun rule_kind ctxt th =
     val thm = prepare_rule ctxt th;
     val concl = Thm.concl_of thm;
     val candidates = candidate_relations ctxt concl;
-    fun fits (props, concl') = is_some (Seq.pull (fitting_rules ctxt [thm] (props, concl')));
-    fun transitive R = let val (xy, yz, xz) = transitivity_props ~1 R in fits ([xy, yz], xz) end;
-    fun symmetric R = symmetry_shaped ctxt R thm;
+    val cert = Thm.cterm_of ctxt;
+    fun transitive R =
+      is_some (Seq.pull (fitting_rules ctxt [thm] (transitivity_props ~1 (cert R))));
+    fun symmetric R = symmetry_shaped ctxt (cert R) thm;
     (*the one candidate that the rule fits*)
     fun the_one test = (case filter test candidates of [R] => SOME R | _ => NONE);
     val written = relation_term ctxt;
@@ -1626,7 +1622,8 @@ fun rule_kind ctxt th =
         (case reflexivity_relation ctxt concl of
           SOME R =>
             Reflexivity_Rule
-              (written R, {transitivity = is_some (Seq.pull (transitivity_rules ctxt ~1 R))})
+              (written R,
+                {transitivity = is_some (Seq.pull (transitivity_rules ctxt ~1 (cert R)))})
         | NONE =>
             (*an ordinary rule: one that stock takes and that has the shape of an extended
               rule*)

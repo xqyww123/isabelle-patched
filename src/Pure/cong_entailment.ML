@@ -4,7 +4,11 @@
 Entailment between relations, for the congruence rules of the simplifier.
 
 A relation is a closed term of type 'a => 'a => prop, kept in beta-eta normal
-form.  An entailment rule is a theorem
+form.  The simplifier passes it as a cterm wherever theorems or further
+relations are made from it: a parameter can grow with each binder passed, and
+certifying it again at each node would take most of the time.
+
+An entailment rule is a theorem
 
   C_1 ==> ... ==> C_k ==> A ?x ?y ==> B ?x ?y:
 
@@ -28,12 +32,26 @@ sig
       two related terms; one lookup in the registry, then a match for each form
       tried (a pattern as it was registered, then with its parameters in normal
       form), the latest registration first; no simplification, no proof*)
+  val statement_of: cterm -> cterm * cterm -> cterm
+    (*R, then t and u: R t u in beta-eta normal form*)
+  val relation_of: cterm * cterm -> cterm -> cterm
+    (*two variables x and y, then a proposition: the relation that it states of
+      them, in beta-eta normal form*)
+  val dest_statement: cterm -> cterm -> cterm * cterm
+    (*R, then a statement of R itself: the two related terms; Pattern.MATCH as
+      Thm.match*)
+  val apply_eq: thm -> cterm * cterm -> thm
+    (*R == R', then t and u: R t u == R' t u, both sides in beta-eta normal
+      form*)
+  val inst_relation: ctyp TVars.table * cterm Vars.table -> cterm -> cterm
+    (*a relation instantiated, in beta-eta normal form, as the engine keeps
+      relations: a value matched in a term can be an eta redex*)
   val normal_form:
-    Proof.context -> (Proof.context -> conv) -> term -> thm option
+    Proof.context -> (Proof.context -> conv) -> cterm -> thm option
     (*R == R', each parameter normalised alone; NONE: R is in normal form; the
       conversion gets the context given, extended by Conv.abs_conv under an
       abstraction of the body*)
-  val reflexivity: Proof.context -> int -> term -> thm option
+  val reflexivity: Proof.context -> int -> cterm -> thm option
     (*maxidx of the term being simplified; C_1 ==> ... ==> C_k ==> V ?x ?x, its
       conditions as premises: the theorem's own variables lie above maxidx; V,
       in beta-eta normal form, is matched by a registered pattern, as it was
@@ -69,11 +87,12 @@ sig
     (*the declared rules, as written, oldest first*)
 
   (*questions: whether a relation T entails the relation S of a position; T
-    and S in normal form.  No maxidx is passed: the engine raises the variables
-    of its rules above those of T and S.  The engine proves nothing and does not
-    consult the registry.  An answer depends only on T, S, the table and the
-    class algebra of the context's theory; it is kept in the cache of the
-    context's table value and handed back for the same question*)
+    and S beta-eta normal, their parameters as they are: a rule is found where
+    its end, kept in normal form, matches.  No maxidx is passed: the engine
+    raises the variables of its rules above those of T and S.  The engine proves
+    nothing and does not consult the registry.  An answer depends only on T, S,
+    the table and the class algebra of the context's theory; it is kept in the
+    cache of the context's table value and handed back for the same question*)
   type entailment =
    {conditions: term list,
       (*exactly the premises of the theorem before the last, in order from S;
@@ -81,11 +100,11 @@ sig
     hyps: term list,
       (*the hypotheses of the theorems of the path's rules*)
     thm: cterm * cterm -> thm
-      (*the two related terms t, u, exactly of the type that T relates, give
-          C_1 ==> ... ==> C_k ==> T t u ==> S t u,
-        about T and S as passed, t and u left as they are; made in the context
-        passed to entailed, from a kept general theorem when there is one;
-        calling it cannot fail*)}
+      (*two free variables x, y of exactly the type that T relates, new to T, S
+        and the context, give
+          C_1 ==> ... ==> C_k ==> T x y ==> S x y,
+        about T and S as passed; made at each call, in the context passed to
+        entailed; calling it cannot fail*)}
   datatype answer =
     No_Rule   (*the search finds no path from T to S*)
   | Entails of
@@ -95,16 +114,29 @@ sig
       ties: unit -> entailment list
         (*the other paths of the same cost, in the same order; searched at the
           first call, kept in the cache*)}
-  val entailed: Proof.context -> term -> term -> answer
+  val entailed: Proof.context -> cterm -> cterm -> answer
     (*T, then S; where T aconv S, the path of no rule: no condition, no ties,
       not kept in the cache.  T == is answered only through declared rules whose
       premise relation is ==: the reflexivity of a registered relation is not in
       the table; that entailment is entailment_of_reflexivity's*)
+  val premise_relations: Proof.context -> cterm -> cterm list
+    (*S: the premise relations of the rules that conclude S, S matched as it
+      is, each with the variables that S determines instantiated, and once;
+      without those that keep a variable of their rule.  In the order of the
+      paths of one rule: rules without conditions first, then the later stored.
+      Conditions are not looked at; nothing is kept in the cache*)
+  val may_entail: Proof.context -> term -> term -> bool
+    (*T, then S; false: whatever the parameters are, T and S are not the same
+      relation and no path of rules leads from T to S*)
+  val same_shape: term -> term -> bool
+    (*false: the relations differ whatever their parameters are, and so do
+      their normal forms*)
   val trace: bool Config.T
-    (*"cong_entailment_trace": stores, silent refusals; for a question the
-      lookup at S, what each walk takes, arrivals, the stop, the answer, and
-      "kept in the cache"; for a hit the question, the answer and
-      "answered from the cache"*)
+    (*"cong_entailment_trace": stores, silent refusals; for a question to
+      entailed the lookup at S, what each walk takes, arrivals, the stop, the
+      answer, and "kept in the cache"; for a hit the question, the answer and
+      "answered from the cache"; for premise_relations S and the relations
+      given; for may_entail the question, where the answer is false*)
 end;
 
 structure Cong_Entailment: CONG_ENTAILMENT =
@@ -116,7 +148,20 @@ struct
 fun body_of (Abs (_, _, Abs (_, _, b))) = b
   | body_of R = Envir.beta_norm (R $ Bound 1 $ Bound 0);
 
+(*the type of the terms that a relation relates*)
 fun related_type R = Term.domain_type (Term.fastype_of R);
+fun related_ctyp cR = Thm.dest_ctyp0 (Thm.ctyp_of_cterm cR);
+
+fun beta_eta_cterm ct = Thm.rhs_of (Drule.beta_eta_conversion ct);
+
+fun statement_of cR (ct, cu) =
+  beta_eta_cterm (Thm.apply (Thm.apply cR ct) cu);
+
+fun relation_of (cx, cy) cprop =
+  beta_eta_cterm (Thm.lambda cx (Thm.lambda cy cprop));
+
+fun inst_relation insts cR =
+  beta_eta_cterm (Thm.instantiate_beta_cterm insts cR);
 
 (*the relation of a proposition about the variables x and y*)
 fun abstract_related (x, y) prop =
@@ -145,14 +190,25 @@ fun larger (size1: size, size2: size) =
 (*A body is a head applied to arguments.  An argument without loose bound
   variables is a parameter; any other argument is taken apart in the same way.*)
 
-fun head_vars R =
+(*the body of R with every parameter replaced by f*)
+fun map_parameters f R =
   let
-    fun walk (Abs (_, _, t)) = walk t
+    fun walk (Abs (a, T, t)) = walk t #>> (fn t' => Abs (a, T, t'))
       | walk t =
           let val (h, args) = Term.strip_comb t
-          in (case h of Var v => insert (op =) v | _ => I) #> fold arg args end
-    and arg t = if Term.is_open t then walk t else I;
-  in rev (walk (body_of R) []) end;
+          in fold_map arg args #>> (fn args' => Term.list_comb (h, args')) end
+    and arg t = if Term.is_open t then walk t else f t;
+  in walk (body_of R) end;
+
+(*the body of R with Term.dummy for every parameter*)
+fun without_parameters R = #1 (map_parameters (K (pair Term.dummy)) R ());
+
+fun head_vars R = rev (Term.add_vars (without_parameters R) []);
+
+(*the shape of R as a term: R without its parameters and types*)
+fun shape R = Term.map_types (K dummyT) (without_parameters R);
+
+fun same_shape T S = shape T aconv shape S;
 
 (*the statement of the shape of R about two new variables: every parameter is
   replaced by a new variable and every type variable is made schematic, since
@@ -165,17 +221,8 @@ fun shape_statement R =
       (fn TFree (a, S) => TVar ((a, idx), S) | _ => raise Same.SAME));
     val aT = related_type R';
     val l = (("l", idx), aT) and r = (("r", idx), aT);
-    fun walk (Abs (a, T, t)) n =
-          let val (t', n') = walk t n in (Abs (a, T, t'), n') end
-      | walk t n =
-          let
-            val (h, args) = Term.strip_comb t;
-            val (args', n') = fold_map arg args n;
-          in (Term.list_comb (h, args'), n') end
-    and arg t n =
-      if Term.is_open t then walk t n
-      else (Var (("p", idx + n), Term.fastype_of t), n + 1);
-    val (body, _) = walk (body_of R') 0;
+    fun new_var t n = (Var (("p", idx + n), Term.fastype_of t), n + 1);
+    val (body, _) = map_parameters new_var R' 0;
   in (Term.subst_bounds ([Var r, Var l], body), (l, r)) end;
 
 (*variables renamed in the order of their occurrence: the same term for patterns
@@ -200,17 +247,14 @@ val empty_env: env = (Vartab.empty, Vartab.empty);
 fun match_from thy pat obj env =
   SOME (Pattern.match thy (pat, obj) env) handle Pattern.MATCH => NONE;
 
+(*the instantiation by which a pattern matches a cterm*)
+fun match_cterm ctxt pat ct =
+  SOME (Thm.match (Thm.cterm_of ctxt pat, ct))
+    handle Pattern.MATCH => NONE;
+
 fun instance ((tyenv, tenv): env) t =
   if Vartab.is_empty tyenv andalso Vartab.is_empty tenv then t
   else Envir.beta_eta_contract (Envir.subst_term (tyenv, tenv) t);
-
-(*the instantiation of a theorem by a match of a pattern with the
-  theorem's variables*)
-fun instantiation ctxt ((tyenv, tenv): env) =
-  (TVars.build (Vartab.fold (fn (ai, (S, T)) =>
-     TVars.add ((ai, S), Thm.ctyp_of ctxt T)) tyenv),
-   Vars.build (Vartab.fold (fn (xi, (T, t)) =>
-     Vars.add ((xi, Envir.subst_type tyenv T), Thm.cterm_of ctxt t)) tenv));
 
 
 (* theorems *)
@@ -227,7 +271,6 @@ fun beta_eta_rule th =
   beta-eta normal form afterwards.*)
 fun instantiate insts th = beta_eta_rule (Thm.instantiate_beta insts th);
 
-(*R t u == R' t u with both sides normal, from R == R'*)
 fun apply_eq eq (ct, cu) =
   Drule.fun_cong_rule (Drule.fun_cong_rule eq ct) cu
   |> Conv.fconv_rule (Conv.binop_conv Drule.beta_eta_conversion);
@@ -242,17 +285,14 @@ fun match_statement thy (statement, ((l, _), (r, _))) prop =
       | _ => NONE)
   | NONE => NONE);
 
-(*the two related terms of a proposition that states the relation R*)
-fun dest_statement thy R prop =
+fun dest_statement cR ct =
   let
-    val idx = Int.max (Term.maxidx_of_term R, Term.maxidx_of_term prop) + 1;
-    val aT = related_type R;
-    val l = (("l", idx), aT) and r = (("r", idx), aT);
-  in
-    match_statement thy (Envir.beta_eta_contract (R $ Var l $ Var r), (l, r))
-      prop
-    |> Option.map #2
-  end;
+    val i = Int.max (Thm.maxidx_of_cterm cR, Thm.maxidx_of_cterm ct) + 1;
+    val cT = related_ctyp cR;
+    val cl = Thm.var (("l", i), cT) and cr = Thm.var (("r", i), cT);
+    val (_, insts) = Thm.match (statement_of cR (cl, cr), ct);
+    val related = the o Vars.lookup insts o dest_Var o Thm.term_of;
+  in (related cl, related cr) end;
 
 
 
@@ -299,15 +339,12 @@ type path =
  {edges: edge list,
     (*from S*)
   conditions: term list,
-  hyps: term list,
-  general: thm option Unsynchronized.ref
-    (*the general theorem made last, trimmed*)};
+  hyps: term list};
 
 datatype cached =
   No_Path
 | Paths of
-   {maxidx: int,   (*the largest index of the question*)
-    first: path,
+   {first: path,
     ties: path list option Unsynchronized.ref};
 
 
@@ -379,17 +416,29 @@ abstype table = Table of
   var_prems: record Item_Net.T,
     (*the records whose premise relation has a variable*)
   var_concls: record Item_Net.T,
+  shapes: unit Term_Graph.T lazy,
+    (*an edge for each rule, from the shape of its premise relation to that of
+      its conclusion relation*)
   cache: cached Answers.T}
 with
 
 fun rep_table (Table args) = args;
+
+fun graph_of_shapes declared =
+  fold (fn {prem, concl, ...}: record =>
+    let val A = shape prem and B = shape concl in
+      Term_Graph.default_node (A, ()) #> Term_Graph.default_node (B, ()) #>
+      Term_Graph.add_edge (A, B)
+    end) (Item_Net.content declared) Term_Graph.empty;
 
 (*the only constructor: every table value has its own empty cache*)
 fun make_table
     (declared, ids, entries, next_entry, next_stamp, var_prems, var_concls) =
   Table {declared = declared, ids = ids, entries = entries,
     next_entry = next_entry, next_stamp = next_stamp, var_prems = var_prems,
-    var_concls = var_concls, cache = Answers.make limit};
+    var_concls = var_concls,
+    shapes = Lazy.lazy (fn () => graph_of_shapes declared),
+    cache = Answers.make limit};
 
 end;
 
@@ -576,16 +625,19 @@ fun written_by_user (Context.Proof ctxt) = Context_Position.is_visible ctxt
 
 (* normal form *)
 
-fun normal_form ctxt conv R =
+fun normal_form ctxt conv cR =
   let
+    val R = Thm.term_of cR;
     val R0 = Envir.beta_eta_contract R;
-    val aT = related_type R0;
+    val caT = related_ctyp cR;
+    val aT = Thm.typ_of caT;
     (*two names that are new to the context and to R0*)
     val [(x, _), (y, _)] =
       Name.variant_names (Term.declare_free_names R0 (Variable.names_of ctxt))
         [("x", ()), ("y", ())];
-    val related = [Free (x, aT), Free (y, aT)];
-    val body = Thm.cterm_of ctxt (Term.subst_bounds (rev related, body_of R0));
+    val (cx, cy) = (Thm.free (x, caT), Thm.free (y, caT));
+    val related = [Thm.term_of cx, Thm.term_of cy];
+    val body = statement_of cR (cx, cy);
 
     fun is_parameter fixed t =
       not (Term.exists_subterm (member (op aconv) fixed) t);
@@ -611,13 +663,13 @@ fun normal_form ctxt conv R =
       let
         val eq =
           body_eq
-          |> Thm.abstract_rule y (Thm.cterm_of ctxt (Free (y, aT)))
-          |> Thm.abstract_rule x (Thm.cterm_of ctxt (Free (x, aT)))
+          |> Thm.abstract_rule y cy
+          |> Thm.abstract_rule x cx
           |> Conv.fconv_rule (Conv.binop_conv Drule.beta_eta_conversion);
         val eq' =
           if R aconv R0 then eq
           else
-            Thm.transitive (Drule.beta_eta_conversion (Thm.cterm_of ctxt R)) eq;
+            Thm.transitive (Drule.beta_eta_conversion cR) eq;
       in if Thm.is_reflexive eq' then NONE else SOME eq' end
   end;
 
@@ -640,7 +692,7 @@ fun register_relation conv {relation, reflexivity} context =
           pattern: otherwise a condition of its reflexivity theorem could have a
           variable that no match binds*)
         val normal =
-          (case normal_form ctxt conv written of
+          (case normal_form ctxt conv (Thm.cterm_of ctxt written) of
             SOME eq =>
               let val pattern = Thm.term_of (Thm.rhs_of eq) in
                 if subset (op =)
@@ -665,8 +717,9 @@ fun register_relation conv {relation, reflexivity} context =
               Thm.incr_indexes (idx + 1) (Thm.transfer' ctxt reflexivity);
             val target = Envir.beta_eta_contract (written $ Var l $ Var l);
           in
-            (case match_from thy (Thm.concl_of th) target empty_env of
-              SOME env => instantiate (instantiation ctxt env) th
+            (case match_cterm ctxt (Thm.concl_of th) (Thm.cterm_of ctxt target)
+             of
+              SOME insts => instantiate insts th
             | NONE =>
                 raise THM
                   ("register_relation: not a theorem of the relation", 0,
@@ -677,9 +730,8 @@ fun register_relation conv {relation, reflexivity} context =
         fun rewritten eq =
           let
             fun statement_conv ct =
-              (case dest_statement thy written (Thm.term_of ct) of
-                SOME (t, u) =>
-                  apply_eq eq (Thm.cterm_of ctxt t, Thm.cterm_of ctxt u)
+              (case try (dest_statement (Thm.lhs_of eq)) ct of
+                SOME terms => apply_eq eq terms
               | NONE => Conv.all_conv ct);
           in
             Conv.fconv_rule
@@ -722,19 +774,17 @@ fun read_statement ctxt prop =
 
 (*the form that answers: of the latest registration that matches, the written
   form first*)
-fun reflexivity ctxt maxidx V =
+fun reflexivity ctxt maxidx cV =
   let
-    val thy = Proof_Context.theory_of ctxt;
     val shift = maxidx + 1;
     fun about (form: form) =
-      match_from thy (Logic.incr_indexes ([], shift) (#pattern form)) V
-        empty_env
-      |> Option.map (fn env =>
+      match_cterm ctxt (Logic.incr_indexes ([], shift) (#pattern form)) cV
+      |> Option.map (fn insts =>
         Thm.incr_indexes shift (Thm.transfer' ctxt (#reflexivity form))
-        |> instantiate (instantiation ctxt env));
+        |> instantiate insts);
   in
     Item_Net.retrieve_matching (#registry (Data.get (Context.Proof ctxt)))
-      (body_of V)
+      (body_of (Thm.term_of cV))
     |> get_first (get_first about o forms_of)
   end;
 
@@ -766,8 +816,8 @@ in
 fun entailment_of_reflexivity cR refl =
   let
     val R = Thm.term_of cR;
-    val aT = related_type R;
-    val caT = Thm.dest_ctyp0 (Thm.ctyp_of_cterm cR);
+    val caT = related_ctyp cR;
+    val aT = Thm.typ_of caT;
     val a =
       (case subtract (op =) (Term.add_vars R [])
           (Term.add_vars (Thm.concl_of refl) []) of
@@ -982,8 +1032,8 @@ fun normalise_rule ctxt conv
     ({thm, prem, concl, conds, related = (x, y)}: reading) : reading =
   let
     val terms = (Thm.cterm_of ctxt (Var x), Thm.cterm_of ctxt (Var y));
-    val eq_prem = normal_form ctxt conv prem
-    and eq_concl = normal_form ctxt conv concl;
+    val eq_prem = normal_form ctxt conv (Thm.cterm_of ctxt prem)
+    and eq_concl = normal_form ctxt conv (Thm.cterm_of ctxt concl);
     fun at (SOME eq) = K (apply_eq eq terms)
       | at NONE = Conv.all_conv;
     fun normal R (SOME eq) = Thm.term_of (Thm.rhs_of eq)
@@ -1105,6 +1155,11 @@ type raised =
 type call =
  {ctxt: Proof.context, table: table, raise_by: int,
   raised: raised Inttab.table Unsynchronized.ref};
+
+(*maxidx: of the question*)
+fun new_call ctxt maxidx : call =
+  {ctxt = ctxt, table = #table (Data.get (Context.Proof ctxt)),
+   raise_by = maxidx + 1, raised = Unsynchronized.ref Inttab.empty};
 
 fun raise_record ({raise_by, raised, ...}: call) (record: record) : raised =
   (*a record whose two ends have entries has no variable at all, since the
@@ -1276,11 +1331,8 @@ fun maxidx_of_question T S = Term.maxidx_term T (Term.maxidx_of_term S);
 
 fun search ctxt mode T S : found list =
   let
-    val table = #table (Data.get (Context.Proof ctxt));
+    val call as {table, ...} = new_call ctxt (maxidx_of_question T S);
     val note = tracer ctxt;
-    val call: call =
-     {ctxt = ctxt, table = table, raise_by = maxidx_of_question T S + 1,
-      raised = Unsynchronized.ref Inttab.empty};
     val thy = Proof_Context.theory_of ctxt;
     val {ids, entries, next_entry, ...} = rep_table table;
     val show = Syntax.string_of_term ctxt;
@@ -1720,28 +1772,38 @@ fun keep_path ({edges, ...}: found) : path =
       fold (fn {rule, ...}: found_edge =>
         union (op aconv) (#hyps (#record rule))) edges [];
   in
-   {edges = map keep edges, conditions = conditions, hyps = hyps,
-    general = Unsynchronized.ref NONE}
+   {edges = map keep edges, conditions = conditions, hyps = hyps}
   end;
 
 
 
 (** Theorems **)
 
-fun pair_at idx aT = ((("x", idx), aT), (("y", idx), aT));
-
-(*the general theorem of a string of edges that ends at the relation far:
-  C_1 ==> ... ==> C_k ==> far ?x ?y ==> S ?x ?y  about the pair at idx*)
-fun general_theorem ctxt idx far (edges: edge list) =
+(*the theorem of a string of edges from T to S, about the variables x and y:
+  C_1 ==> ... ==> C_k ==> T x y ==> S x y.  It is not kept: the two ends carry
+  the sorts of the term being simplified*)
+fun theorem_of ctxt (cT, cS) (edges: edge list) (cx, cy) =
   let
-    val (x, y) = pair_at idx (related_type far);
-    val cx = Thm.cterm_of ctxt (Var x) and cy = Thm.cterm_of ctxt (Var y);
+    (*the cterms by which the two ends match: most values of the instantiations
+      are among them and need no certification*)
+    fun values pat ct =
+      (case match_cterm ctxt pat ct of
+        SOME (_, insts) => Vars.fold (cons o #2) insts []
+      | NONE => []);
+    val known =
+      if null edges then []
+      else
+        values (#concl (#record (hd edges))) cS @
+        values (#prem (#record (List.last edges))) cT;
+    fun cert t =
+      (case find_first (fn ct => Thm.term_of ct aconv t) known of
+        SOME ct => ct
+      | NONE => Thm.cterm_of ctxt t);
     fun edge_thm ({record, instT, inst, related = (x', y')}: edge) =
       Thm.transfer' ctxt (#rule record)
       |> instantiate
           (TVars.make (map (apsnd (Thm.ctyp_of ctxt)) instT),
-           Vars.make
-            ((x', cx) :: (y', cy) :: map (apsnd (Thm.cterm_of ctxt)) inst));
+           Vars.make ((x', cx) :: (y', cy) :: map (apsnd cert) inst));
     (*the premises of the edge in the place of the last premise: nothing is
       unified, so the result is in normal form as the edges are*)
     fun compose edge th =
@@ -1750,32 +1812,8 @@ fun general_theorem ctxt idx far (edges: edge list) =
       |> Seq.hd;
   in
     (case map edge_thm edges of
-      [] =>
-        Thm.trivial
-          (Thm.cterm_of ctxt (Envir.beta_eta_contract (far $ Var x $ Var y)))
+      [] => Thm.trivial (statement_of cT (cx, cy))
     | th :: ths => fold compose ths th)
-  end;
-
-(*the last step: the two terms in the place of the pair*)
-fun at_terms idx far general (ct, cu) =
-  let val (x, y) = pair_at idx (related_type far)
-  in Thm.instantiate (TVars.empty, Vars.make [(x, ct), (y, cu)]) general end;
-
-(*the kept general theorem where its theory is contained in that of
-  the context*)
-fun kept_theorem ctxt idx far ({edges, general, ...}: path) =
-  let
-    val thy = Proof_Context.theory_of ctxt;
-    fun make () =
-      let val th = general_theorem ctxt idx far edges
-      in general := SOME (Thm.trim_context th); th end;
-  in
-    (case ! general of
-      SOME th =>
-        if Context.subthy_id (Thm.theory_id th, Context.theory_id thy)
-        then Thm.transfer thy th
-        else make ()
-    | NONE => make ())
   end;
 
 
@@ -1789,6 +1827,9 @@ datatype answer =
   No_Rule
 | Entails of {first: entailment, ties: unit -> entailment list};
 
+fun show_question ctxt T S =
+  Syntax.string_of_term ctxt T ^ "  <=  " ^ Syntax.string_of_term ctxt S;
+
 (*the answer to T and S that differ: from the cache, else searched and
   kept in it*)
 fun cached_answer ctxt T S : cached =
@@ -1797,8 +1838,7 @@ fun cached_answer ctxt T S : cached =
     val {declared, cache, ...} = rep_table table;
     val key = ((T, S), Sign.classes_of (Proof_Context.theory_of ctxt));
     val note = tracer ctxt;
-    val show = Syntax.string_of_term ctxt;
-    fun question () = show T ^ "  <=  " ^ show S;
+    fun question () = show_question ctxt T S;
     fun count n what =
       string_of_int n ^ " " ^ what ^ (if n = 1 then "" else "s");
     fun note_answer how cached =
@@ -1816,14 +1856,13 @@ fun cached_answer ctxt T S : cached =
         SOME cached => (note_answer "; answered from the cache" cached; cached)
       | NONE =>
           let
-            val maxidx = maxidx_of_question T S;
             val _ = note (fn () => "search " ^ question ());
             val cached =
               (case search ctxt First T S of
                 [] => No_Path
               | found :: _ =>
-                  Paths {maxidx = maxidx, first = keep_path found,
-                    ties = Unsynchronized.ref NONE});
+                  Paths
+                   {first = keep_path found, ties = Unsynchronized.ref NONE});
             val _ = Answers.insert cache [(key, cached)];
             val _ = note_answer "; kept in the cache" cached;
           in cached end)
@@ -1842,27 +1881,63 @@ fun ties_of ctxt T S (first: path) ties =
           |> map keep_path;
       in ties := SOME paths; paths end);
 
-fun entailment_of ctxt idx far (path: path) : entailment =
-  {conditions = #conditions path, hyps = #hyps path,
-   thm = fn terms => at_terms idx far (kept_theorem ctxt idx far path) terms};
+fun entailment_of ctxt ends ({edges, conditions, hyps}: path) : entailment =
+  {conditions = conditions, hyps = hyps, thm = theorem_of ctxt ends edges};
 
-fun entailed ctxt T S =
-  if T aconv S then
-    Entails
-     {first =
-       {conditions = [], hyps = [],
-        thm = fn terms =>
-          let val idx = maxidx_of_question T S + 1
-          in at_terms idx T (general_theorem ctxt idx T []) terms end},
-      ties = fn () => []}
-  else
-    (case cached_answer ctxt T S of
-      No_Path => No_Rule
-    | Paths {maxidx, first, ties} =>
-        Entails
-         {first = entailment_of ctxt (maxidx + 1) T first,
-          ties = fn () =>
-            map (entailment_of ctxt (maxidx + 1) T)
-              (ties_of ctxt T S first ties)});
+fun entailed ctxt cT cS =
+  let
+    val T = Thm.term_of cT and S = Thm.term_of cS;
+    val entailment = entailment_of ctxt (cT, cS);
+  in
+    if T aconv S then
+      Entails
+       {first = entailment {edges = [], conditions = [], hyps = []},
+        ties = fn () => []}
+    else
+      (case cached_answer ctxt T S of
+        No_Path => No_Rule
+      | Paths {first, ties} =>
+          Entails
+           {first = entailment first,
+            ties = fn () => map entailment (ties_of ctxt T S first ties)})
+  end;
+
+
+(* questions about one step and about shapes *)
+
+fun premise_relations ctxt cS =
+  let
+    val S = Thm.term_of cS;
+    fun premise ({prem, concl, ...}: raised) =
+      inst_relation (the (match_cterm ctxt concl cS)) (Thm.cterm_of ctxt prem);
+    val relations =
+      steps_back (new_call ctxt (Term.maxidx_of_term S)) S
+      |> map_filter
+        (fn (rule, _, Settled _) => SOME (key_of [#record rule], premise rule)
+          | _ => NONE)
+      |> sort (key_ord o apply2 #1) |> map #2 |> distinct (op aconvc);
+    val show = Syntax.string_of_term ctxt;
+    val _ =
+      tracer ctxt (fn () =>
+        "premise relations of " ^ show S ^ ": " ^
+        (if null relations then "none"
+         else commas (map (show o Thm.term_of) relations)));
+  in relations end;
+
+fun may_entail ctxt T S =
+  let
+    val T' = shape T and S' = shape S;
+    val graph =
+      Lazy.force (#shapes (rep_table (#table (Data.get (Context.Proof ctxt)))));
+    val result =
+      T' aconv S' orelse
+        Term_Graph.defined graph T' andalso
+          member (op aconv) (Term_Graph.all_succs graph [T']) S';
+    val _ =
+      if result then ()
+      else
+        tracer ctxt (fn () =>
+          show_question ctxt T S ^ ": no rule, whatever the parameters are");
+  in result end;
 
 end;
