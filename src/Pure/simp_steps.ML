@@ -15,6 +15,10 @@ its bound; the refused event is still counted once, so that this counter has
 reached its bound (bound + 1), and it refuses every later event while it is
 open.  Without an open counter nothing is counted.
 
+Work that is known not to end within the room of its counters need not be
+done: "reach_bound ctxt" ends it as the bound with the least room would, and
+no other counter counts anything.
+
 A meter "meter ctxt" is a counter without a bound in front of the open
 counters of ctxt: it counts as they do, refuses nothing, and is never closed.
 
@@ -59,6 +63,7 @@ sig
   val meter: Proof.context -> Proof.context * (unit -> int)
   val step: Proof.context -> unit
   val charge: int -> Proof.context -> unit
+  val reach_bound: Proof.context -> 'a
   val room: Proof.context -> int option
   val count: Proof.context -> int option
   val inherit: Proof.context -> Proof.context -> Proof.context
@@ -128,6 +133,18 @@ fun charge k ctxt =
   end;
 
 val step = charge 1;
+
+(*EXCEEDED, as where an event is refused: each open counter with the least
+  room has reached its bound, and no other counter changes; for contexts
+  with a bound*)
+fun reach_bound ctxt =
+  let
+    val counters = open_counters ctxt;
+    val room = least_room counters;
+    fun reach (counter as {bound = SOME b, events}) =
+          if room_of counter = room then events := b + 1 else ()
+      | reach _ = ();
+  in List.app reach counters; raise EXCEEDED end;
 
 (*the innermost open counter*)
 fun count ctxt =
