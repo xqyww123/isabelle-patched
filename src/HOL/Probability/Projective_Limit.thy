@@ -162,7 +162,7 @@ proof (rule emeasure_lim)
       unfolding *[symmetric] by simp
     note * this
   } note R = this
-  have "\<forall>n. \<exists>K. emeasure (P (J n)) (B n) - emeasure (P' n) K \<le> 2 powr (-n) * ?a \<and> compact K \<and> K \<subseteq> fm n ` B n"
+  have "\<forall>n. \<exists>K. emeasure (P (J n)) (B n) - emeasure (P' n) K \<le> 2 powr (- real n) * ?a \<and> compact K \<and> K \<subseteq> fm n ` B n"
   proof
     fix n show "\<exists>K. emeasure (P (J n)) (B n) - emeasure (P' n) K \<le> ennreal (2 powr - real n) * ?a \<and>
         compact K \<and> K \<subseteq> fm n ` B n"

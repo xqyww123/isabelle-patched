@@ -101,9 +101,9 @@ proof -
                intro!: tendsto_min[THEN tendsto_eq_rhs] sqrt_at_top[THEN filterlim_compose]
                        filterlim_tendsto_pos_mult_at_top filterlim_at_top_imp_at_infinity
                        tendsto_divide_0 filterlim_real_sequentially)
-    then have "(\<lambda>n. LINT x|\<mu>. min (6 * x\<^sup>2) (\<bar>?t n\<bar> * \<bar>x\<bar> ^ 3)) \<longlonglongrightarrow> (LINT x|\<mu>. 0)"
+    then have "(\<lambda>x. LINT xa|\<mu>. min (6 * xa\<^sup>2) (\<bar>?t x\<bar> * \<bar>xa\<bar> ^ 3)) \<longlonglongrightarrow> (LINT x|\<mu>. 0)"
       by (intro integral_dominated_convergence [where w = "\<lambda>x. 6 * x^2"]) auto
-    then have *: "(\<lambda>n. t\<^sup>2 / (6 * \<sigma>\<^sup>2) * (LINT x|\<mu>. min (6 * x\<^sup>2) (\<bar>?t n\<bar> * \<bar>x\<bar> ^ 3))) \<longlonglongrightarrow> 0"
+    then have *: "(\<lambda>x. t\<^sup>2 / (6 * \<sigma>\<^sup>2) * (LINT xa|\<mu>. min (6 * xa\<^sup>2) (\<bar>?t x\<bar> * \<bar>xa\<bar> ^ 3))) \<longlonglongrightarrow> 0"
       by (simp only: integral_zero tendsto_mult_right_zero)
 
     have "(\<lambda>n. complex_of_real ((1 + (-(t^2) / 2) / n)^n)) \<longlonglongrightarrow> complex_of_real (exp (-(t^2) / 2))"

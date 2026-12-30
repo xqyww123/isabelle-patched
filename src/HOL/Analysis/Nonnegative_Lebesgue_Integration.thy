@@ -1886,17 +1886,17 @@ qed
 
 lemma nn_integral_enat_function:
   assumes f: "f \<in> measurable M (count_space UNIV)"
-  shows "(\<integral>\<^sup>+ x. ennreal_of_enat (f x) \<partial>M) = (\<Sum>t. emeasure M {x \<in> space M. t < f x})"
+  shows "(\<integral>\<^sup>+ x. ennreal_of_enat (f x) \<partial>M) = (\<Sum>x. emeasure M {xa \<in> space M. x < f xa})"
 proof -
   define F where "F i = {x\<in>space M. i < f x}" for i :: nat
   with assms have [measurable]: "\<And>i. F i \<in> sets M"
     by auto
 
   { fix x assume "x \<in> space M"
-    have "(\<lambda>i::nat. if i < f x then 1 else 0) sums ennreal_of_enat (f x)"
-      using sums_If_finite[of "\<lambda>r. r < f x" "\<lambda>_. 1 :: ennreal"]
+    have "(\<lambda>xa::nat. if xa < f x then 1 else 0) sums ennreal_of_enat (f x)"
+      using sums_If_finite[of "\<lambda>xa. xa < f x" "\<lambda>_. 1 :: ennreal"]
       by (cases "f x") (simp_all add: sums_def of_nat_tendsto_top_ennreal)
-    also have "(\<lambda>i. (if i < f x then 1 else 0)) = (\<lambda>i. indicator (F i) x)"
+    also have "(\<lambda>xa. (if xa < f x then 1 else 0)) = (\<lambda>i. indicator (F i) x)"
       using \<open>x \<in> space M\<close> by (simp add: one_ennreal_def F_def fun_eq_iff)
     finally have "ennreal_of_enat (f x) = (\<Sum>i. indicator (F i) x)"
       by (simp add: sums_iff) }
@@ -2089,7 +2089,7 @@ proof (intro tendsto_at_left_sequentially)
   fix S :: "nat \<Rightarrow> real" assume S: "\<And>n. S n < 1" "\<And>n. 0 < S n" "S \<longlonglongrightarrow> 1" "incseq S"
   then have S_nonneg: "\<And>i. 0 \<le> S i" by (auto intro: less_imp_le)
 
-  have "(\<lambda>i. (\<integral>\<^sup>+n. f n * S i^n \<partial>count_space UNIV)) \<longlonglongrightarrow> (\<integral>\<^sup>+n. ennreal (f n) \<partial>count_space UNIV)"
+  have "(\<lambda>i. (\<integral>\<^sup>+x. f x * S i^x \<partial>count_space UNIV)) \<longlonglongrightarrow> (\<integral>\<^sup>+n. ennreal (f n) \<partial>count_space UNIV)"
   proof (rule nn_integral_LIMSEQ)
     show "incseq (\<lambda>i n. ennreal (f n * S i^n))"
       using S by (auto intro!: mult_mono power_mono nonneg ennreal_leI
@@ -2099,7 +2099,7 @@ proof (intro tendsto_at_left_sequentially)
     then show "(\<lambda>i. ennreal (f n * S i^n)) \<longlonglongrightarrow> ennreal (f n)"
       by simp
   qed (auto simp: S_nonneg intro!: mult_nonneg_nonneg nonneg)
-  also have "(\<lambda>i. (\<integral>\<^sup>+n. f n * S i^n \<partial>count_space UNIV)) = (\<lambda>i. \<Sum>n. f n * S i^n)"
+  also have "(\<lambda>i. (\<integral>\<^sup>+x. f x * S i^x \<partial>count_space UNIV)) = (\<lambda>x. \<Sum>n. f n * S x^n)"
     by (subst nn_integral_count_space_nat)
        (intro ext suminf_ennreal2 mult_nonneg_nonneg nonneg S_nonneg
               zero_le_power summable S)+
@@ -2475,7 +2475,7 @@ lemma emeasure_point_measure_finite_if:
   by (simp add: emeasure_point_measure_finite emeasure_notin_sets sets_point_measure)
 
 lemma measure_point_measure_finite_if:
-  assumes "finite A" and "\<And>x. x \<in> A \<Longrightarrow> f x \<ge> 0"
+  assumes "finite A" and "\<And>x. x \<in> A \<Longrightarrow> f x \<ge> (0::real)"
   shows "measure (point_measure A f) X = (if X \<subseteq> A then \<Sum>a\<in>X. f a else 0)"
   by (simp add: Sigma_Algebra.measure_def assms emeasure_point_measure_finite_if subset_eq sum_nonneg)
 

@@ -1221,7 +1221,7 @@ fun gen_add_inductive_cmd mk_def verbose coind cnames_syn pnames_syn intro_srcs 
   let
     val ((vars, intrs), _) = lthy
       |> Proof_Context.set_mode Proof_Context.mode_abbrev
-      |> Specification.read_multi_specs (cnames_syn @ pnames_syn) intro_srcs;
+      |> Specification.read_multi_specs_for cnames_syn pnames_syn intro_srcs;
     val (cs, ps) = chop (length cnames_syn) vars;
     val monos = Attrib.eval_thms lthy raw_monos;
     val flags =

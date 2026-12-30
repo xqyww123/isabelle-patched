@@ -943,7 +943,7 @@ next
       and f_bounded: "\<And>x. x \<in> space N \<Longrightarrow> f x \<le> B"
     have "(\<integral>\<^sup>+ x. ennreal (f x) \<partial>join M) = (\<integral>\<^sup>+ M'. \<integral>\<^sup>+ x. ennreal (f x) \<partial>M' \<partial>M)"
       by(rule nn_integral_join[OF _ M]) simp
-    also have "\<dots> \<le> \<integral>\<^sup>+ M'. B * \<bar>B'\<bar> \<partial>M"
+    also have "\<dots> \<le> \<integral>\<^sup>+ x. B * \<bar>B'\<bar> \<partial>M"
       using bounded1[OF \<open>f \<in> borel_measurable N\<close> f_bounded]
       by(rule nn_integral_mono_AE[OF AE_mp[OF M_bounded AE_I2], rule_format])
     also have "\<dots> = B * \<bar>B'\<bar> * emeasure M (space M)" by simp
