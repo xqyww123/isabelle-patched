@@ -9,7 +9,29 @@ sig
   val coercion_enabled: bool Config.T
   val add_type_map: term -> Context.generic -> Context.generic
   val add_coercion: term -> Context.generic -> Context.generic
+  val pretty_coercions: Proof.context -> Pretty.T
   val print_coercions: Proof.context -> unit
+
+  (*for the new inference (Tools/coercion_inference.ML)*)
+  datatype variance = COVARIANT | CONTRAVARIANT | INVARIANT | INVARIANT_TO of typ
+  datatype coerce_arg = PERMIT | FORBID | LEAVE
+  type derived =
+   {coercion_step: string * string -> ((term * (typ list * typ list)) * string) option,
+    closed: int Graph.T,
+    above: string list Symtab.table,
+    below: string list Symtab.table,
+    fun_edges: bool,
+    depth: int}
+  val typ_depth: typ -> int
+  val coes_of: Proof.context -> (term * ((typ list * typ list) * term list)) Symreltab.table
+  val tmaps_of: Proof.context -> (term * variance list) Symtab.table
+  val derived_of: Proof.context -> derived
+  val merge_warning:
+    (term * ((typ list * typ list) * term list)) Symreltab.table *
+    (term * ((typ list * typ list) * term list)) Symreltab.table ->
+    (term * ((typ list * typ list) * term list)) Symreltab.table -> string option
+  val update_coerce_arg: Proof.context -> bool -> term -> bool
+  val coercion_infer_types: Proof.context -> term list -> term list
 end;
 
 structure Subtyping: SUBTYPING =
@@ -20,6 +42,112 @@ struct
 datatype variance = COVARIANT | CONTRAVARIANT | INVARIANT | INVARIANT_TO of typ;
 datatype coerce_arg = PERMIT | FORBID | LEAVE
 
+(*what the new inference (Tools/coercion_inference.ML) reads of the data besides their tables*)
+type derived =
+ {coercion_step: string * string -> ((term * (typ list * typ list)) * string) option,  (*the step
+    F3 takes from head a towards head b, with the head it leads to: the coercion declared for the
+    pair, else the first one on the first irreducible path of closed, each with its two lists of
+    type arguments; NONE without an edge from a to b*)
+  closed: int Graph.T,  (*the transitive closure of the graph of the declared coercions that are on
+    no cycle, over the nodes of the full graph*)
+  above: string list Symtab.table,  (*a head, then the heads above it, those with fewer heads
+    below them first: an order that extends the order of the heads*)
+  below: string list Symtab.table,  (*a head, then the heads below it, those with fewer heads
+    above them first*)
+  fun_edges: bool,  (*some coercion leads into "fun"*)
+  depth: int};  (*the heads and one more, times the depth of the deepest type of a declared
+    coercion*)
+
+fun typ_depth (Type (_, Ts)) = 1 + fold (Integer.max o typ_depth) Ts 0
+  | typ_depth _ = 0;
+
+(*the declared coercions: the entries of coes without component coercions*)
+fun declared_coercions coes =
+  Symreltab.fold_rev (fn (pair, (co, (TUs, []))) => cons (pair, (co, TUs)) | _ => I) coes [];
+
+(*the pairs of the declared coercions that lie on a cycle of declared coercions, each with a head
+  that stands for its cycle (all heads that reach one another): only a theory merge forms one*)
+fun cyclic_coercions coes =
+  let
+    val pairs = map #1 (declared_coercions coes);
+    val graph =
+      Graph.empty
+      |> fold (fn (a, b) => Graph.default_node (a, ()) #> Graph.default_node (b, ())) pairs
+      |> fold Graph.add_edge pairs;
+    val cycle_of =
+      Symtab.lookup
+        (Symtab.make (maps (fn heads => map (rpair (hd heads)) heads) (Graph.strong_conn graph)));
+  in
+    pairs |> map_filter (fn (a, b) =>
+      if cycle_of a = cycle_of b then SOME ((a, b), the (cycle_of a)) else NONE)
+  end;
+
+(*the warning of a theory merge that forms cycles of coercions or adds coercions to one: it names
+  the coercions of these cycles*)
+fun merge_warning (coes1, coes2) coes =
+  (*one side adds nothing*)
+  if pointer_eq (coes, coes1) orelse pointer_eq (coes, coes2) then NONE
+  else
+    (case cyclic_coercions coes of
+      [] => NONE
+    | cyclic =>
+        let
+          val cyclic0 = map #1 (cyclic_coercions coes1 @ cyclic_coercions coes2);
+          val formed =
+            cyclic |> map_filter (fn (pair, cycle) =>
+              if member (op =) cyclic0 pair then NONE else SOME cycle);
+        in
+          (case filter (member (op =) formed o #2) cyclic of
+            [] => NONE
+          | named =>
+              SOME (cat_lines
+                ("Coercions form a cycle after the theory merge:" ::
+                  map (fn ((a, b), _) => "  from " ^ quote a ^ " to " ^ quote b) named @
+                 ["The new coercion inference (option " ^ quote "coercion_legacy = false" ^
+                    ") does not use them.",
+                  "Delete one of them (attribute " ^ quote "coercion_delete" ^
+                    ") to make the others usable."])))
+        end);
+
+fun derive coes graph : derived =
+  let
+    val cyclic = map #1 (cyclic_coercions coes);
+    val declared =
+      Symreltab.make (filter_out (member (op =) cyclic o #1) (declared_coercions coes));
+    (*the edges of the derived coercions are composed of declared ones, and a theory merge
+      leaves the union of two closed graphs unclosed*)
+    val closed =
+      Graph.fold (fn (a, (arity, _)) => Graph.new_node (a, arity)) graph Graph.empty
+      |> Symreltab.fold (Graph.add_edge_trans_acyclic o #1) declared;
+    val coercion_depth =
+      Symreltab.fold (fn (_, (co, _)) => Integer.max (typ_depth (fastype_of co))) declared 0;
+    fun number side a = Graph.Keys.fold (K (Integer.add 1)) (side closed a) 0;
+    (*a and the heads on one side of it, by their number of heads on the other side*)
+    fun ordered side other =
+      Symtab.make (Graph.keys closed |> map (fn a =>
+        (a, a :: map #2 (sort (int_ord o apply2 #1)
+          (map (fn h => (number other h, h)) (Graph.Keys.dest (side closed a)))))));
+    (*of an edge of closed: the second head of its first irreducible path; computed when first
+      asked for, once for these data*)
+    val first_step =
+      Cache.create Symreltab.empty Symreltab.lookup Symreltab.update
+        (fn edge => nth (hd (Graph.irreducible_paths closed edge)) 1);
+    fun coercion_step (a, b) =
+      (case Symreltab.lookup declared (a, b) of
+        SOME entry => SOME (entry, b)
+      | NONE =>
+          if Graph.is_edge closed (a, b) then
+            let val p = first_step (a, b) in SOME (the (Symreltab.lookup declared (a, p)), p) end
+          else NONE);
+  in
+    {coercion_step = coercion_step,
+     closed = closed,
+     above = ordered Graph.imm_succs Graph.imm_preds,
+     below = ordered Graph.imm_preds Graph.imm_succs,
+     fun_edges = not (Graph.is_minimal closed "fun") handle Graph.UNDEF _ => false,
+     depth = (length (Graph.keys graph) + 1) * coercion_depth}
+  end;
+
 datatype data = Data of
   {coes: (term * ((typ list * typ list) * term list)) Symreltab.table,  (*coercions table*)
    (*full coercions graph - only used at coercion declaration/deletion*)
@@ -27,11 +155,13 @@ datatype data = Data of
    (*coercions graph restricted to base types - for efficiency reasons stored in the context*)
    coes_graph: int Graph.T,
    tmaps: (term * variance list) Symtab.table,  (*map functions*)
-   coerce_args: coerce_arg list Symtab.table  (*special constants with non-coercible arguments*)};
+   coerce_args: coerce_arg list Symtab.table,  (*special constants with non-coercible arguments*)
+   derived: derived lazy  (*computed at most once for each value of the data*)};
 
 fun make_data (coes, full_graph, coes_graph, tmaps, coerce_args) =
   Data {coes = coes, full_graph = full_graph, coes_graph = coes_graph,
-    tmaps = tmaps, coerce_args = coerce_args};
+    tmaps = tmaps, coerce_args = coerce_args,
+    derived = Lazy.lazy (fn () => derive coes full_graph)};
 
 fun merge_error_coes (a, b) =
   error ("Cannot merge coercion tables.\nConflicting declarations for coercions from " ^
@@ -51,22 +181,28 @@ structure Data = Generic_Data
   val empty = make_data (Symreltab.empty, Graph.empty, Graph.empty, Symtab.empty, Symtab.empty);
   fun merge
     (Data {coes = coes1, full_graph = full_graph1, coes_graph = coes_graph1,
-      tmaps = tmaps1, coerce_args = coerce_args1},
+      tmaps = tmaps1, coerce_args = coerce_args1, ...},
       Data {coes = coes2, full_graph = full_graph2, coes_graph = coes_graph2,
-        tmaps = tmaps2, coerce_args = coerce_args2}) =
-    make_data (Symreltab.merge (eq_pair (op aconv)
-        (eq_pair (eq_pair (eq_list (op =)) (eq_list (op =))) (eq_list (op aconv))))
-        (coes1, coes2) handle Symreltab.DUP key => merge_error_coes key,
-      Graph.merge (op =) (full_graph1, full_graph2),
-      Graph.merge (op =) (coes_graph1, coes_graph2),
-      Symtab.merge (eq_pair (op aconv) (op =)) (tmaps1, tmaps2)
-        handle Symtab.DUP key => merge_error_tmaps key,
-      Symtab.merge (eq_list (op =)) (coerce_args1, coerce_args2)
-        handle Symtab.DUP key => merge_error_coerce_args key);
+        tmaps = tmaps2, coerce_args = coerce_args2, ...}) =
+    let
+      val coes =
+        Symreltab.merge (eq_pair (op aconv)
+          (eq_pair (eq_pair (eq_list (op =)) (eq_list (op =))) (eq_list (op aconv))))
+          (coes1, coes2) handle Symreltab.DUP key => merge_error_coes key;
+      val _ = Option.app warning (merge_warning (coes1, coes2) coes);
+    in
+      make_data (coes,
+        Graph.merge (op =) (full_graph1, full_graph2),
+        Graph.merge (op =) (coes_graph1, coes_graph2),
+        Symtab.merge (eq_pair (op aconv) (op =)) (tmaps1, tmaps2)
+          handle Symtab.DUP key => merge_error_tmaps key,
+        Symtab.merge (eq_list (op =)) (coerce_args1, coerce_args2)
+          handle Symtab.DUP key => merge_error_coerce_args key)
+    end;
 );
 
 fun map_data f =
-  Data.map (fn Data {coes, full_graph, coes_graph, tmaps, coerce_args} =>
+  Data.map (fn Data {coes, full_graph, coes_graph, tmaps, coerce_args, ...} =>
     make_data (f (coes, full_graph, coes_graph, tmaps, coerce_args)));
 
 fun map_coes_and_graphs f =
@@ -88,6 +224,7 @@ val coes_of = #coes o rep_data;
 val coes_graph_of = #coes_graph o rep_data;
 val tmaps_of = #tmaps o rep_data;
 val coerce_args_of = #coerce_args o rep_data;
+val derived_of = Lazy.force o #derived o rep_data;
 
 
 
@@ -883,11 +1020,7 @@ fun coercion_infer_types ctxt raw_ts =
 
 val coercion_enabled = Attrib.setup_config_bool \<^binding>\<open>coercion_enabled\<close> (K false);
 
-val _ =
-  Theory.setup
-    (Context.theory_map
-      (Syntax_Phases.term_check ~100 "coercions"
-        (fn ctxt => Config.get ctxt coercion_enabled ? coercion_infer_types ctxt)));
+(*the check at stage -100 is in Tools/coercion_inference.ML*)
 
 
 (* declarations *)
@@ -938,17 +1071,29 @@ fun add_type_map raw_t context =
 
 fun transitive_coercion ctxt tab G (a, b) =
   let
-    fun safe_app t (Abs (x, T', u)) =
+    (*apart: the type variables of t renamed apart from those of the composite so far*)
+    fun safe_app apart t (abs as Abs (x, T', u)) =
       let
-        val t' = map_types Type_Infer.paramify_vars t;
+        val rename = if apart then Logic.incr_tvar (maxidx_of_term abs + 1) else I;
+        val t' = map_types (Type_Infer.paramify_vars o rename) t;
       in
         singleton (coercion_infer_types ctxt) (Abs(x, T', (t' $ u)))
       end;
-    val path = hd (Graph.irreducible_paths G (a, b));
+    val path =
+      (case Graph.irreducible_paths G (a, b) of
+        path :: _ => path
+      | [] =>
+          error ("Cannot derive the coercion from " ^ quote a ^ " to " ^ quote b ^
+            ": the declared coercions form a cycle.\nDelete one of them first (attribute " ^
+            quote "coercion_delete" ^ ")."));
     val path' = fst (split_last path) ~~ tl path;
     val coercions = map (fst o the o Symreltab.lookup tab) path';
-    val trans_co = singleton (Variable.polymorphic ctxt)
-      (fold safe_app coercions (mk_identity dummyT));
+    fun composite apart =
+      singleton (Variable.polymorphic ctxt)
+        (fold (safe_app apart) coercions (mk_identity dummyT));
+    (*as the original composes, which takes type variables of the same name in two coercions of
+      the path for one, wherever that succeeds: the readings of the original inference stay*)
+    val trans_co = composite false handle ERROR _ => composite true;
     val (Ts, Us) = apply2 dest_Type_args (Term.dest_funT (type_of trans_co));
   in
     (trans_co, ((Ts, Us), coercions))
@@ -998,6 +1143,10 @@ fun add_coercion raw_t context =
     map_coes_and_graphs coercion_data_update context
   end;
 
+fun pretty_typed ctxt t =
+  Pretty.block
+    [Syntax.pretty_term ctxt t, Pretty.str " :: ", Syntax.pretty_typ ctxt (fastype_of t)];
+
 fun delete_coercion raw_t context =
   let
     val ctxt = Context.proof_of context;
@@ -1034,10 +1183,6 @@ fun delete_coercion raw_t context =
         (fold Symreltab.update ins tab', G'', restrict_graph G'')
       end
 
-    fun show_term t =
-      Pretty.block [Syntax.pretty_term ctxt t,
-        Pretty.str " :: ", Syntax.pretty_typ ctxt (fastype_of t)];
-
     fun coercion_data_update (tab, G, _) =
       (case Symreltab.lookup tab (a, b) of
         NONE => err_coercion false
@@ -1051,42 +1196,110 @@ fun delete_coercion raw_t context =
               Syntax.string_of_term ctxt t ^ " :: " ^
               Syntax.string_of_typ ctxt (fastype_of t) ^ "\n\n" ^
               Pretty.string_of
-                (Pretty.big_list "Deleting one of the coercions:" (map show_term ts)) ^
+                (Pretty.big_list "Deleting one of the coercions:" (map (pretty_typed ctxt) ts)) ^
               "\nwill also remove the transitive coercion.")
           else err_coercion true);
   in
     map_coes_and_graphs coercion_data_update context
   end;
 
-fun print_coercions ctxt =
+(*the coercions that the new inference uses, the map functions with the variances of their
+  arguments, the constants with coercion arguments, the coercions on a cycle*)
+fun pretty_coercions ctxt =
   let
-    fun separate _ [] = ([], [])
-      | separate P (x :: xs) = (if P x then apfst else apsnd) (cons x) (separate P xs);
+    val {closed, coercion_step, ...} = derived_of ctxt;
+    (*the declared coercions that F3 takes from a to b, one after another*)
+    fun path (a, b) =
+      let val (entry, p) = the (coercion_step (a, b))
+      in entry :: (if p = b then [] else path (p, b)) end;
+    val thy = Proof_Context.theory_of ctxt;
+    (*the type arguments of the two types of a coercion: a declared one's own; for a derived one,
+      those of the composite of its declared coercions, each with type variables of its own
+      (section 6), or dummies where a range does not unify with the next domain*)
+    fun type_args [(_, args)] = args
+      | type_args entries =
+          let
+            val ((t, (Ts, _)), (_, (_, Us))) = (hd entries, List.last entries);
+            fun step (u, _) (U, (tyenv, maxidx)) =
+              let
+                val V = Logic.incr_tvar (maxidx + 1) (fastype_of u);
+                val (A, B) = dest_funT V;
+              in (B, Sign.typ_unify thy (U, A) (tyenv, Int.max (maxidx, maxidx_of_typ V))) end;
+            val (T, U) = dest_funT (fastype_of t);
+          in
+            let val (U', (tyenv, _)) = fold step (tl entries) (U, (Vartab.empty, maxidx_of_term t))
+            in
+              Logic.mk_type (Envir.norm_type tyenv (T --> U'))
+              |> Term_Subst.zero_var_indexes |> Logic.dest_type |> dest_funT
+              |> apply2 dest_Type_args
+            end handle Type.TUNIFY => (map (K dummyT) Ts, map (K dummyT) Us)
+          end;
+    val coercions =
+      Symreltab.dest (Graph.fold (fn (a, (_, (_, bs))) =>
+        Graph.Keys.fold (fn b => Symreltab.update ((a, b), path (a, b))) bs) closed
+          Symreltab.empty)
+      |> map (fn (pair, entries) => (pair, (entries, type_args entries)));
     val (simple, complex) =
-      separate (fn (_, (_, ((Ts, Us), _))) => null Ts andalso null Us)
-        (Symreltab.dest (coes_of ctxt));
-    fun show_coercion ((a, b), (t, ((Ts, Us), _))) =
+      List.partition (fn (_, (_, (Ts, Us))) => null Ts andalso null Us) coercions;
+    fun show_pair (a, Ts) (b, Us) prts =
       Pretty.item [Pretty.block
-       [Syntax.pretty_typ ctxt (Type (a, Ts)), Pretty.brk 1,
-        Pretty.str "<:", Pretty.brk 1,
-        Syntax.pretty_typ ctxt (Type (b, Us)), Pretty.brk 3,
-        Pretty.block
-         [Pretty.keyword2 "using", Pretty.brk 1,
-          Pretty.quote (Syntax.pretty_term ctxt t)]]];
+       ([Syntax.pretty_typ ctxt (Type (a, Ts)), Pretty.brk 1,
+         Pretty.str "<:", Pretty.brk 1,
+         Syntax.pretty_typ ctxt (Type (b, Us)), Pretty.brk 3] @ prts)];
+    fun using t =
+      Pretty.block
+        [Pretty.keyword2 "using", Pretty.brk 1, Pretty.quote (Syntax.pretty_term ctxt t)];
+    fun show_coercion ((a, b), (entries, (Ts, Us))) =
+      show_pair (a, Ts) (b, Us)
+        (case entries of
+          [(t, _)] => [using t, Pretty.str ",", Pretty.brk 1, Pretty.str "declared"]
+        | _ =>
+            Pretty.str "derived:" :: Pretty.brk 1 ::
+              Pretty.separate ", then" (map (pretty_typed ctxt o #1) entries));
 
     val type_space = Proof_Context.type_space ctxt;
     val tmaps =
       sort (Name_Space.extern_ord ctxt type_space o apply2 #1)
         (Symtab.dest (tmaps_of ctxt));
-    fun show_map (c, (t, _)) =
+    fun show_variance COVARIANT = Pretty.str "covariant"
+      | show_variance CONTRAVARIANT = Pretty.str "contravariant"
+      | show_variance INVARIANT = Pretty.str "invariant"
+      | show_variance (INVARIANT_TO T) =
+          Pretty.block [Pretty.str "fixed to", Pretty.brk 1, Syntax.pretty_typ ctxt T];
+    fun show_map (c, (t, vs)) =
       Pretty.block
        [Name_Space.pretty ctxt type_space c, Pretty.str ":",
-        Pretty.brk 1, Pretty.quote (Syntax.pretty_term ctxt t)];
+        Pretty.brk 1, Pretty.quote (Syntax.pretty_term ctxt t), Pretty.brk 3,
+        Pretty.list "(" ")" (map show_variance vs)];
+
+    val const_space = Proof_Context.const_space ctxt;
+    val coerce_args =
+      sort (Name_Space.extern_ord ctxt const_space o apply2 #1)
+        (Symtab.dest (coerce_args_of ctxt));
+    fun show_arg PERMIT = "+"
+      | show_arg FORBID = "-"
+      | show_arg LEAVE = "0";
+    fun show_args (c, args) =
+      Pretty.block
+        (Name_Space.pretty ctxt const_space c :: Pretty.str ":" ::
+          maps (fn arg => [Pretty.brk 1, Pretty.str (show_arg arg)]) args);
+
+    val coes = coes_of ctxt;
+    fun show_cyclic ((a, b), _) =
+      let val (t, ((Ts, Us), _)) = the (Symreltab.lookup coes (a, b))
+      in show_pair (a, Ts) (b, Us) [using t] end;
   in
    [Pretty.big_list "coercions between base types:" (map show_coercion simple),
     Pretty.big_list "other coercions:" (map show_coercion complex),
-    Pretty.big_list "coercion maps:" (map show_map tmaps)]
-  end |> Pretty.chunks |> Pretty.writeln;
+    Pretty.big_list "coercion maps:" (map show_map tmaps),
+    Pretty.big_list "constants with coercion arguments (coercion_args):"
+      (map show_args coerce_args)] @
+   (case cyclic_coercions coes of
+     [] => []
+   | cyclic => [Pretty.big_list "coercions on a cycle, not used:" (map show_cyclic cyclic)])
+  end |> Pretty.chunks;
+
+val print_coercions = Pretty.writeln o pretty_coercions;
 
 
 (* attribute setup *)

@@ -45,6 +45,9 @@ sig
   val const_space: Proof.context -> Name_Space.T
   val lookup_free: Proof.context -> string -> string option
   val printable_const: Proof.context -> string -> bool
+  structure Short_Name_Consts: HOOKS
+    where type arg = Proof.context * string and type state = string list
+  val short_name_consts: Proof.context -> string -> string list
   val exclude_consts: Symset.T -> Proof.context -> Proof.context
   val defs_context: Proof.context -> Defs.context
   val intern_class: Proof.context -> xstring -> string
@@ -138,6 +141,9 @@ sig
   val is_stmt: Proof.context -> bool
   val set_stmt: bool -> Proof.context -> Proof.context
   val restore_stmt: Proof.context -> Proof.context -> Proof.context
+  val is_header: Proof.context -> bool
+  val set_header: bool -> Proof.context -> Proof.context
+  val restore_header: Proof.context -> Proof.context -> Proof.context
   val add_thms_dynamic: binding * (Context.generic -> thm list) ->
     Proof.context -> string * Proof.context
   val add_thms_lazy: string -> (binding * thm list lazy) -> Proof.context -> Proof.context
@@ -147,6 +153,8 @@ sig
     Proof.context -> (string * thm list) list * Proof.context
   val put_thms: bool -> string * thm list option -> Proof.context -> Proof.context
   val alias_fact: binding -> string -> Proof.context -> Proof.context
+  structure Indexed_Facts: HOOKS
+    where type arg = thm list and type state = Proof.context
   val read_var: binding * string option * mixfix -> Proof.context ->
     (binding * typ option * mixfix) * Proof.context
   val cert_var: binding * typ option * mixfix -> Proof.context ->
@@ -393,6 +401,13 @@ fun lookup_free ctxt x =
 fun printable_const ctxt x =
   is_none (lookup_free ctxt x) andalso
     not (Symset.member (exclude_consts_of ctxt) x);
+
+(*the constants, in that package's order, that a package reading some short names in its own way
+  reads the short name x as here where x stands for no variable, as intern_const reads names; none
+  where no such package reads it*)
+structure Short_Name_Consts = Hooks(type arg = Proof.context * string type state = string list);
+
+fun short_name_consts ctxt x = Short_Name_Consts.invoke (Context.Proof ctxt) (ctxt, x) [];
 
 fun exclude_consts names2 =
   map_consts (fn (names1, consts, thy_consts) => (Symset.union names1 names2, consts, thy_consts));
@@ -1236,15 +1251,35 @@ val set_stmt = Config.put inner_stmt;
 val restore_stmt = set_stmt o is_stmt;
 
 
+(* header of a context block *)
+
+val inner_header = Config.declare_bool ("inner_header", \<^here>) (K false);
+fun is_header ctxt = Config.get ctxt inner_header;
+val set_header = Config.put inner_header;
+val restore_header = set_header o is_header;
+
+
 (* facts *)
 
 fun add_thms_dynamic arg ctxt =
   ctxt |> map_facts_result (Facts.add_dynamic (Context.Proof ctxt) arg);
 
+(*sees the theorems of each fact that a context indexes by its proposition -- the facts of a
+  statement or a proof, and the result that a block exports -- in the context that has it*)
+structure Indexed_Facts = Hooks(type arg = thm list type state = Proof.context);
+
 local
 
-fun add_facts {index} arg ctxt = ctxt
-  |> map_facts_result (Facts.add_static (Context.Proof ctxt) {strict = false, index = index} arg);
+fun add_facts {index} (arg as (_, ths)) ctxt =
+  let
+    val (name, ctxt') =
+      ctxt |> map_facts_result
+        (Facts.add_static (Context.Proof ctxt) {strict = false, index = index} arg);
+  in
+    (*Facts.add_static has forced ths where index holds*)
+    (name,
+      if index then Indexed_Facts.invoke (Context.Proof ctxt') (Lazy.force ths) ctxt' else ctxt')
+  end;
 
 fun update_facts flags (b, SOME ths) ctxt = ctxt |> add_facts flags (b, Lazy.value ths) |> #2
   | update_facts _ (b, NONE) ctxt = ctxt |> map_facts (Facts.del (full_name ctxt b));

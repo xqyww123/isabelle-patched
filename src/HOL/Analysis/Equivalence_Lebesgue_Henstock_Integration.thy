@@ -456,7 +456,7 @@ proof -
 
     have "(\<lambda>n. emeasure lborel (A \<inter> ?B n)) \<longlonglongrightarrow> emeasure lborel (\<Union>n::nat. A \<inter> ?B n)"
       by (intro Lim_emeasure_incseq) (auto simp: incseq_def box_def)
-    also have "(\<lambda>n. emeasure lborel (A \<inter> ?B n)) = (\<lambda>n. measure lborel (A \<inter> ?B n))"
+    also have "(\<lambda>n. emeasure lborel (A \<inter> ?B n)) = (\<lambda>x. measure lborel (A \<inter> ?B x))"
     proof (intro ext emeasure_eq_ennreal_measure)
       fix n have "emeasure lborel (A \<inter> ?B n) \<le> emeasure lborel (?B n)"
         by (intro emeasure_mono) auto
@@ -4990,8 +4990,8 @@ proposition negligible_differentiable_vimage:
   shows "negligible {x \<in> S. f x \<in> T}"
 proof -
   define U where
-    "U \<equiv> \<lambda>n::nat. {x \<in> S. \<forall>y. y \<in> S \<and> norm(y - x) < 1/n
-                     \<longrightarrow> norm(y - x) \<le> n * norm(f y - f x)}"
+    "U \<equiv> \<lambda>x::nat. {xa \<in> S. \<forall>y. y \<in> S \<and> norm(y - xa) < 1/x
+                     \<longrightarrow> norm(y - xa) \<le> x * norm(f y - f xa)}"
   have "negligible {x \<in> U n. f x \<in> T}" if "n > 0" for n
   proof (subst locally_negligible_alt, clarify)
     fix a
