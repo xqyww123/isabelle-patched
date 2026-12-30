@@ -56,10 +56,12 @@ datatype variance = datatype Subtyping.variance;
 (** options **)
 
 (*the switch (10.2): the original inference (Subtyping)*)
-val coercion_legacy = Config.declare_option_bool ("coercion_legacy", \<^here>);
+val coercion_legacy =
+  Attrib.setup_option_bool (\<^system_option>\<open>coercion_legacy\<close>, \<^here>);
 
 (*the census (10.3): the directory of its records; empty: off*)
-val census = Config.declare_option_string ("coercion_census", \<^here>);
+val census =
+  Config.declare_option_string (\<^system_option>\<open>coercion_census\<close>, \<^here>);
 
 (*a tracing message on each batch that the solver reads (12)*)
 val coercion_trace = Attrib.setup_config_bool \<^binding>\<open>coercion_trace\<close> (K false);
@@ -296,6 +298,15 @@ fun uncounted
      node_env = node_env ctxt kinds memo counts, counts = counts, trace = trace}
   end;
 
+(*the same surroundings with the given limit on created parameters*)
+fun put_limit limit
+    ({ctxt, tmaps, coercion_step, closed, above, below, fun_edges, expected, patterns, solver,
+      check, kinds, node_env, counts, trace, ...}: env) : env =
+  {ctxt = ctxt, tmaps = tmaps, coercion_step = coercion_step, closed = closed, above = above,
+   below = below, fun_edges = fun_edges, expected = expected, patterns = patterns,
+   limit = limit, solver = solver, check = check, kinds = kinds, node_env = node_env,
+   counts = counts, trace = trace};
+
 (*under coercion_trace: f on its records*)
 fun traced (env: env) f = Option.app f (#trace env);
 
@@ -415,7 +426,8 @@ type first_use_data =
  {batch: term list,  (*the working batch as generated*)
   table: typ list,  (*the types of the untyped variables (section 0) not yet handled*)
   not_taken: typ list,  (*those of the variables whose first-use types C0 did not take*)
-  start: typ Vartab.table};  (*the substitution the pass starts from: the equations alone*)
+  start: typ Vartab.table};  (*the substitution the pass starts from: the equations of the text
+    and the first-use types C0 took*)
 
 type state =
  {tye: typ Vartab.table,
@@ -536,15 +548,17 @@ fun unify_eq env = unify_eq_by env (K true);
 
 (*equations entered into the substitution the first-use pass starts from (7.3), on the first-use
   data and the index of a state; before the data are made, none is entered: their start is the
-  substitution of the generated state.  They hold in the substitution of the state, which satisfies
-  every equation of that one, so they unify*)
+  substitution of the generated state.  That substitution holds only what the substitution of the
+  state holds too: the equations of the text, and the heads and fixed type variables of the
+  first-use types C0 took (first_use_types: the parameters left in them are new ones that occur
+  nowhere else).  So an equation that the state has solved unifies here*)
 fun enter_first_use _ _ (NONE, idx) = (NONE, idx)
   | enter_first_use ctxt eqs (SOME {batch, table, not_taken, start}, idx) =
       let
         val (start', idx') =
           fold (Type_Infer_Context.unify ctxt (K true)) eqs (start, idx)
             handle Type_Infer_Context.NO_UNIFIER _ =>
-              raise Fail "Coercion_Inference: an equation fails on the equations alone";
+              raise Fail "Coercion_Inference: an equation fails where the first-use pass starts";
       in (SOME {batch = batch, table = table, not_taken = not_taken, start = start'}, idx') end;
 
 (*an equation of the text (7.3, a decision 11.4, Refine): solved, and entered into the substitution
@@ -570,16 +584,17 @@ fun fresh (env: env) S (st: state) =
 type audit =
  {generated: term list Unsynchronized.ref,
   expected: Vartab.set Unsynchronized.ref,
+  limit: (unit -> int) Unsynchronized.ref,  (*the solver's limit on created parameters*)
   states: state list Unsynchronized.ref};
 
 structure Audit_Data = Proof_Data(type T = audit option; fun init _ = NONE);
 
 fun audited ctxt f = (case Audit_Data.get ctxt of SOME a => f a | NONE => ());
 
-fun audit_start ctxt inference nodes expected generated =
+fun audit_start ctxt inference nodes expected limit generated =
   (Deferred_Node.audit_start ctxt inference nodes;
-   audited ctxt (fn {generated = generated', expected = expected', states} =>
-    (generated' := generated; expected' := expected; states := [])));
+   audited ctxt (fn {generated = generated', expected = expected', limit = limit', states} =>
+    (generated' := generated; expected' := expected; limit' := limit; states := [])));
 
 val audit_tried = Deferred_Node.audit_tried;
 
@@ -1562,7 +1577,9 @@ fun is_open_typ env A =
 
 (*what reading order meets in a batch*)
 datatype reading =
-  Point of int * typ * typ |  (*an insertion point or an obligation: its marker, lhs <: rhs*)
+  Point of int * typ * typ |  (*an insertion point: its marker, lhs <: rhs*)
+  Obligation of int * typ * typ |  (*an obligation: its marker, the operator's type <: the function
+    type of the application*)
   Enter_App | Leave_App |  (*before and after an application is read*)
   Slot of typ |  (*an abstraction, before its body*)
   Atom of term * typ option * (typ * bool) list;  (*an atom; the type written directly around it;
@@ -1647,7 +1664,7 @@ fun fold_reading env f =
             val (h, operands) = dest t [];
             fun part own (u, P) = visit bs false NONE own u P;
             fun operand ((obligation, u), P) (acc, later) =
-              let val obliged = fold (f o Point) (the_list obligation) in
+              let val obliged = fold (f o Obligation) (the_list obligation) in
                 if later_read P then (obliged acc, (true, (u, P)) :: later)
                 else
                   (case dest_point u of
@@ -1680,8 +1697,9 @@ datatype pass_item =
   Enter | Leave |  (*an application with a point of the last kind begins, ends*)
   Slot_Item of typ |  (*an abstraction whose slot has a parameter under the equations, before its
     body*)
-  Fixed_Point of cstr |  (*a point whose position has no parameter under the equations*)
-  Param_Point of cstr;  (*one whose position has*)
+  Fixed_Point of cstr * bool |  (*a point whose position has no parameter under the equations,
+    with whether it is an obligation*)
+  Param_Point of cstr * bool;  (*one whose position has*)
 
 (*the batch in reading order as the pass reads it, the positions under the equations start: its
   insertion points and obligations as constraints lhs <: rhs, the applications that have a
@@ -1695,10 +1713,11 @@ fun first_use_reading env start batch Ts =
       then (items, (n + 1, Typtab.update (T, n) first)) else acc;
     fun has_param T =
       Term.exists_subtype Term.is_TVar T andalso not (null (params_of env start [T]));
-    fun point (m, S, T) =
+    fun point obligation (m, S, T) =
       let val c: cstr = {lhs = S, rhs = T, origin = (m, [])}
-      in if has_param T then Param_Point c else Fixed_Point c end;
-    fun read (Point p) (items, seen) = (point p :: items, seen)
+      in if has_param T then Param_Point (c, obligation) else Fixed_Point (c, obligation) end;
+    fun read (Point p) (items, seen) = (point false p :: items, seen)
+      | read (Obligation p) (items, seen) = (point true p :: items, seen)
       | read Enter_App (items, seen) = (Enter :: items, seen)
       | read Leave_App (items, seen) = (Leave :: items, seen)
       | read (Slot S) acc =
@@ -1788,7 +1807,8 @@ type application =
   sort admits, or is marked as giving no type.  A parameter that the result point equates with a
   part of the enclosing position at an invariant place is not decided there: the application
   around decides it (Rule 2(f)).  The pass counts the parameters it creates from zero, against the
-  limit of the solver.  Result: the copy, and the parameters that give no type*)
+  limit of the solver.  Result: the copy, and under coercion_trace the markers noted for its
+  parameters*)
 fun first_use_pass (env: env) start skipped items (st: state) =
   let
     val {first_use_reads, pass_created, pass_stopped, pass_events, pass_entries, pass_types,
@@ -2163,8 +2183,9 @@ fun first_use_pass (env: env) start skipped items (st: state) =
 
     (*a point: the application just read is closed, then the point is related for the application
       being read.  A position without a parameter, while no parameter is marked and
-      no bound waits: a unification that succeeds is all that is done*)
-    fun point fixed (c as {lhs = S, rhs = T, ...}: cstr) (sc: state) =
+      no bound waits: a unification that succeeds is all that is done.  An obligation whose
+      operator has a function type states that type, as F7*)
+    fun point fixed obligation (c as {lhs = S, rhs = T, ...}: cstr) (sc: state) =
       let
         val _ = count first_use_reads 1;
         fun params () = params_of env (#tye sc) [S, T];
@@ -2176,7 +2197,10 @@ fun first_use_pass (env: env) start skipped items (st: state) =
               val F = top ();
               val sc1 = close_last (SOME (F, c)) sc;
               val _ = relating c;
-              fun related () = steps F [(c, false)] [] sc1;
+              fun related () =
+                (case (obligation, Type_Infer.deref (#tye sc1) S) of
+                  (true, Type ("fun", _)) => steps F [] [((S, T), false)] sc1
+                | _ => steps F [(c, false)] [] sc1);
               val sc2 =
                 if fixed andalso Vartab.is_empty (! no_type) andalso Vartab.is_empty (! bounds)
                 then
@@ -2239,56 +2263,47 @@ fun first_use_pass (env: env) start skipped items (st: state) =
             sc'
           end
       | item (Slot_Item S) sc = slot S (settled sc)
-      | item (Fixed_Point c) sc = point true c sc
-      | item (Param_Point c) sc = point false c sc;
+      | item (Fixed_Point (c, obligation)) sc = point true obligation c sc
+      | item (Param_Point (c, obligation)) sc = point false obligation c sc;
     val sc =
       fold item items
         (st |> map_tye_idx (apfst (K start)) |> map_cs (K []) |> map_obls (K [])
           |> map_recs (K Origtab.empty) |> map_created (K 0))
       |> settled |> (fn sc => guarded (K []) (close (top ()) [] NONE) sc);
     val _ = count pass_created (#created sc);
-    val no_type = ! no_type;
     (*no parameter that gives no type has a head, also through a chain*)
     val _ =
       Vartab.fold (fn (xi, _) => fn () =>
         (case Type_Infer.deref (#tye sc) (TVar (xi, [])) of
           Type _ => count pass_marked_heads 1
-        | _ => ())) no_type ();
-  in (sc, no_type, ! noted) end;
+        | _ => ())) (! no_type) ();
+  in (sc, ! noted) end;
 
 (*the types the pass gives the entries Ts, in reading order (first_use_reading), the items of the
   batch read on a copy of st, skipping each point with a parameter of a variable whose first-use
-  type was not taken.  A parameter that gives no type becomes one of its own in each entry.
-  Result: each entry with its type, whose remaining parameters are renamed to new ones of st (the
-  same by the same); the index of st after them; under coercion_trace, of an entry, the marker
-  noted for the parameter whose value gave it its type in the pass*)
+  type was not taken.  Result: each entry with its type, each parameter left in it replaced by a
+  new parameter of st, one for each place and without a sort: there the first use states no type
+  (7.6); the index of st after them; under coercion_trace, of an entry, the marker noted for the
+  parameter whose value gave it its type in the pass*)
 fun first_use_types (env: env) start not_taken items Ts (st: state) =
   let
     val {first_use_passes, ...} = #counts env;
     val _ = count first_use_passes 1;
     val skipped = param_set env start not_taken;
-    val (sc, no_type, noted) = first_use_pass env start skipped items st;
+    val (sc, noted) = first_use_pass env start skipped items st;
     fun holder (TVar (xi, _)) =
           (case Vartab.lookup (#tye sc) xi of
             SOME U => if is_TVar U orelse Vartab.defined start xi then holder U else SOME xi
           | NONE => NONE)
       | holder (Type (_, Us)) = get_first holder Us
       | holder _ = NONE;
-    val Fs =
-      norm_typs (#tye sc) Ts
-      |> not (Vartab.is_empty no_type) ? map_index (fn (i, F) =>
-          F |> Term.map_atyps (fn A as TVar ((x, j), _) =>
-              if Vartab.defined no_type (x, j) then TVar ((x ^ "'" ^ string_of_int i, j), [])
-              else A
-            | A => A));
-    val params =
-      filter (Type_Infer.is_param o #1) (TVars.list_set (TVars.build (fold TVars.add_tvarsT Fs)));
-    val (news, st') =
-      fold_map (fn (_, S) => fresh_walk S) params (map_tye_idx (apsnd (K (#idx sc))) st);
-    val renaming = TVars.make (params ~~ news);
-    val rename =
-      Term.map_atyps (fn A as TVar v => the_default A (TVars.lookup renaming v) | A => A);
-  in (Ts ~~ map rename Fs, #idx st', Option.mapPartial (Vartab.lookup noted) o holder) end;
+    fun open_place (Type (a, Us)) st' = fold_map open_place Us st' |>> (fn Us' => Type (a, Us'))
+      | open_place (A as TVar (xi, _)) st' =
+          if Type_Infer.is_param xi then fresh_walk [] st' else (A, st')
+      | open_place A st' = (A, st');
+    val (Fs, st') =
+      fold_map open_place (norm_typs (#tye sc) Ts) (map_tye_idx (apsnd (K (#idx sc))) st);
+  in (Ts ~~ Fs, #idx st', Option.mapPartial (Vartab.lookup noted) o holder) end;
 
 
 (* C0 (7.6) *)
@@ -4957,7 +4972,7 @@ fun infer_prepared report out ctxt expected tables (idx, ts) =
               let val (t', _, st') = generate env number t st in (t', st') end) ts st1
             |> with_first_use;
           val _ = generated := length (#cs st2);
-          val _ = audit_start ctxt "solver" (K (#nodes st2)) expected ts';
+          val _ = audit_start ctxt "solver" (K (#nodes st2)) expected (#limit env) ts';
           fun nodes_of steps = if with_nodes then SOME (steps env ts') else NONE;
           (*auto: a small batch by the sweeps of the reference solver, while they have read at
             most a bound proportional to its constraints, and while C0 at a fixpoint would not read
@@ -5189,16 +5204,20 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
   decided node's operand types bound its arguments' types, without insertion points; F3 taking the
   instance that the records of st hold at the place where the engine generated the same
   constraint; written by the writer of the reading and solved from scratch by the reference solver,
-  with the first-use data of st (the equations of the generation entered, the batch generated
-  here)*)
-fun relative_reading ctxt expected generated (st: state) =
+  under the solver's limit on created parameters, with the first-use data of st as they are: the
+  table, the variables not taken, the substitution the pass starts from, and the batch written for
+  the pass from the node table of st (the equations of the generation here go into the state's
+  substitution only)*)
+fun relative_reading ctxt expected limit generated (st: state) =
   let
     val nodes = #nodes st;
     val plain = map strip_points generated;
-    val env = make_env ctxt [] (Unsynchronized.ref []) (new_counts ()) expected NONE plain;
+    val env =
+      make_env ctxt [] (Unsynchronized.ref []) (new_counts ()) expected NONE plain
+      |> put_limit limit;
     val st0 =
       st |> map_cs (K []) |> map_obls (K []) |> map_recs (K Origtab.empty) |> map_created (K 0)
-      |> map_var_heads (K Vartab.empty);
+      |> map_var_heads (K Vartab.empty) |> map_first_use (K NONE);
     fun gen coerce bs t st =
       generate_by env false (#1 (Deferred_Node.numbering [])) coerce bs [] t st;
     val (ts, st1) =
@@ -5262,8 +5281,8 @@ fun relative_reading ctxt expected generated (st: state) =
     val st3 =
       st2 |> map_recs (K recs) |> map_cs (append operand_cs) |> map_markers (K next)
       |> map_nodes (K nodes')
-      |> map_first_use (Option.map (fn {batch = _, table, not_taken, start} =>
-        {batch = ts, table = table, not_taken = not_taken, start = start}));
+      |> map_first_use (K (#first_use st |> Option.map (fn {batch, table, not_taken, start} =>
+        {batch = pass_batch st batch, table = table, not_taken = not_taken, start = start})));
     val st4 = solve env st3;
   in #2 (Type_Infer.finish ctxt (#tye st4) ([], insert_coercions env st4 ts)) end;
 
@@ -5279,7 +5298,7 @@ fun audit_reading check ctxt ts =
       tried = Unsynchronized.ref [], refined = Unsynchronized.ref []};
     val b: audit =
       {generated = Unsynchronized.ref [], expected = Unsynchronized.ref Vartab.empty,
-       states = Unsynchronized.ref []};
+       limit = Unsynchronized.ref (K 0), states = Unsynchronized.ref []};
     val reading =
       Exn.result (check (ctxt |> Deferred_Node.put_audit (SOME a) |> Audit_Data.put (SOME b))) ts;
     val nodes = ! (#nodes a) ();
@@ -5293,7 +5312,8 @@ fun audit_reading check ctxt ts =
     val relative =
       (case (reading, ! (#inference a), ! (#states b)) of
         (Exn.Res _, "solver", st :: _) =>
-          SOME (fn () => relative_reading ctxt (! (#expected b)) (! (#generated b)) st)
+          SOME (fn () =>
+            relative_reading ctxt (! (#expected b)) (! (#limit b)) (! (#generated b)) st)
       | _ => NONE);
     (*only the solver's entries carry the permission at the node's place; a batch that the
       attempt reads is read as (X1) says*)
@@ -5432,7 +5452,8 @@ fun census_record ctxt category (original_timing, original) (engine_timing, engi
   end;
 
 (*the session directories this process has written: forked proofs check concurrently; the first
-  write of a build of the session removes what an earlier build of it left*)
+  write of a build of the session removes the records an earlier build of it left, and nothing
+  else*)
 val census_lock = Synchronized.var "Coercion_Inference.census" ([]: string list);
 
 fun census_append dir thy lines =
@@ -5447,8 +5468,11 @@ fun census_append dir thy lines =
         val written' =
           if member (op =) written key then written
           else
-            ((if File.is_dir session_dir then Isabelle_System.rm_tree session_dir else ());
-             Isabelle_System.make_directory session_dir;
+            ((if File.is_dir session_dir then
+                File.read_dir session_dir
+                |> filter (String.isSuffix ".census")
+                |> List.app (File.rm o Path.append session_dir o Path.basic)
+              else ignore (Isabelle_System.make_directory session_dir));
              key :: written);
         val _ = File.append path (cat_lines lines ^ "\n");
       in written' end)

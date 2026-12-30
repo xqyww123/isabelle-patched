@@ -1895,6 +1895,7 @@ text \<open>
     @{attribute_def (HOL) coercion} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_delete} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_enabled} & : & \<open>attribute\<close> \\
+    @{attribute_def (HOL) coercion_legacy} & : & \<open>attribute\<close> & default \<open>true\<close> \\
     @{attribute_def (HOL) coercion_map} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_args} & : & \<open>attribute\<close> \\
     @{attribute_def (HOL) coercion_trace} & : & \<open>attribute\<close> & default \<open>false\<close> \\
@@ -2012,6 +2013,15 @@ text \<open>
   \<^descr> @{attribute (HOL) "coercion_enabled"} enables the coercion inference
   algorithm.
 
+  \<^descr> @{attribute (HOL) "coercion_legacy"} is the system option
+  @{system_option coercion_legacy} above as a configuration option. A
+  declaration in a theory, as \<^verbatim>\<open>declare [[coercion_legacy = false]]\<close>,
+  holds for the rest of the theory and for the theories that import it,
+  where it takes precedence over their own header and session options. For
+  a part of a theory, it is declared in a context block:
+  \<^verbatim>\<open>context notes [[coercion_legacy = false]] begin\<close>, the part,
+  \<^verbatim>\<open>end\<close>.
+
   \<^descr> @{attribute (HOL) "coercion_trace"} makes the coercion inference above
   issue a tracing message for each term that ordinary type inference cannot
   read and that it reads: the coercions inserted, each with its two types
@@ -2025,6 +2035,20 @@ text \<open>
   with the variance of each argument, the constants with @{attribute (HOL)
   "coercion_args"}, and the declared coercions that form a cycle and are not
   used.
+
+  The system option @{system_option coercion_census} (a directory, Linux
+  only) compares the two algorithms on existing theories, as in
+  \<^verbatim>\<open>isabelle build -o coercion_census=DIR\<close>: each batch of terms is read by
+  both, the reading of the current setting is kept, and each batch that the
+  two read differently is recorded with both readings, its category and its
+  times, in \<^verbatim>\<open>DIR/SESSION/THEORY.census\<close>, which also gets a line of
+  counts for each theory processed. A build of a session first deletes the
+  \<^verbatim>\<open>.census\<close> files of \<^verbatim>\<open>DIR/SESSION\<close>, which thus holds the records
+  of its last build only. \<^verbatim>\<open>DIR\<close> should be an absolute path: a relative
+  one is taken relative to the directory of each session. A session that
+  is already built is built again for this option only under
+  @{system_option build_thorough}. Proofs skipped under
+  @{system_option skip_proofs} are not read, so their terms are not recorded.
 \<close>
 
 
