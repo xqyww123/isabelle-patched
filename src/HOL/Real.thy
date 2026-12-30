@@ -1020,7 +1020,7 @@ lemma real_of_nat_div: "d dvd n \<Longrightarrow> real(n div d) = real n / real 
 
 lemma real_binomial_eq_mult_binomial_Suc:
   assumes "k \<le> n"
-  shows "real(n choose k) = (n + 1 - k) / (n + 1) * (Suc n choose k)"
+  shows "real(n choose k) = (real n + 1 - real k) / (real n + 1) * (Suc n choose k)"
   using assms
   by (simp add: of_nat_binomial_eq_mult_binomial_Suc [of k n] add.commute)
 
@@ -1600,7 +1600,7 @@ lemma floor_ceiling_diff_le': "nat\<lfloor>r - real k\<rfloor> \<le> nat\<lceil>
 lemma ceiling_floor_diff_ge: "nat\<lceil>r - real k\<rceil> \<ge> nat\<lfloor>r\<rfloor> - k"
   by linarith
 
-lemma ceiling_floor_diff_ge': "r \<le> k \<Longrightarrow> nat\<lceil>r - real k\<rceil> \<le> k - nat\<lfloor>r\<rfloor>"
+lemma ceiling_floor_diff_ge': "(r::real) \<le> k \<Longrightarrow> nat\<lceil>r - real k\<rceil> \<le> k - nat\<lfloor>r\<rfloor>"
   by linarith
 
 

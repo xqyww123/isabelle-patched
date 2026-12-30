@@ -767,7 +767,7 @@ proof -
     define x where "x n = root n c - 1" for n
     have "x \<longlonglongrightarrow> 0"
     proof (rule tendsto_sandwich[OF _ _ tendsto_const])
-      show "(\<lambda>n. c / n) \<longlonglongrightarrow> 0"
+      show "(\<lambda>x. c / x) \<longlonglongrightarrow> 0"
         by (intro tendsto_divide_0[OF tendsto_const] filterlim_mono[OF filterlim_real_sequentially])
           (simp_all add: at_infinity_eq_at_top_bot)
       have "x n \<le> c / n" if "1 < n" for n :: nat

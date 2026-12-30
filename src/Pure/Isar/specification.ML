@@ -7,6 +7,7 @@ toplevel polymorphism.
 
 signature SPECIFICATION =
 sig
+  val specified_vars: Proof.context -> string list
   val read_props: string list -> (binding * string option * mixfix) list -> Proof.context ->
     term list * Proof.context
   val close_form: Proof.context -> string list -> term list -> term -> term
@@ -34,6 +35,10 @@ sig
   val parse_multi_specs_abbrevs: (binding * string option * mixfix) list -> multi_specs_cmd ->
     (indexname * string) list list -> Proof.context ->
     (Proof.context * (term * term list)) list
+  val read_multi_specs_for: (binding * string option * mixfix) list ->
+    (binding * string option * mixfix) list -> multi_specs_cmd ->
+    (indexname * string) list list -> Proof.context ->
+    (((binding * typ) * mixfix) list * (Attrib.binding * term) list) * Proof.context
   val axiomatization: (binding * typ option * mixfix) list ->
     (binding * typ option * mixfix) list -> term list ->
     (Attrib.binding * term) list -> theory -> (term list * thm list) * theory
@@ -83,6 +88,13 @@ end;
 
 structure Specification: SPECIFICATION =
 struct
+
+(* the variables a specification defines, while its propositions are checked *)
+
+structure Specified_Vars = Proof_Data (type T = string list; fun init _ = []);
+
+val specified_vars = Specified_Vars.get;
+
 
 (* prepare propositions *)
 
@@ -166,7 +178,7 @@ fun prep_spec_open prep_var parse_prop raw_vars raw_params raw_prems raw_concl c
       map (parse_prop params_ctxt) (raw_concl :: raw_prems)
       |> singleton (dummy_frees params_ctxt (xs @ ys));
 
-    val concl :: prems = Syntax.check_props params_ctxt props;
+    val concl :: prems = Syntax.check_props (Specified_Vars.put xs params_ctxt) props;
     val spec = Logic.list_implies (prems, concl);
     val spec_ctxt = Variable.declare_term spec params_ctxt;
 
@@ -188,17 +200,21 @@ fun parse_specs prep_var parse_prop raw_vars raw_specss raw_abbrevss ctxt =
         (map #2 clauses);
   in (((vars, xs), map #1 clauses, propss), vars_ctxt) end;
 
-fun prep_specs prep_var parse_prop prep_att raw_vars raw_specss raw_abbrevss ctxt =
+(*raw_params: fixed with the variables raw_vars that the specifications define*)
+fun prep_specs prep_var parse_prop prep_att raw_vars raw_params raw_specss raw_abbrevss ctxt =
   let
     val (((vars, xs), clauses, propss), vars_ctxt) =
-      parse_specs prep_var parse_prop raw_vars raw_specss raw_abbrevss ctxt;
+      parse_specs prep_var parse_prop (raw_vars @ raw_params) raw_specss raw_abbrevss ctxt;
 
     (*a clause is closed in its own context: the types of its own variables count*)
     val props =
       dummy_frees vars_ctxt xs propss
       |> map2 (fn (ys, ctxt') => fn concl :: prems => close_form ctxt' ys prems concl) clauses;
 
-    val specs = Syntax.check_props (Proof_Context.separate_statements vars_ctxt) props;
+    val specs =
+      Syntax.check_props
+        (Proof_Context.separate_statements vars_ctxt
+          |> Specified_Vars.put (take (length raw_vars) xs)) props;
     val specs_ctxt = vars_ctxt |> fold Variable.declare_term specs;
 
     val ps = specs_ctxt |> fold_map Proof_Context.inferred_param xs |> fst;
@@ -218,11 +234,14 @@ type multi_specs_cmd =
   ((Attrib.binding * string) * string list * (binding * string option * mixfix) list) list;
 
 fun check_multi_specs xs specs =
-  prep_specs Proof_Context.cert_var (K (K I)) (K I) xs specs (map (K []) specs);
+  prep_specs Proof_Context.cert_var (K (K I)) (K I) xs [] specs (map (K []) specs);
 
-(*abbrevss: the term bindings of each clause, in the order of the clauses*)
-fun read_multi_specs_abbrevs xs specs =
-  prep_specs Proof_Context.read_var parse_prop_abbrevs Attrib.check_src xs specs;
+(*params: fixed with the variables xs that the specifications define; abbrevss: the term
+  bindings of each clause, in the order of the clauses*)
+fun read_multi_specs_for xs params specs =
+  prep_specs Proof_Context.read_var parse_prop_abbrevs Attrib.check_src xs params specs;
+
+fun read_multi_specs_abbrevs xs = read_multi_specs_for xs [];
 
 fun read_multi_specs xs specs = read_multi_specs_abbrevs xs specs (map (K []) specs);
 
