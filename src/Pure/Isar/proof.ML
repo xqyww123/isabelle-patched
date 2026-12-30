@@ -1084,11 +1084,15 @@ fun local_goal print_results prep_statement prep_att strict_asm
       |> (fn (premss, ctxt') =>
           let
             val prems = Assumption.local_prems_of ctxt' ctxt;
+            (*"that" is bound and not indexed, as "assms" and "that" are in the statement of a
+              theorem: so Proof_Context.Indexed_Facts sees each premise once, under its own name*)
             val ctxt'' =
               ctxt'
               |> not (null assumes_propss) ?
-                (snd o Proof_Context.note_thms ""
-                  ((Binding.name Auto_Bind.thatN, []), [(prems, [])]))
+                (Proof_Context.set_stmt false
+                  #> snd o Proof_Context.note_thms ""
+                    ((Binding.name Auto_Bind.thatN, []), [(prems, [])])
+                  #> Proof_Context.restore_stmt ctxt')
               |> (snd o Proof_Context.note_thmss ""
                   (assumes_bindings ~~ map (map (fn th => ([th], []))) premss))
           in (prems, ctxt'') end);
