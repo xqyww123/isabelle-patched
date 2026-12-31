@@ -206,7 +206,7 @@ val empty_infos =
 
 val empty_equations =
   Item_Net.init Thm.eq_thm_prop
-    (single o fst o HOLogic.dest_eq o HOLogic.dest_Trueprop o Thm.prop_of);
+    (single o fst o HOLogic.dest_eq o HOLogic.dest_Trueprop o Thm.concl_of);
 
 datatype data = Data of
  {infos: info Item_Net.T,
@@ -313,10 +313,13 @@ fun retrieve_equations ctxt =
   Item_Net.retrieve (#equations (rep_data ctxt))
   #> map (Thm.transfer' ctxt);
 
+(*an equation, unconditional or behind concept premises alone, as a concept block stores it*)
 val equation_add_permissive =
-  Thm.declaration_attribute (fn thm =>
-    map_data (fn (infos, monos, equations) =>
-      (infos, monos, perhaps (try (Item_Net.update (Thm.trim_context thm))) equations)));
+  Thm.declaration_attribute (fn thm => fn context =>
+    if Thm.no_prems thm orelse null (Concept.own_prems (Context.proof_of context) thm) then
+      map_data (fn (infos, monos, equations) =>
+        (infos, monos, perhaps (try (Item_Net.update (Thm.trim_context thm))) equations)) context
+    else context);
 
 
 
@@ -654,7 +657,7 @@ fun mk_simp_eq ctxt prop =
   let
     val thy = Proof_Context.theory_of ctxt;
     val ctxt' = Proof_Context.augment prop ctxt;
-    val lhs_of = fst o HOLogic.dest_eq o HOLogic.dest_Trueprop o Thm.prop_of;
+    val lhs_of = fst o HOLogic.dest_eq o HOLogic.dest_Trueprop o Thm.concl_of;
     val substs =
       retrieve_equations ctxt (HOLogic.dest_Trueprop prop)
       |> map_filter
@@ -669,9 +672,15 @@ fun mk_simp_eq ctxt prop =
     val inst =
       map (fn v => (fst v, Thm.cterm_of ctxt' (Envir.subst_term subst (Var v))))
         (Term.add_vars (lhs_of eq) []);
+    (*the concept premises that hold here go, as in mk_cases; a block's export puts its own back*)
+    val eq' =
+      infer_instantiate ctxt' inst eq
+      |> not (Thm.no_prems eq) ?
+        Tactic.rule_by_tactic ctxt' (TRYALL (SOLVED' (asm_full_simp_tac ctxt')));
   in
-    infer_instantiate ctxt' inst eq
-    |> Conv.fconv_rule (Conv.arg_conv (Conv.arg_conv (Simplifier.full_rewrite ctxt')))
+    eq'
+    |> Conv.fconv_rule (Conv.concl_conv (Thm.nprems_of eq')
+        (Conv.arg_conv (Conv.arg_conv (Simplifier.full_rewrite ctxt'))))
     |> singleton (Proof_Context.export ctxt' ctxt)
   end
 
@@ -683,7 +692,8 @@ fun gen_inductive_simps prep_att prep_prop {verbose} args lthy =
     val facts = args |> map (fn ((a, atts), props) =>
       ((a, map (prep_att lthy) atts),
         map (Thm.no_attributes o single o mk_simp_eq lthy o prep_prop lthy) props));
-    val (res, lthy') = lthy |> Local_Theory.notes facts
+    (*derived from existing equations*)
+    val (res, lthy') = lthy |> Local_Theory.redeclare_result (Local_Theory.notes facts)
     val _ =
       Proof_Display.print_results {verbose = verbose, pos = Position.thread_data ()}
         lthy' ((Thm.theoremK, ""), res)
