@@ -4315,7 +4315,7 @@ fun join_applied (a: applied) (b: applied) : applied =
   decision, are decided*)
 fun decide_node (env: env) i t (st: state) : state * applied =
   let
-    val entry as {argTs, doms, result, coerce, binders, ...} = node_entry st i;
+    val entry as {spine, argTs, doms, result, coerce, binders, ...} = node_entry st i;
     val head = is_some o node_of (#ctxt env) (#kinds env);
     val decision = Deferred_Node.head_decision (#var_heads st) entry;
     val ((t', eqs, olds, news), st1) =
@@ -4323,21 +4323,22 @@ fun decide_node (env: env) i t (st: state) : state * applied =
         val (read, (tables, idx)) =
           Deferred_Node.node_reading (#ctxt env) head decision t (#tables st, #idx st);
       in (read, map_tables_idx (K (tables, idx)) st) end;
-    val slot_eqs =
-      map (fn (k, T) => (T, nth doms k)) (Deferred_Node.slot_types (length argTs) t t');
+    val slot_eqs = Deferred_Node.slot_equations i doms t t';
     val app = Term.betapplys (t', map_index (Deferred_Node.arg_placeholder i) argTs);
     val (number, numbered) = Deferred_Node.numbering i;
+    (*u, of type T, and the type W it must have: a clash at Deferred_Node.constraint_place*)
+    fun constrained (eq as (_, T, W)) st =
+      at_places env st
+        (fn () => [Deferred_Node.constraint_place (#nodes st) (write_markers NONE) binders eq])
+        (fn () => equate env (T, W) st);
     val (app', U, st2) =
-      generate_by env true number coerce binders [i] app
-        (fold (equate env) (eqs @ slot_eqs) st1);
+      generate_by env true number coerce binders [i] app (fold constrained (eqs @ slot_eqs) st1);
     val found = numbered ();
     (*a shared reading's slots are entered once, by the first node that keeps them*)
     val variables =
       news @ slots app [] |> is_some decision ? filter_out (member (op =) (#var_types st));
     val st3 =
-      at_places env st2
-        (fn () => [Deferred_Node.decided_place (#nodes st2) (write_markers NONE) i U])
-        (fn () => equate env (U, result) st2)
+      constrained (spine, U, result) st2
       |> map_nodes (Deferred_Node.reparent_arguments i app'
         #> Nodetab.map_entry i (apsnd (K (Done (t, app', false))))
         #> (#2 o Deferred_Node.mark_parents (count (#node_looks (#counts env))) i))
@@ -5118,7 +5119,7 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
               Deferred_Node.dest_placeholder i x = SOME k | _ => false) app) (0 upto n - 1);
         val node =
          {kind = kind, head = h, args = args, binders = bs, app = app', Ps = Ps, result = R,
-          eqs = eqs, slots = Deferred_Node.slot_types n u t', news = news, decided = u,
+          eqs = eqs, reading = t', news = news, decided = u,
           used = used};
       in
         (Deferred_Node.node_ref i R, (Nodetab.update (i, node) entered', readings'', tables_idx'))
@@ -5154,7 +5155,7 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
           val (us', st2) =
             fold_map (fn u => fn st => let val (u', _, st') = gen true [] u st in (u', st') end)
               us st1;
-          fun node (i, {kind, head = h, args, binders, app, Ps, result, eqs, slots = slot_eqs,
+          fun node (i, {kind, head = h, args, binders, app, Ps, result, eqs, reading = t',
               news, decided = u, used}) st =
             let
               val coerce = coerce_of i;
@@ -5174,7 +5175,8 @@ fun plain_reading ctxt decided refined (nodes: nodes) raw_ts =
                 else (a', equate env (P, D) st);
               val (operands, st4) =
                 fold_map operand (map_index I (args' ~~ Ps ~~ ds)) st3
-                ||> fold (equate env) (eqs @ map (fn (k, S) => (S, nth ds k)) slot_eqs);
+                ||> fold (fn (_, T, W) => equate env (T, W))
+                  (eqs @ Deferred_Node.slot_equations i ds u t');
               val (app', U, st5) = gen coerce binders app st4;
               val entry: Deferred_Node.node_entry =
                {kind = kind, head = Deferred_Node.strip_head h,

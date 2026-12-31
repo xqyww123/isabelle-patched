@@ -94,12 +94,12 @@ sig
   val numbering: int list -> (unit -> int list) * (unit -> int list list)
   val read_decided_typ: typ -> (indexname * typ) list * typ list * (tables * int) ->
     typ * ((indexname * typ) list * typ list * (tables * int))
-  val slot_types: int -> term -> term -> (int * typ) list
+  val slot_equations: int list -> typ list -> term -> term -> (term * typ * typ) list
   val add_var_head: int list -> term -> var_heads -> var_heads
   val head_decision: var_heads -> node_entry -> (term * term) option
   val head_decided: int list -> term * term -> var_heads -> nodes -> int list list * var_heads
   val node_reading: Proof.context -> (term -> bool) -> (term * term) option -> term ->
-    tables * int -> (term * (typ * typ) list * typ list * typ list) * (tables * int)
+    tables * int -> (term * (term * typ * typ) list * typ list * typ list) * (tables * int)
   val reparent_arguments: int list -> term -> nodes -> nodes
   type markers = term -> (term * (term -> term)) option
   datatype form = Reading | Unreduced | Unreduced_Points
@@ -110,7 +110,7 @@ sig
   val write_batch: nodes -> markers -> (int list -> bool) ->
     (int list -> term -> term list -> term) -> term list -> term list
   val user_text: nodes -> markers -> (string * typ) list -> term -> term
-  val decided_place: nodes -> markers -> int list -> typ ->
+  val constraint_place: nodes -> markers -> (string * typ) list -> term * typ * typ ->
     (string * typ) list * (term * typ) * (term * typ)
   val norm_term: typ Vartab.table -> term -> term
   val examine_node: env -> markers -> typ Vartab.table -> nodes -> int list -> tables * int ->
@@ -511,18 +511,19 @@ fun read_decided_typ (Type ("dummy", [])) (schematic, olds, (tables, idx)) =
   schematic variable is the batch's, equated with the type written on it, and one the batch does
   not have is entered in the table; a declared one stands under the constraint of its declared type
   at every occurrence.  head: whether a schematic variable heads nodes (its parameter is no
-  variable's).  Result: the term, the equations, the parameters of the batch it reads, the types of
-  its new variables; the tables and the index*)
+  variable's).  Result: the term, the equations (each a term of the reading, its type and the type
+  written on it), the parameters of the batch it reads, the types of its new variables; the tables
+  and the index*)
 fun read_decided ctxt head t (tables, idx) =
   let
     val state = Unsynchronized.ref (tables: tables, idx: int);
-    val eqs = Unsynchronized.ref ([]: (typ * typ) list);
+    val eqs = Unsynchronized.ref ([]: (term * typ * typ) list);
     val olds = Unsynchronized.ref ([]: typ list);
     val news = Unsynchronized.ref ([]: typ list);
     val schematic = Unsynchronized.ref ([]: (indexname * typ) list);
     fun new S =
       let val (tabs, i) = ! state in state := (tabs, i + 1); Type_Infer.mk_param i S end;
-    fun equate (T, U) = Unsynchronized.change eqs (cons (T, U));
+    fun equate eq = Unsynchronized.change eqs (cons eq);
     fun typ T =
       let val (U, (schematic', olds', st')) = read_decided_typ T (! schematic, ! olds, ! state)
       in schematic := schematic'; olds := olds'; state := st'; U end;
@@ -540,7 +541,7 @@ fun read_decided ctxt head t (tables, idx) =
                 state := ({params = params, vars = Vartab.update (xi, P) vars}, i + 1); (P, true)
               end);
         val v = mk P;
-        val _ = if T = dummyT then () else equate (P, typ T);
+        val _ = if T = dummyT then () else equate (v, P, typ T);
         val _ = if entered andalso not (head v) then Unsynchronized.change news (cons P) else ();
       in
         (case Proof_Context.def_type ctxt xi of
@@ -554,14 +555,14 @@ fun read_decided ctxt head t (tables, idx) =
           (case Type_Infer_Context.const_type ctxt c of
             SOME D =>
               let val D' = instance D
-              in if T = dummyT then () else equate (D', typ T); Const (c, D') end
+              in if T = dummyT then () else equate (Const (c, D'), D', typ T); Const (c, D') end
           | NONE => error ("Undeclared constant: " ^ quote c))
       | term (Free (x, T)) = variable (fn P => Free (x, P)) (x, ~1) T
       | term (Var (xi, T)) =
           (case Proof_Context.def_type ctxt xi of
             SOME (Type ("_polymorphic_", [U])) =>
               let val U' = instance U
-              in if T = dummyT then () else equate (U', typ T); Var (xi, U') end
+              in if T = dummyT then () else equate (Var (xi, U'), U', typ T); Var (xi, U') end
           | _ => variable (fn P => Var (xi, P)) xi T)
       | term (Bound i) = Bound i
       | term (Abs (x, T, b)) = Abs (x, typ T, term b)
@@ -569,15 +570,18 @@ fun read_decided ctxt head t (tables, idx) =
     val t' = term t;
   in ((t', rev (! eqs), ! olds, rev (! news)), ! state) end;
 
-(*the types that the decided term t writes on its outermost abstractions, at most n, as t' (t read
-  by read_decided) has them, by position: each is the type of that operand in the head's type
-  (11.4)*)
-fun slot_types n t t' =
+(*the types that the decided term t of node i writes on its outermost abstractions, as t' (t read
+  by read_decided) has them, each the type of that operand in the head's type, doms (11.4): as
+  read_decided's equations, argument k at the type of the head's operand k and the slot's type.
+  The operand type comes first, as plain inference unifies E(C)'s unreduced application of t, so
+  a parameter of the operand type may take the slot's type*)
+fun slot_equations i doms t t' =
   let
-    fun slots k (Abs (_, T, b)) (Abs (_, T', b')) =
-          if k < n then (if T = dummyT then I else cons (k, T')) (slots (k + 1) b b') else []
+    fun slots (k, D :: Ds) (Abs (_, T, b)) (Abs (_, T', b')) =
+          (if T = dummyT then I else cons (arg_placeholder i (k, D), D, T'))
+            (slots (k + 1, Ds) b b')
       | slots _ _ _ = [];
-  in slots 0 t t' end;
+  in slots (0, doms) t t' end;
 
 
 (* the nodes of a decision *)
@@ -773,13 +777,11 @@ fun user_text (nodes: nodes) markers bs t =
   the_single
     (write_terms_by Reading true nodes markers (K true) (K (curry Term.list_comb)) (length bs) [t]);
 
-(*where the decided application of node i, of type U, must have the node's type: the node as
-  written under the constraint to that type (12)*)
-fun decided_place (nodes: nodes) markers i U =
-  let val ({spine, result, binders, ...}, _) = the (Nodetab.lookup nodes i) in
-    (binders, (Const ("_type_constraint_", result --> result), result --> result),
-      (user_text nodes markers binders spine, U))
-  end;
+(*where the term u, of type U under the binders bs, must have the type W: u as the user wrote it
+  under the constraint to W (12).  For a type written in a decided term, and for the node's type
+  that its decided application must have, its spine standing for it*)
+fun constraint_place (nodes: nodes) markers bs (u, U, W) =
+  (bs, (Const ("_type_constraint_", W --> W), W --> W), (user_text nodes markers bs u, U));
 
 
 (* the texts of errors (12) *)
@@ -1078,9 +1080,9 @@ fun infer_nodes
     (*t, of type T, applied to u, of type U, under the binders bs, with result V*)
     fun unify_appl bs (t, T) (u, U) V =
       unify_at (fn () => (bs, (user_text' bs t, T), (user_text' bs u, U))) (U --> V, T);
-    (*the type U of the decided application of node i and the node's type*)
-    fun unify_result i U =
-      unify_at (fn () => decided_place (! nodes) no_markers i U) (U, #result (#1 (node_at i)));
+    (*u, of type U under the binders bs, and the type W it must have*)
+    fun unify_constraint bs (eq as (_, U, W)) =
+      unify_at (fn () => constraint_place (! nodes) no_markers bs eq) (U, W);
     fun set_status i status =
       Unsynchronized.change nodes (Nodetab.map_entry i (apsnd (K status)));
 
@@ -1090,13 +1092,12 @@ fun infer_nodes
       head, and the nodes found in it whose head has a decision, are decided*)
     fun decide i t =
       (case node_at i of
-        (entry as {argTs, doms, binders, ...}, Open _) =>
+        (entry as {spine, argTs, doms, result, binders, ...}, Open _) =>
           let
             val decision = head_decision (! var_heads) entry;
             val _ = audit_tried ctxt (i, t);
             val (t', eqs, _, _) = on_tables (node_reading ctxt head decision t);
-            val _ = List.app unify eqs;
-            val _ = List.app (fn (k, T) => unify (T, nth doms k)) (slot_types (length argTs) t t');
+            val _ = List.app (unify_constraint binders) (eqs @ slot_equations i doms t t');
             val (number, numbered) = numbering i;
             val _ = deciding := true;
             val (app, U) =
@@ -1106,7 +1107,7 @@ fun infer_nodes
             val _ = Unsynchronized.change nodes (reparent_arguments i app);
             val _ = set_status i (Done (t, app, false));
             val _ = deciding := false;
-            val _ = unify_result i U;
+            val _ = unify_constraint binders (spine, U, result);
             val (marked, nodes') = mark_parents (count node_looks) i (! nodes);
             val _ = nodes := nodes';
             val _ = List.app look marked;
