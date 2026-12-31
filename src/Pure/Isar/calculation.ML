@@ -34,14 +34,19 @@ type calculation = {result: thm list, level: int, serial: serial, pos: Position.
 
 structure Data = Generic_Data
 (
-  type T = (thm Item_Net.T * thm Item_Net.T) * calculation option;
-  val empty = ((Thm.item_net_elim, Thm.item_net), NONE);
+  (*a trans rule as stated, with its moved form where it has concept premises; indexed by the
+    first premise of the form that also resolves with*)
+  type T = ((thm * thm option) Item_Net.T * thm Item_Net.T) * calculation option;
+  val empty =
+    ((Item_Net.init (Thm.eq_thm_prop o apply2 #1)
+        (fn (th, moved) => [Thm.major_prem_of (the_default th moved)]),
+      Thm.item_net), NONE);
   fun merge (((trans1, sym1), _), ((trans2, sym2), _)) =
     ((Item_Net.merge (trans1, trans2), Item_Net.merge (sym1, sym2)), NONE);
 );
 
 val get_rules = #1 o Data.get o Context.Proof;
-val get_trans_rules = Item_Net.content o #1 o get_rules;
+val get_trans_rules = map #1 o Item_Net.content o #1 o get_rules;
 val get_sym_rules = Item_Net.content o #2 o get_rules;
 val get_calculation = #2 o Data.get o Context.Proof;
 
@@ -97,11 +102,22 @@ fun update_calculation calc state =
 
 (* add/del rules *)
 
+(*a trans rule with its concept premises behind its own premises (Concept); NONE for a rule
+  without concept premises*)
+fun own_premises_first ctxt th =
+  (case Concept.concept_positions ctxt th of
+    [] => NONE
+  | ps => SOME (Concept.move_prems_last ps th));
+
 val trans_add =
-  Thm.declaration_attribute (Data.map o apfst o apfst o Item_Net.update o Thm.trim_context);
+  Thm.declaration_attribute (fn th => fn context =>
+    (Data.map o apfst o apfst o Item_Net.update)
+      (Thm.trim_context th,
+        Option.map Thm.trim_context (own_premises_first (Context.proof_of context) th)) context);
 
 val trans_del =
-  Thm.declaration_attribute (Data.map o apfst o apfst o Item_Net.remove);
+  Thm.declaration_attribute (fn th =>
+    (Data.map o apfst o apfst o Item_Net.filter) (fn (th', _) => not (Thm.eq_thm_prop (th, th'))));
 
 val sym_add =
   Thm.declaration_attribute (fn th =>
@@ -188,16 +204,26 @@ fun calculate prep_rules final raw_rules state =
                 (Pretty.str ("derived as projection (" ^ string_of_int (i + 1) ^ ") from:") ::
                   map pretty_thm_item ths)]));
 
-    val opt_rules = Option.map (prep_rules ctxt) raw_rules;
+    (*the rules given in the text, in the form of stored ones*)
+    val opt_rules =
+      Option.map (prep_rules ctxt #> map (fn rule => (rule, own_premises_first ctxt rule)))
+        raw_rules;
+    (*the stored rules, those with concept premises after the others, each in retrieval order*)
+    fun stored_rules ths =
+      (case ths of
+        [] => Item_Net.content (#1 (get_rules ctxt))
+      | th :: _ => Item_Net.retrieve (#1 (get_rules ctxt)) (strip_assums_concl th))
+      |> List.partition (is_none o #2) |> op @;
+    (*a result of a moved form has each premise once*)
+    fun resolve ths (rule, NONE) = Drule.multi_resolve (SOME ctxt) ths rule
+      | resolve ths (_, SOME moved) =
+          Drule.multi_resolve (SOME ctxt) ths moved |> Seq.maps Tactic.distinct_subgoals_tac;
     fun combine ths =
       Seq.append
         ((case opt_rules of
           SOME rules => rules
-        | NONE =>
-            (case ths of
-              [] => Item_Net.content (#1 (get_rules ctxt))
-            | th :: _ => Item_Net.retrieve (#1 (get_rules ctxt)) (strip_assums_concl th)))
-        |> Seq.of_list |> Seq.maps (Drule.multi_resolve (SOME ctxt) ths)
+        | NONE => stored_rules ths)
+        |> Seq.of_list |> Seq.maps (resolve ths)
         |> Seq.map (check_projection ths))
         (Seq.single (Seq.Error (fn () =>
           (Pretty.string_of o Pretty.block o Pretty.fbreaks)
