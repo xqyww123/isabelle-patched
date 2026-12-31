@@ -555,6 +555,9 @@ val _ = Theory.setup
   setup \<^binding>\<open>consumes\<close>
     (Scan.lift (Scan.optional Parse.int 1) >> Rule_Cases.consumes)
     "number of consumed facts" #>
+  setup \<^binding>\<open>forward_format\<close>
+    (Scan.succeed Rule_Cases.forward_format)
+    "concept premises behind the consumed premises of a rule" #>
   setup \<^binding>\<open>constraints\<close>
     (Scan.lift Parse.nat >> Rule_Cases.constraints)
     "number of equality constraints" #>

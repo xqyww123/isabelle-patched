@@ -39,6 +39,7 @@ sig
   val is_cases_open: thm -> bool
   val cases_open: attribute
   val internalize_params: thm -> thm
+  val is_forward_format: thm -> bool
   val save: thm -> thm -> thm
   val get: thm -> info * int
   val rename_params: string list list -> thm -> thm
@@ -51,6 +52,8 @@ sig
   val concept_consume: Proof.context -> thm list -> thm list ->
     ('a * {consumes: int, positions: int list}) * thm ->
     (('a * {more_consumes: int, more_facts: thm list, moved: int}) * thm) Seq.seq
+  val in_forward_format: Proof.context -> thm -> thm
+  val forward_format: attribute
 end;
 
 structure Rule_Cases: RULE_CASES =
@@ -242,16 +245,17 @@ fun default_consumes n th =
 val save_consumes = put_consumes o lookup_consumes;
 
 (*the stored consumes of a rule with concept premises: the premises before its (n+1)-th own
-  premise, all premises when it has fewer own premises; otherwise, and for a negative n, n*)
+  premise, all premises when it has fewer own premises; a negative n counts the own premises
+  from the end, the last -n of them being the cases.  Otherwise n*)
 fun position_consumes ctxt n th =
   (case Concept.concept_positions ctxt th of
     [] => n
   | ps =>
-      if n < 0 then n
-      else
-        (case drop n (subtract (op =) ps (1 upto Thm.nprems_of th)) of
+      let val own = subtract (op =) ps (1 upto Thm.nprems_of th) in
+        (case drop (if n < 0 then Int.max (0, length own + n) else n) own of
           p :: _ => p - 1
-        | [] => Thm.nprems_of th));
+        | [] => Thm.nprems_of th)
+      end);
 
 fun concept_default_consumes ctxt n th =
   if is_some (lookup_consumes th) then th
@@ -402,6 +406,20 @@ fun internalize_params rule =
     in Thm.renamed_prop (rename_prems (Thm.prop_of rule)) rule end;
 
 
+(* forward format *)
+
+val forward_format_tagN = "forward_format";
+
+fun is_forward_format th =
+  AList.defined (op =) (Thm.get_tags th) forward_format_tagN;
+
+fun put_forward_format forward_format =
+  Thm.untag_rule forward_format_tagN
+  #> forward_format ? Thm.tag_rule (forward_format_tagN, "");
+
+val save_forward_format = put_forward_format o is_forward_format;
+
+
 
 (** case declarations **)
 
@@ -414,7 +432,8 @@ fun save th =
   save_cases_hyp_names th #>
   save_case_concls th #>
   save_inner_rule th #>
-  save_cases_open th;
+  save_cases_open th #>
+  save_forward_format th;
 
 (*unnamed cases are numbered 1 .. m*)
 fun get_cases th m =
@@ -493,6 +512,33 @@ fun concept_consume ctxt defs facts ((a, {consumes = k, positions = ps}), th) =
       ((a', {more_consumes = more, more_facts = facts', moved = length left}),
         Concept.move_prems_last (map #2 left) th')
     end);
+
+(*the concept premises behind the own premises that the rule consumes: those counted by its case
+  tags; without them, for an elimination rule those in front of its first case, for any other
+  rule all.  Every tag stays, consumes counts the positions up to there; the proposition as it
+  is when nothing moves*)
+fun in_forward_format ctxt th =
+  let
+    val tags = Thm.get_tags th;
+    val counted = is_some (lookup_consumes th);
+    val {positions = ps, own_consumes = k, ...} = concept_get ctxt th;
+    val all = 1 upto Thm.nprems_of th;
+    val own = subtract (op =) ps all;
+    fun is_case i = Logic.strip_assums_concl (Thm.prem_of th i) aconv Thm.concl_of th;
+    val (major, cases) =
+      if counted orelse is_some (lookup_case_names th) then chop k own
+      else if is_some (Object_Logic.elim_concl ctxt th) then chop_prefix (not o is_case) own
+      else (own, []);
+  in
+    (if major @ ps @ cases = all then th
+     else Drule.rearrange_prems (map (fn i => i - 1) (major @ ps)) th |> Thm.map_tags (K tags))
+    |> counted ? put_consumes (SOME (length major + length ps))
+    |> put_forward_format true
+  end;
+
+val forward_format =
+  Thm.mixed_attribute (fn (context, th) =>
+    (context, in_forward_format (Context.proof_of context) th));
 
 
 
