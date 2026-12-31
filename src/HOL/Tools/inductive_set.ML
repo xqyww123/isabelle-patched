@@ -246,7 +246,8 @@ fun mk_to_pred_eq ctxt p fs optfs' T thm =
 
 exception Malformed of string;
 
-fun add context thm (tab as {to_set_simps, to_pred_simps, set_arities, pred_arities}) =
+(*quiet: a malformed rule is ignored without a warning*)
+fun add quiet context thm (tab as {to_set_simps, to_pred_simps, set_arities, pred_arities}) =
   (case Thm.prop_of thm of
     \<^Const_>\<open>Trueprop for \<^Const_>\<open>HOL.eq T for lhs rhs\<close>\<close> =>
       (case body_type T of
@@ -296,14 +297,16 @@ fun add context thm (tab as {to_set_simps, to_pred_simps, set_arities, pred_arit
     let
       val ctxt = Context.proof_of context
       val _ =
-        if Context_Position.is_really_visible ctxt then
+        if not quiet andalso Context_Position.is_really_visible ctxt then
           warning ("Ignoring malformed set / predicate conversion rule: " ^ msg ^
             "\n" ^ Thm.string_of_thm ctxt thm)
         else ();
     in tab end;
 
-val pred_set_conv_att = Thm.declaration_attribute
-  (fn thm => fn ctxt => Data.map (add ctxt thm) ctxt);
+fun pred_set_conv_attribute quiet = Thm.declaration_attribute
+  (fn thm => fn ctxt => Data.map (add quiet ctxt thm) ctxt);
+
+val pred_set_conv_att = pred_set_conv_attribute false;
 
 
 (**** convert theorem in set notation to predicate notation ****)
@@ -337,7 +340,7 @@ fun to_pred thms context thm =
     val thy = Context.theory_of context;
     val ctxt = Context.proof_of context;
     val {to_pred_simps, set_arities, pred_arities, ...} =
-      fold (add context) thms (Data.get context);
+      fold (add false context) thms (Data.get context);
     val fs = filter (is_Var o fst)
       (infer_arities thy set_arities (NONE, Thm.prop_of thm) []);
     (* instantiate each set parameter with {(x, y). p x y} *)
@@ -363,7 +366,7 @@ fun to_set thms context thm =
     val thy = Context.theory_of context;
     val ctxt = Context.proof_of context;
     val {to_set_simps, pred_arities, ...} =
-      fold (add context) thms (Data.get context);
+      fold (add false context) thms (Data.get context);
     val fs = filter (is_Var o fst)
       (infer_arities thy pred_arities (NONE, Thm.prop_of thm) []);
     (* instantiate each predicate parameter with %x y. (x, y) : s *)
@@ -480,7 +483,7 @@ fun add_ind_set_def
             (cnames_syn ~~ cs_info ~~ preds));
 
     (* prove theorems for converting predicate to set notation *)
-    val lthy3 = fold
+    val (conv_thms, lthy3) = fold_map
       (fn (((p, c as Free (s, _)), (fs, U, Ts)), (_, (_, def))) => fn lthy =>
         let val conv_thm =
           Goal.prove lthy (map (fst o dest_Free) params) []
@@ -493,10 +496,16 @@ fun add_ind_set_def
               simp_tac (put_simpset HOL_basic_ss lthy
                 |> Simplifier.add_simps [def, @{thm mem_Collect_eq}, @{thm case_prod_conv}]) 1))
         in
+          (*quiet: a concept block also declares it behind its concept premise, malformed*)
           lthy |> Local_Theory.note ((Binding.name (s ^ "p_" ^ s ^ "_eq"),
-            [Attrib.internal \<^here> (K pred_set_conv_att)]),
-              [conv_thm]) |> snd
+            [Attrib.internal \<^here> (K (pred_set_conv_attribute true))]),
+              [conv_thm]) |>> (the_single o snd)
         end) (preds ~~ cs ~~ cs_info ~~ defs) lthy2;
+    (*their local forms declared in a copy: a target need not have done so in lthy3, as a
+      concept block does not*)
+    val context3 =
+      fold (Thm.attribute_declaration pred_set_conv_att) conv_thms
+        (Context.Proof (Context_Position.not_really lthy3));
 
     (* convert theorems to set notation *)
     val rec_name =
@@ -504,14 +513,14 @@ fun add_ind_set_def
     val cnames = map (Local_Theory.full_name lthy3 o #1) cnames_syn;  (* FIXME *)
     val spec_name = Binding.conglomerate (map #1 cnames_syn);
     val (intr_names, intr_atts) = split_list (map fst intros);
-    val raw_induct' = to_set [] (Context.Proof lthy3) raw_induct;
+    val raw_induct' = to_set [] context3 raw_induct;
     val (intrs', elims', eqs', induct, inducts, lthy4) =
       Inductive.declare_rules rec_name coind no_ind spec_name cnames (map fst defs)
-        (map (to_set [] (Context.Proof lthy3)) intrs) intr_names intr_atts
-        (map (fn th => (to_set [] (Context.Proof lthy3) th,
+        (map (to_set [] context3) intrs) intr_names intr_atts
+        (map (fn th => (to_set [] context3 th,
            map (fst o fst) (fst (Rule_Cases.get th)),
            Rule_Cases.get_constraints th)) elims)
-        (map (to_set [] (Context.Proof lthy3)) eqs) raw_induct' lthy3;
+        (map (to_set [] context3) eqs) raw_induct' lthy3;
   in
     ({intrs = intrs', elims = elims', induct = induct, inducts = inducts,
       raw_induct = raw_induct', preds = map fst defs, eqs = eqs', def = def, mono = mono},
