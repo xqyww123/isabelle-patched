@@ -86,10 +86,10 @@ sig
     (5) Call mksimps_context recursively only on smaller theorems, or it loops.
     (6) Explicit simp rules (simp add:, [simp], add_simps, del_simps, mksimps) go through the
       handlers too, but their context changes are lost.  del_simps calls the handlers again,
-      so a handler must give the same rules for the same theorem.  A simpset leaves out a
-      rule that one of its own conditions gives already (A \<Longrightarrow> A \<equiv> True): for each condition A
-      of a rule it calls the handlers on A \<Longrightarrow> A, and drops their context changes and
-      exceptions.  mksimps and mksimps_context return all rules.
+      so a handler must give the same rules for the same theorem; del_simps_matching does not
+      call them.  A simpset leaves out a rule that one of its own conditions gives already
+      (A \<Longrightarrow> A \<equiv> True): for each condition A of a rule it calls the handlers on A \<Longrightarrow> A, and
+      drops their context changes and exceptions.  mksimps and mksimps_context return all rules.
     (7) In mutual mode (asm_full_simp_tac: simp, auto, clarsimp), context data written while
       assuming premise P stays visible but must not be used while P itself is simplified,
       after P is rewritten, and when P \<Longrightarrow> C is rebuilt.  Code taking theorems from such
@@ -121,6 +121,21 @@ sig
   val add_simp: thm -> Proof.context -> Proof.context
   val del_simps: thm list -> Proof.context -> Proof.context
   val del_simp: thm -> Proof.context -> Proof.context
+  (*Rules of the simpset by a pattern.  What is compared of a rule depends on the pattern:
+      l, or l \<equiv> ?r with ?r not in l:  the left-hand side;
+      l \<equiv> r:  the rule without its conditions;
+      A1 \<Longrightarrow> ... \<Longrightarrow> An \<Longrightarrow> l \<equiv> r:  the whole rule.
+    The handlers and the mksimps function are not called.  A rule from a theorem without a name
+    has the name Thm_Name.empty.
+    simps_matching: the rules that are an instance of the pattern.
+    simps_unifying: these, and the others that unify with it.  Unification guesses no function, so
+      a rule may be missing where a schematic variable is applied to something other than distinct
+      bound variables and neither side is an instance of the other.
+    del_simps_matching: delete the rules of simps_matching; a warning if there are none.*)
+  val simps_matching: Proof.context -> term -> (Thm_Name.T * thm) list
+  val simps_unifying: Proof.context -> term ->
+    (Thm_Name.T * thm) list * (Thm_Name.T * thm) list
+  val del_simps_matching: term -> Proof.context -> Proof.context
   val flip_simps: thm list -> Proof.context -> Proof.context
   val flip_simp: thm -> Proof.context -> Proof.context
   val mk_cong: Proof.context -> thm -> thm
@@ -1098,6 +1113,76 @@ fun init_simpset thms ctxt = ctxt
   |> Context_Position.restore_visible ctxt;
 
 
+(* rules by a pattern *)
+
+(*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
+fun is_unnamed name = Thm_Name.is_empty name orelse name = ("??.unknown", 0);
+
+local
+
+(*the term that rules are compared with, the matching rules, and the others that may unify, each rule
+  with the part of it that is compared*)
+fun partition_rrules ctxt raw_pat =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val Simpset ({rules, ...}, _) = simpset_of ctxt;
+    val raw_pat' = Envir.beta_eta_contract raw_pat;
+    fun compare_lhs lhs = (lhs, lhs, fn {elhs, ...}: rrule => Thm.term_of elhs);
+    fun compare_prop lhs part =
+      (raw_pat', lhs, fn {thm, ...}: rrule => Envir.eta_contract (part (Thm.prop_of thm)));
+    val (pat, lhs, part) =
+      (case Logic.strip_horn raw_pat' of
+        ([], Const ("Pure.eq", _) $ l $ r) =>
+          if is_Var r andalso not (Logic.occs (r, l)) then compare_lhs l
+          else compare_prop l Logic.strip_imp_concl
+      | (_, Const ("Pure.eq", _) $ l $ _) => compare_prop l I
+      | _ => compare_lhs raw_pat');
+    val (matching, others) =
+      map (fn rrule => (rrule, part rrule)) (Net.unify_term rules lhs)
+      |> List.partition (fn (_, t) => Pattern.matches thy (pat, t));
+  in (pat, matching, others) end;
+
+fun unifies ctxt pat =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val context =
+      Context.Proof (ctxt
+        |> Config.put Unify.search_bound 0  (*guess no function*)
+        |> Context_Position.set_visible false);
+    val inc = maxidx_of_term pat + 1;
+    fun unifiers t =
+      Envir.empty (Int.max (inc, maxidx_of_term t))
+      |> Pattern.unify_types context (fastype_of pat, fastype_of t)
+      |> (fn env => Unify.unifiers (context, env, [(pat, t)]));
+  in
+    fn t =>
+      Pattern.matches thy (t, pat) orelse
+      (is_some (Seq.pull (unifiers (Logic.incr_indexes ([], inc) t))) handle Pattern.Unif => false)
+  end;
+
+fun dest_rrule ({name, thm, ...}: rrule, _: term) =
+  (if is_unnamed name then Thm_Name.empty else name, thm);
+
+in
+
+fun simps_matching ctxt pat = map dest_rrule (#2 (partition_rrules ctxt pat));
+
+fun simps_unifying ctxt raw_pat =
+  let val (pat, matching, others) = partition_rrules ctxt raw_pat
+  in apply2 (map dest_rrule) (matching, filter (unifies ctxt pat o #2) others) end;
+
+fun del_simps_matching pat ctxt =
+  (case #2 (partition_rrules ctxt pat) of
+    [] =>
+     (cond_warning ctxt (fn () =>
+        print_term ctxt "No rewrite rule in simpset matches the pattern:"
+          (Term.show_dummy_patterns pat));
+      ctxt)
+  | matching => fold (del_rrule false o #1) matching ctxt);
+
+end;
+
+
 (* congs *)
 
 local
@@ -1517,8 +1602,7 @@ fun term_text ctxt t =
 
 fun step_line ctxt ({prop, name, ...}: loop_step) =
   "  " ^ Syntax.string_of_term ctxt (prop ()) ^
-    (*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
-    (if Thm_Name.is_empty name orelse name = ("??.unknown", 0) then ""
+    (if is_unnamed name then ""
      else "  (rule " ^ quote (Global_Theory.print_thm_name ctxt name) ^ ")");
 
 fun steps_text ctxt head steps =
