@@ -28,6 +28,7 @@ sig
   val map_generic: 'a T -> ('a -> 'a) -> Context.generic -> Context.generic
   val put_generic: 'a T -> 'a -> Context.generic -> Context.generic
   val restore_generic: 'a T -> Context.generic -> Context.generic -> Context.generic
+  val eq_options: Proof.context * Proof.context -> bool
   val bool: value T -> bool T
   val bool_value: bool T -> value T
   val int: value T -> int T
@@ -145,6 +146,11 @@ structure Data = Generic_Data
   val empty = Inttab.empty;
   fun merge data = Inttab.merge (K true) data;
 );
+
+(*the same options were put, with the same values*)
+fun eq_options ctxts =
+  let val tabs = apply2 (Data.get o Context.Proof) ctxts
+  in pointer_eq tabs orelse eq_list (eq_pair (op =) eq_value) (apply2 Inttab.dest tabs) end;
 
 fun declare (name, pos) default =
   let

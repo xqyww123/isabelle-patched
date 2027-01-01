@@ -295,13 +295,17 @@ fun recurse text depth term ctxt =
 
     val {max_depth, mode, interactive, memory, breakpoints, ...} = get_data ctxt
 
+    (*the user need not answer as before, and "redo" asks again*)
+    val ctxt' = ctxt
+      |> (interactive andalso mode <> Disabled) ? Config.put Simplifier.simp_conditions_once false
+
     fun put result_id = put_data
       {max_depth = max_depth,
        mode = if depth >= max_depth then Disabled else mode,
        interactive = interactive,
        memory = memory,
        parent = result_id,
-       breakpoints = breakpoints} ctxt
+       breakpoints = breakpoints} ctxt'
   in
     (case mk_generic_result Markup.simp_trace_recurseN text true payload ctxt of
       NONE => put 0
