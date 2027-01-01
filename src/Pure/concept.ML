@@ -17,7 +17,6 @@ sig
   val concept_positions: Proof.context -> thm -> int list
   val concept_prems: Proof.context -> thm -> term list
   val own_prems: Proof.context -> thm -> term list
-  val is_concept_fact: Proof.context -> thm -> bool
   val major_prem_position: Proof.context -> thm -> int
   val kind_make_elim: Proof.context -> Bires.kind -> thm -> thm
   val major_prem_key: Proof.context -> thm -> term
@@ -96,8 +95,6 @@ fun own_prems ctxt th =
   (case concept_test ctxt of
     NONE => Thm.prems_of th
   | SOME test => filter_out test (Thm.prems_of th));
-
-fun is_concept_fact ctxt th = Thm.nprems_of th = 0 andalso is_concept_prop ctxt (Thm.prop_of th);
 
 
 (* the main premise *)
