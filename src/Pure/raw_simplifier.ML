@@ -1625,9 +1625,9 @@ fun rewrite_step ctxt rel t t1 t2 began source prop continue leave =
 
 (* events for the bounds of Simp_Steps and Simp_Visits *)
 
-(*events of Simp_Visits beside the visits: the nodes of the term that a call begins with, those of
-  a condition that is answered (see condition), and those that a change from ct to ct' adds; parts
-  that are not visited cost time too*)
+(*events of Simp_Visits beside the visits and the simprocs called: the nodes of the term that a
+  call begins with, those of a condition that is answered (see condition), and those that a change
+  from ct to ct' adds; parts that are not visited cost time too*)
 fun count_nodes ctxt nodes =
   if is_some (Simp_Visits.count ctxt) then Simp_Visits.charge (nodes ()) ctxt else ();
 
@@ -2216,7 +2216,8 @@ fun rewritec (prover, maxt) ctxt t =
     fun proc_rews [] = NONE
       | proc_rews (Procedure {name, proc, lhs, ...} :: ps) =
           if Pattern.matches (Proof_Context.theory_of ctxt) (lhs, Thm.term_of t) then
-            (cond_tracing' ctxt simp_debug (fn () =>
+            (Simp_Visits.charge 2 ctxt;  (*a simproc called; the number: see simp_steps.ML*)
+             cond_tracing' ctxt simp_debug (fn () =>
               print_term ctxt ("Trying procedure " ^ quote name ^ " on:") eta_t);
              (let
                 val ctxt' = Config.put simp_trace (Config.get ctxt simp_debug) ctxt
