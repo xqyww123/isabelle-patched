@@ -90,10 +90,11 @@ sig
     (5) Call mksimps_context recursively only on smaller theorems, or it loops.
     (6) Explicit simp rules (simp add:, [simp], add_simps, del_simps, mksimps) go through the
       handlers too, but their context changes are lost.  del_simps calls the handlers again,
-      so a handler must give the same rules for the same theorem.  A simpset leaves out a
-      rule that one of its own conditions gives already (A \<Longrightarrow> A \<equiv> True): for each condition A
-      of a rule it calls the handlers on A \<Longrightarrow> A, and drops their context changes and
-      exceptions.  mksimps_context returns all rules, mksimps only those of \<equiv>.
+      so a handler must give the same rules for the same theorem; del_simps_matching does not
+      call them.  A simpset leaves out a rule that one of its own conditions gives already
+      (A \<Longrightarrow> A \<equiv> True): for each condition A of a rule it calls the handlers on A \<Longrightarrow> A, and
+      drops their context changes and exceptions.  mksimps_context returns all rules, mksimps
+      only those of \<equiv>.
     (7) In mutual mode (asm_full_simp_tac: simp, auto, clarsimp), context data written while
       assuming premise P stays visible but must not be used while P itself is simplified,
       after P is rewritten, and when P \<Longrightarrow> C is rebuilt.  Code taking theorems from such
@@ -127,6 +128,24 @@ sig
   val add_simp: thm -> Proof.context -> Proof.context
   val del_simps: thm list -> Proof.context -> Proof.context
   val del_simp: thm -> Proof.context -> Proof.context
+  (*Rules of the simpset by a pattern.  What is compared of a rule depends on the pattern:
+      l, or l \<equiv> ?r with ?r not in l:  the left-hand side;
+      l \<equiv> r:  the rule without its conditions;
+      A1 \<Longrightarrow> ... \<Longrightarrow> An \<Longrightarrow> l \<equiv> r:  the whole rule.
+    extended_cong: a rule a R b of a relation R is selected by a pattern for a, and by one for a R b, as
+      a R b \<equiv> True is; also after conditions, where c \<equiv> ?r is read as c.  A pattern l \<equiv> r
+      without conditions selects rules of \<equiv> only.
+    The handlers and the mksimps function are not called.  A rule from a theorem without a name
+    has the name Thm_Name.empty.
+    simps_matching: the rules that are an instance of the pattern.
+    simps_unifying: these, and the others that unify with it.  Unification guesses no function, so
+      a rule may be missing where a schematic variable is applied to something other than distinct
+      bound variables and neither side is an instance of the other.
+    del_simps_matching: delete the rules of simps_matching; a warning if there are none.*)
+  val simps_matching: Proof.context -> term -> (Thm_Name.T * thm) list
+  val simps_unifying: Proof.context -> term ->
+    (Thm_Name.T * thm) list * (Thm_Name.T * thm) list
+  val del_simps_matching: term -> Proof.context -> Proof.context
   val flip_simps: thm list -> Proof.context -> Proof.context
   val flip_simp: thm -> Proof.context -> Proof.context
   (*extended_cong: flip_simps on a statement of a relation that has no symmetry rule: the
@@ -1547,6 +1566,104 @@ fun init_simpset thms ctxt = ctxt
   |> Context_Position.restore_visible ctxt;
 
 
+(* the object logic's judgment (extended_cong) *)
+
+(*its name as Object_Logic declares it, NONE without one; Object_Logic comes later, so
+  simplifier.ML installs the function, as Simplifier_Trace installs the trace operations*)
+structure Judgment = Theory_Data
+(
+  type T = Proof.context -> string option;
+  val empty: T = K NONE;
+  fun merge (judgment, _) = judgment;
+);
+
+val set_judgment = Judgment.put;
+fun judgment ctxt = Judgment.get (Proof_Context.theory_of ctxt) ctxt;
+
+
+(* rules by a pattern *)
+
+(*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
+fun is_unnamed name = Thm_Name.is_empty name orelse name = ("??.unknown", 0);
+
+local
+
+(*the matching rules, and the others, each with what is compared: a pattern and a part of the rule*)
+fun partition_rrules ctxt raw_pat =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val Simpset ({rules, ...}, _) = simpset_of ctxt;
+    val pat = Envir.beta_eta_contract raw_pat;
+
+    fun lhs_of ({elhs, ...}: rrule) = Thm.term_of elhs;
+    fun prop_of ({thm, ...}: rrule) = Envir.eta_contract (Thm.prop_of thm);
+    val concl_of = Logic.strip_imp_concl o prop_of;
+    fun is_lhs (l, r) = is_Var r andalso not (Logic.occs (r, l));
+    fun statement t =
+      (case judgment ctxt of
+        SOME c => if fastype_of t = propT then t else Const (c, fastype_of t --> propT) $ t
+      | NONE => t);
+
+    (*the left-hand side and the comparison for the rules of \<equiv>; the comparisons for the others*)
+    val (lhs, equation, relation_rule) =
+      (case Logic.strip_horn pat of
+        ([], Const ("Pure.eq", _) $ l $ r) =>
+          (l, if is_lhs (l, r) then (l, lhs_of) else (pat, concl_of), [])
+      | (conds, Const ("Pure.eq", _) $ l $ r) =>
+          (l, (pat, prop_of),
+            if is_lhs (l, r) then [(Logic.list_implies (conds, statement l), prop_of)] else [])
+      | _ => (pat, (pat, lhs_of), [(pat, lhs_of), (statement pat, concl_of)]));
+
+    fun is_relation_rule ({relation, ...}: rrule) = is_some relation;
+    fun compare comparisons rrule = (rrule, map (fn (p, part) => (p, part rrule)) comparisons);
+  in
+    map (compare [equation]) (filter_out is_relation_rule (Net.unify_term rules lhs)) @
+    (if null relation_rule then []
+     else map (compare relation_rule) (filter is_relation_rule (Net.entries rules)))
+    |> List.partition (fn (_, compared) => exists (Pattern.matches thy) compared)
+  end;
+
+fun unifies ctxt =
+  let
+    val thy = Proof_Context.theory_of ctxt;
+    val context =
+      Context.Proof (ctxt
+        |> Config.put Unify.search_bound 0  (*guess no function*)
+        |> Context_Position.set_visible false);
+    fun unifiers (pat, t) =
+      Envir.empty (Int.max (maxidx_of_term pat, maxidx_of_term t))
+      |> Pattern.unify_types context (fastype_of pat, fastype_of t)
+      |> (fn env => Unify.unifiers (context, env, [(pat, t)]));
+  in
+    fn (pat, t) =>
+      Pattern.matches thy (t, pat) orelse
+      (is_some (Seq.pull (unifiers (pat, Logic.incr_indexes ([], maxidx_of_term pat + 1) t)))
+        handle Pattern.Unif => false)
+  end;
+
+fun dest_rrule ({name, thm, ...}: rrule, _) =
+  (if is_unnamed name then Thm_Name.empty else name, thm);
+
+in
+
+fun simps_matching ctxt pat = map dest_rrule (#1 (partition_rrules ctxt pat));
+
+fun simps_unifying ctxt pat =
+  let val (matching, others) = partition_rrules ctxt pat
+  in apply2 (map dest_rrule) (matching, filter (exists (unifies ctxt) o #2) others) end;
+
+fun del_simps_matching pat ctxt =
+  (case #1 (partition_rrules ctxt pat) of
+    [] =>
+     (cond_warning ctxt (fn () =>
+        print_term ctxt "No rewrite rule in simpset matches the pattern:"
+          (Term.show_dummy_patterns pat));
+      ctxt)
+  | matching => fold (del_rrule false o #1) matching ctxt);
+
+end;
+
+
 (* congs *)
 
 (*a premise  ?v z \<equiv> ?v' z  (its hypotheses stripped), z distinct bound variables: the pair*)
@@ -1860,21 +1977,6 @@ fun trace_rrule args ctxt = #trace_rrule (trace_ops ctxt) args ctxt;
 fun trace_simproc args ctxt = #trace_simproc (trace_ops ctxt) args ctxt;
 
 
-(* the object logic's judgment (extended_cong) *)
-
-(*its name as Object_Logic declares it, NONE without one; Object_Logic comes later, so
-  simplifier.ML installs the function, as Simplifier_Trace installs the trace operations*)
-structure Judgment = Theory_Data
-(
-  type T = Proof.context -> string option;
-  val empty: T = K NONE;
-  fun merge (judgment, _) = judgment;
-);
-
-val set_judgment = Judgment.put;
-fun judgment ctxt = Judgment.get (Proof_Context.theory_of ctxt) ctxt;
-
-
 
 (** rewriting **)
 
@@ -2086,8 +2188,7 @@ fun term_text ctxt t =
 
 fun step_line ctxt ({prop, name, ...}: loop_step) =
   "  " ^ Syntax.string_of_term ctxt (prop ()) ^
-    (*("??.unknown", 0): Thm.get_name_hint of a theorem without a name*)
-    (if Thm_Name.is_empty name orelse name = ("??.unknown", 0) then ""
+    (if is_unnamed name then ""
      else "  (rule " ^ quote (Global_Theory.print_thm_name ctxt name) ^ ")");
 
 fun steps_text ctxt head steps =
