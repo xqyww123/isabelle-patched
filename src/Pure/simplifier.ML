@@ -377,11 +377,30 @@ fun pretty_simpset verbose ctxt =
 
 (** simplification tactics and rules **)
 
-fun solve_all_tac solvers ctxt =
+fun solve_all_tac solvers raw_ctxt =
   let
-    val subgoal_tac = subgoal_tac (set_solvers solvers ctxt);
-    val solve_tac = subgoal_tac THEN_ALL_NEW (K no_tac);
-  in DEPTH_SOLVE (solve_tac 1) end;
+    val ctxt = set_solvers solvers raw_ctxt;
+    fun solve_tac ctxt' = (subgoal_tac ctxt' THEN_ALL_NEW (K no_tac)) 1;
+
+    (*a condition without schematic variables is proved as a goal of its own, so that its theorem
+      can answer again; the others share one tactic, since a solver can visit all premises as soon
+      as it gets the context*)
+    fun prove ct ctxt' =
+      SINGLE (solve_tac ctxt') (Goal.init ct)
+      |> Option.map (Drule.flexflex_unique (SOME ctxt') o Goal.conclude);
+    val schematic_tac = Synchronized.cache (fn () => solve_tac ctxt);
+    fun condition_tac st =
+      let val ct = Thm.adjust_maxidx_cterm ~1 (Thm.cprem_of st 1) in
+        if Thm.maxidx_of_cterm ct = ~1 then
+          (case condition ctxt ct (prove ct) of
+            SOME th => Seq.single (Thm.implies_elim st th)
+          | NONE => Seq.empty)
+        else Synchronized.cache_eval {persistent = true} schematic_tac st
+      end;
+  in
+    if Config.get ctxt simp_conditions_once then DEPTH_SOLVE condition_tac
+    else DEPTH_SOLVE (solve_tac ctxt)
+  end;
 
 (*NOTE: may instantiate unknowns that appear also in other subgoals*)
 fun generic_simp_tac safe mode ctxt =
@@ -1803,4 +1822,6 @@ open Basic_Simplifier;
 val _ = Theory.setup
   @{provide_feature Raw_Simplifier.loop_detection = Raw_Simplifier.simp_loop_detection};
 val _ = Theory.setup @{provide_feature Raw_Simplifier.catch_loop};
+val _ = Theory.setup
+  @{provide_feature Raw_Simplifier.conditions_once = Raw_Simplifier.simp_conditions_once};
 val _ = Theory.setup @{provide_feature Simp_Steps.limited};
