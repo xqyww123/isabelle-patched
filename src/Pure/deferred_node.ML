@@ -15,10 +15,11 @@ sig
   type node_kind =
    {active: Proof.context -> bool,
     recognize: Proof.context -> term -> bool,
-    examine: Proof.context -> {rigid: indexname -> bool} -> node -> decision,
+    examine: Proof.context -> {rigid: indexname -> bool, fits: term -> bool} -> node ->
+      decision,
     examine_final: Proof.context -> {rigid: indexname -> bool, batch: unit -> term list} ->
       node list -> decision list,
-    report: Proof.context -> node list -> unit,
+    report: Proof.context -> (node * (string * typ) list) list -> unit,
     decided: Proof.context -> (node * term) list -> Position.report_text list}
   val add_node_kind: string -> node_kind -> Context.generic -> Context.generic
   val active_kinds: Proof.context -> (string * node_kind) list
@@ -113,8 +114,8 @@ sig
   val constraint_place: nodes -> markers -> (string * typ) list -> term * typ * typ ->
     (string * typ) list * (term * typ) * (term * typ)
   val norm_term: typ Vartab.table -> term -> term
-  val examine_node: env -> markers -> typ Vartab.table -> nodes -> int list -> tables * int ->
-    (decision * (typ * typ) list) * (tables * int)
+  val examine_node: env -> markers -> typ Vartab.table -> nodes -> (term -> bool) -> int list ->
+    tables * int -> (decision * (typ * typ) list) * (tables * int)
   val kind_batch: Proof.context -> typ Vartab.table -> nodes -> markers -> term list ->
     int list list -> term list
   val examine_final: env -> markers -> typ Vartab.table -> nodes -> (unit -> term list) ->
@@ -151,16 +152,16 @@ datatype decision =
 
 (*the view of a node that its kind is given.  args (): a bound variable of the surrounding text is
   an index at the node's place, which refers to the same binder only among the arguments of the
-  same node; the interface gives no node depth*)
+  same node; the deciding entries get no node depth, report gets the binders at each node*)
 type node = {head: term, typ: typ, args: unit -> term list, inst: typ -> typ};
 
 type node_kind =
  {active: Proof.context -> bool,
   recognize: Proof.context -> term -> bool,
-  examine: Proof.context -> {rigid: indexname -> bool} -> node -> decision,
+  examine: Proof.context -> {rigid: indexname -> bool, fits: term -> bool} -> node -> decision,
   examine_final: Proof.context -> {rigid: indexname -> bool, batch: unit -> term list} ->
     node list -> decision list,
-  report: Proof.context -> node list -> unit,
+  report: Proof.context -> (node * (string * typ) list) list -> unit,
   decided: Proof.context -> (node * term) list -> Position.report_text list};
 
 structure Kinds = Generic_Data
@@ -876,15 +877,17 @@ fun recording reads ({head, typ, args, inst}: node) : node =
    inst = fn T => let val A = inst T in Unsynchronized.change reads (cons (T, A)); A end};
 
 (*a call of examine of the kind of node i (11.2), with the types inst read and their answers.
+  fits: the inference's trial of a decision of node i in the state of this examination;
   tables_idx: what inst reads through; the result has what it entered*)
-fun examine_node ({ctxt, kinds, counts, ...}: env) markers tye (nodes: nodes) i tables_idx =
+fun examine_node ({ctxt, kinds, counts, ...}: env) markers tye (nodes: nodes) fits i tables_idx =
   let
     val reader = Unsynchronized.ref tables_idx;
     val reads = Unsynchronized.ref [];
     val _ = count (#examinations counts) 1;
     val decision =
       #examine (the (AList.lookup (op =) kinds (#kind (#1 (the (Nodetab.lookup nodes i))))))
-        ctxt {rigid = rigid} (recording reads (node_view markers counts tye nodes reader i));
+        ctxt {rigid = rigid, fits = fits}
+        (recording reads (node_view markers counts tye nodes reader i));
   in ((decision, rev (! reads)), ! reader) end;
 
 (*batch () for a call of examine_final on the nodes ids (all undecided nodes of its kind in a final
@@ -984,7 +987,8 @@ fun decided_reports ({ctxt, kinds, ...}: env) markers tye (nodes: nodes) tables_
 (*a final round on the undecided nodes ids (11.5) on the state the kinds see (tye, nodes,
   tables_idx, batch for the nodes asked about): its Decide answers are applied to st by apply,
   which is given what inst entered and raises CLASH at a conflict; without one, the nodes are not
-  decided (reporting: the kinds' report gives the text of the error)*)
+  decided (reporting: the kinds' report gives the text of the error, each node with its binders
+  as written, innermost first, their types read as typ is)*)
 fun final_round_by (env as {ctxt, kinds, counts, ...}: env) markers reporting tye nodes batch apply
     ids tables_idx st =
   let
@@ -1003,10 +1007,12 @@ fun final_round_by (env as {ctxt, kinds, counts, ...}: env) markers reporting ty
           | CLASH _ => clash 7 (conflict_text ctxt markers tye nodes decides))
     else
       (if reporting then
-        let val reader = Unsynchronized.ref tables_idx' in
-          calls |> List.app (fn ((_, kind), ids') =>
-            #report kind ctxt (map (node_view markers counts tye nodes reader) ids'))
-        end
+        let
+          val reader = Unsynchronized.ref tables_idx';
+          fun item i =
+            (node_view markers counts tye nodes reader i,
+             map (apsnd (norm_typ tye)) (#binders (#1 (the (Nodetab.lookup nodes i)))));
+        in calls |> List.app (fn ((_, kind), ids') => #report kind ctxt (map item ids')) end
        else ();
        clash 7 (undecided_text ctxt markers tye nodes ids))
   end;
@@ -1034,6 +1040,8 @@ fun infer_nodes
     (*a decided application is being walked; meanwhile nothing is looked at: its nodes have their
       arguments only after the walk*)
     val deciding = Unsynchronized.ref false;
+    (*a trial of fits: a conflict raises CLASH, nothing is reported or audited*)
+    val trying = Unsynchronized.ref false;
     val _ = audit_start ctxt (if reporting then "stage 0" else "attempt") (fn () => ! nodes);
     fun tye () = #1 (! tye_idx);
     fun fresh S () =
@@ -1073,7 +1081,7 @@ fun infer_nodes
       reports it*)
     fun unify_at place =
       unify_by (fn msg => fn tye =>
-        if reporting then
+        if reporting andalso not (! trying) then
           let val (bs, (t, T), (u, U)) = place ()
           in Type_Infer_Context.err_appl ctxt msg tye bs t T u U end
         else clash 0 msg);
@@ -1095,7 +1103,7 @@ fun infer_nodes
         (entry as {spine, argTs, doms, result, binders, ...}, Open _) =>
           let
             val decision = head_decision (! var_heads) entry;
-            val _ = audit_tried ctxt (i, t);
+            val _ = if ! trying then () else audit_tried ctxt (i, t);
             val (t', eqs, _, _) = on_tables (node_reading ctxt head decision t);
             val _ = List.app (unify_constraint binders) (eqs @ slot_equations i doms t t');
             val (number, numbered) = numbering i;
@@ -1127,6 +1135,19 @@ fun infer_nodes
             let val (U', (_, _, st')) = read_decided_typ U ([], [], st) in (U', st') end);
       in unify (U', #headT (#1 (the (Nodetab.lookup (! nodes) i)))) end
 
+    (*fits of an examination of node i (11.3): its decision t tried on the state, which is then
+      restored; examine runs only while deciding is false*)
+    and fits i t =
+      let
+        val saved = (! tye_idx, ! tables, ! nodes, ! var_heads, ! waiting, ! due);
+        fun restore () =
+          let val (tye_idx', tables', nodes', var_heads', waiting', due') = saved in
+            tye_idx := tye_idx'; tables := tables'; nodes := nodes'; var_heads := var_heads';
+            waiting := waiting'; due := due'; deciding := false; trying := false
+          end;
+        val result = (trying := true; (decide i t; true) handle CLASH _ => false);
+      in restore (); result end
+
     (*a node whose schematic-variable head has a decision (a node of the batch walked after it)
       takes that decision without an examination (draft 4.3); a node left undecided waits on the
       parameters of its stamp; before its Refine is applied, so that a Refine that changes the type
@@ -1136,7 +1157,8 @@ fun infer_nodes
         SOME (t, _) => decide i t
       | NONE =>
           let
-            val (decision, reads) = on_tables (examine_node env no_markers (tye ()) (! nodes) i);
+            val (decision, reads) =
+              on_tables (examine_node env no_markers (tye ()) (! nodes) (fits i) i);
             val T = norm_typ (tye ()) (#headT (#1 (node_at i)));
             fun wait () =
               Unsynchronized.change waiting
