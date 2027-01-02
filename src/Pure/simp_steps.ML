@@ -47,10 +47,17 @@ Simp_Visits is the instance for the work of the simplifier.  Its events are
   (Raw_Simplifier.rewrite_cterm) begins; simp makes a call for a subgoal, for
   each subgoal that a looper makes, and for each attempt at a condition of a
   rewrite rule or a premise of a congruence rule;
-- the nodes by which a step or a beta step makes the term larger.
+- the nodes by which a step or a beta step makes the term larger;
+- two events for each simproc called (Raw_Simplifier.rewritec), whether it
+  gives a rule or not; a congruence procedure counts nothing itself.
 
 The nodes count since the parts of a term that are not visited, being in
-normal form or left alone by a congruence rule, cost time too.
+normal form or left alone by a congruence rule, cost time too.  The number
+for a simproc is measured: with two to four the count follows the time about
+equally well, and two needs the smallest bounds.  It is not the time of a
+simproc: nearly all calls of simprocs are those of two of HOL's record package,
+whose patterns match every term, so they mark the positions where no rule
+applies.
 
 A simplification without end makes visits without end.  So a bound ends every
 simplification, but for a single ML function that does not return (a simproc,

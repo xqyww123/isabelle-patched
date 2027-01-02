@@ -241,10 +241,21 @@ sig
   val simp_loop_detection: string Config.T
   exception LOOP
   val catch_loop: (unit -> 'a) -> (unit -> 'a) -> unit -> 'a
+  val simp_conditions_once: bool Config.T
+  (*condition ctxt ct prove: the theorem ct, a condition without schematic variables, proved by
+    prove on ctxt.  If ctxt comes from a call of rewrite_cterm with simp_conditions_once, ct counts
+    as being proved on the context that prove gets, and prove is called only where no condition
+    being proved, failure or theorem of that call answers (see "conditions proved once").  It does
+    not look at the option: where that is off, call prove itself.*)
+  val condition: Proof.context -> cterm -> (Proof.context -> thm option) -> thm option
+  (*exceeds_simp_depth_limit ctxt: a rule with conditions is refused on ctxt.  A failure of the
+    condition being proved then counts only at its depth or deeper.*)
+  val exceeds_simp_depth_limit: Proof.context -> bool
   (*reset_simp_depth ctxt: ctxt with its simpset at simp depth 0, as outside any simplification,
     and a new exceeded flag.  A simplification started with it inside another one counts its
     depth from 0 again, so simp_depth_limit treats it as one started outside, and its tracing
-    leaves the flag of the one around alone.  So simp_depth_limit does not cut a recursion
+    leaves the flag of the one around alone.  It shares no conditions with the one around either
+    (simp_conditions_once).  So neither simp_depth_limit nor simp_conditions_once cuts a recursion
     through it: a simproc, solver or handler that starts it again must end by itself.*)
   val reset_simp_depth: Proof.context -> Proof.context
   val simp_debug: bool Config.T
@@ -567,6 +578,191 @@ fun merge_condition_solvers (solvers1, []) = solvers1
       sort condition_solver_ord (AList.merge (op =) (K true) (solvers1, solvers2));
 
 
+(* terms keyed by a hash *)
+
+(*a hash of t that the terms equal to t up to the names of bound variables share.  With SOME n
+  it reads t from the left and, unless that read all of it, from the right, no more than n nodes
+  each way: its cost does not grow with large arguments, and keys that differ near either end get
+  different hashes.  With NONE it reads all of t*)
+fun key_hash limit t =
+  let
+    fun name s =
+      let val n = size s in
+        if n = 0 then 0w0
+        else
+          Word.fromInt
+            (n + 64 * (Char.ord (String.sub (s, n - 1)) + 256 * Char.ord (String.sub (s, n div 2))))
+      end;
+    fun step h x = h * 0w1000003 + x;
+    fun walk left t (h, k) =
+      if k = 0 then (h, k)
+      else
+        (case t of
+          f $ u =>
+            if left then walk left u (walk left f (step h 0w6, k - 1))
+            else walk left f (walk left u (step h 0w6, k - 1))
+        | Abs (_, _, b) => walk left b (step h 0w5, k - 1)
+        | Const (c, _) => (step h (0w1 + name c), k - 1)
+        | Free (x, _) => (step h (0w2 + name x), k - 1)
+        | Var ((x, i), _) => (step h (0w3 + name x + Word.fromInt i), k - 1)
+        | Bound i => (step h (0w4 + Word.fromInt i), k - 1));
+    val n = the_default ~1 limit;  (*~1: k never reaches 0*)
+    val (h1, k) = walk true t (0w0, n);
+    val h2 = if k <> 0 then h1 else #1 (walk false t (h1, n));  (*k <> 0: all of t was read*)
+  in Word.toInt (Word.andb (h2, 0wx3FFFFFFF)) end;
+
+(*terms with a hash: two terms are compared only on equal hashes*)
+structure Hashed_Termtab =
+  Table(type key = int * term val ord = prod_ord int_ord Term_Ord.fast_term_ord);
+
+(*t with the hash of all of it*)
+fun hashed t = (key_hash NONE t, t);
+
+
+(* numbers for terms and for sets of numbers *)
+
+(*A value of this structure has a number for each term that it has met, the same for aconv ones,
+  and one for each set of numbers, the same whatever the route on which the set was made; 0 is the
+  empty set.  The members of a set are numbers of terms or of sets; which of the two, the set does
+  not tell.  What finds its numbers gives the value back as it was.
+
+  For theorems that are kept with the numbers of the hypotheses that they need: a list of values
+  with numbers, the newest first and no more than 64, and the search for the first whose numbers
+  are all members of a set*)
+structure Prop_Numbers:
+sig
+  type T
+  val empty: T
+  val lookup: T -> term -> int option
+  val number: term -> T -> int * T
+  val extend: int list -> int (*set*) -> T -> int (*set*) * T
+  val members: T -> int (*set*) -> Inttab.set
+  val subset: T -> int (*set*) * int (*set*) -> bool
+  val all_members: T -> int (*set*) -> int list -> bool
+  val add_theorem: 'a * int list -> ('a * int list) list -> ('a * int list) list
+  val find_theorem: T -> int (*set*) -> ('a * int list) list -> 'a option
+end =
+struct
+
+datatype T =
+  Numbers of
+   {terms: int Hashed_Termtab.table,
+    next_term: int,
+    sets: (Inttab.set * (int * int)) Inttab.table,
+      (*the members of each set, with how many they are and their hash*)
+    set_numbers: int list Inttab.table,      (*key: the hash of the members*)
+    next_set: int};
+
+fun make_numbers (terms, next_term, sets, set_numbers, next_set) =
+  Numbers {terms = terms, next_term = next_term, sets = sets, set_numbers = set_numbers,
+    next_set = next_set};
+
+val empty =
+  make_numbers (Hashed_Termtab.empty, 1, Inttab.make [(0, (Inttab.empty, (0, 0)))],
+    Inttab.make [(0, [0])], 1);
+
+
+(* terms *)
+
+fun lookup (Numbers {terms, ...}) t = Hashed_Termtab.lookup terms (hashed t);
+
+fun number t (numbers as Numbers {terms, next_term, sets, set_numbers, next_set}) =
+  let val key = hashed t in
+    (case Hashed_Termtab.lookup terms key of
+      SOME i => (i, numbers)
+    | NONE =>
+        (next_term, make_numbers (Hashed_Termtab.update (key, next_term) terms, next_term + 1,
+          sets, set_numbers, next_set)))
+  end;
+
+
+(* sets *)
+
+fun set_entry (Numbers {sets, ...}) s = the (Inttab.lookup sets s);
+
+fun members numbers s = #1 (set_entry numbers s);
+
+fun subset numbers (s1, s2) =
+  s1 = s2 orelse
+    let
+      val (ms1, (n1, _)) = set_entry numbers s1 and (ms2, (n2, _)) = set_entry numbers s2;
+      fun in2 (i, _) = Inttab.defined ms2 i;
+    in
+      (*the greatest member first: the newest, which most other sets lack*)
+      n1 < n2 andalso forall in2 (the_list (Inttab.max ms1)) andalso Inttab.forall in2 ms1
+    end;
+
+(*the hash: the exclusive or of one value per member*)
+fun add_member i (entry as (ms, (n, h))) =
+  if Inttab.defined ms i then entry
+  else
+    let val w = Word.fromInt i * 0wx5BD1E995 in
+      (Inttab.insert_set i ms,
+        (n + 1, Word.toInt (Word.xorb (Word.fromInt h, Word.xorb (w, Word.>> (w, 0w15))))))
+    end;
+
+(*the set s with the further members given; members are compared only on equal hashes*)
+fun extend is s (numbers as Numbers {terms, next_term, sets, set_numbers, next_set}) =
+  let
+    val entry0 as (ms0, _) = set_entry numbers s;
+    val entry as (ms, (_, h)) = fold add_member is entry0;
+    fun same s' = Inttab.keys (members numbers s') = Inttab.keys ms;
+  in
+    if pointer_eq (ms0, ms) then (s, numbers)
+    else
+      (case find_first same (Inttab.lookup_list set_numbers h) of
+        SOME s' => (s', numbers)
+      | NONE =>
+          (next_set, make_numbers (terms, next_term, Inttab.update (next_set, entry) sets,
+            Inttab.cons_list (h, next_set) set_numbers, next_set + 1)))
+  end;
+
+
+(* theorems *)
+
+fun all_members _ _ [] = true
+  | all_members numbers s is = forall (Inttab.defined (members numbers s)) is;
+
+fun add_theorem theorem theorems = theorem :: take 63 theorems;
+
+fun find_theorem numbers s theorems =
+  get_first (fn (x, is) => if all_members numbers s is then SOME x else NONE) theorems;
+
+end;
+
+
+(* what a call keeps of its conditions *)
+
+(*For simp_conditions_once; explained at "conditions proved once" below.  Conditions,
+  theorems and sets of hypotheses are known by keys, lists of numbers: no term stands in a key.
+  The key of a condition: its set of groups of hypotheses, its proposition, the solver lists, the
+  simpset*)
+
+structure Intlisttab = Table(type key = int list val ord = list_ord int_ord);
+
+(*what was left out in an attempt at a condition: the keys of the conditions being proved on
+  whose account, and whether something was refused for simp_depth_limit*)
+type marks = {left: int list Ord_List.T, limit: bool};
+
+type kept_conditions =
+ {numbers: Prop_Numbers.T,
+  solvers: ((solver list * solver list) * int) list,   (*the solver lists met, with a number*)
+  groups: int Intlisttab.table,                        (*memo of number_groups*)
+  failures: (marks * int) Intlisttab.table,            (*the simp depth, for those with #limit*)
+  failed_under: int list Intlisttab.table,
+    (*key: that of a condition without its set of groups; the sets under which it has failed, the
+      newest first and no more than 64*)
+  theorems: (thm * int list) list Intlisttab.table};   (*with the hypotheses assumed since*)
+
+type condition_records =
+ {kept: kept_conditions Synchronized.var,     (*one for the outermost call*)
+  being_proved: (int list * marks Synchronized.var) list,   (*the innermost first*)
+  number: int,                                (*of the simpset; 0 where the call begins*)
+  origin: Proof.context,                      (*where the number was taken*)
+  context: Proof.context,                     (*with the simpset and the options of the number*)
+  hyps: term list * int Synchronized.cache};   (*assumed since; the number of their set*)
+
+
 (* simplification sets *)
 
 (*A simpset contains data required during conversion:
@@ -574,7 +770,7 @@ fun merge_condition_solvers (solvers1, []) = solvers1
     prems: current premises;
     batches: prems by the calls that put them, the latest first: how many premises each call
       put, and whether it inserted their rewrite rules;
-    depth: simp_depth and exceeded flag;
+    depth: simp_depth, exceeded flag, and the records of simp_conditions_once;
     congs: association list of congruence rules and
            a list of `weak' congruence constants.
            A congruence is `weak' if it avoids normalization of some argument.
@@ -598,7 +794,7 @@ datatype simpset =
    {rules: rrule Net.net,
     prems: thm list,
     batches: (int * bool) list,
-    depth: int * bool Unsynchronized.ref} *
+    depth: int * bool Unsynchronized.ref * condition_records option} *
    {congs: thm Congtab.table * cong_name list,
     ext_congs: ext_entry Congtab.table * cong_name list,
     procs: term procedure Net.net * term procedure Net.net,
@@ -711,7 +907,7 @@ fun init_ss depth mk_rews term_ord subgoal_tac solvers ext_congs condition_solve
 fun default_mk_sym _ th = SOME (th RS Drule.symmetric_thm);
 
 val empty_ss =
-  init_ss (0, Unsynchronized.ref false)
+  init_ss (0, Unsynchronized.ref false, NONE)
     {mk = fn th => pair (if can Logic.dest_equals (Thm.concl_of th) then [th] else []),
       mk_handlers = Net.empty,
       mk_cong = K I,
@@ -843,18 +1039,18 @@ fun checked_finishes () = Synchronized.value checked;
 val simp_trace_depth_limit = Config.declare_int ("simp_trace_depth_limit", \<^here>) (K 1);
 
 fun inc_simp_depth ctxt =
-  ctxt |> map_ss1' (fn (rules, prems, (depth, exceeded)) =>
+  ctxt |> map_ss1' (fn (rules, prems, (depth, exceeded, records)) =>
     (rules, prems,
       (depth + 1,
         if depth = Config.get ctxt simp_trace_depth_limit
-        then Unsynchronized.ref false else exceeded)));
+        then Unsynchronized.ref false else exceeded, records)));
 
 fun simp_depth ctxt =
-  let val Simpset ({depth = (depth, _), ...}, _) = simpset_of ctxt
+  let val Simpset ({depth = (depth, _, _), ...}, _) = simpset_of ctxt
   in depth end;
 
 fun reset_simp_depth ctxt =
-  ctxt |> map_ss1' (fn (rules, prems, _) => (rules, prems, (0, Unsynchronized.ref false)));
+  ctxt |> map_ss1' (fn (rules, prems, _) => (rules, prems, (0, Unsynchronized.ref false, NONE)));
 
 
 (* diagnostics *)
@@ -871,7 +1067,7 @@ fun cond_warning ctxt msg =
 fun cond_tracing' ctxt flag msg =
   if Config.get ctxt flag then
     let
-      val Simpset ({depth = (depth, exceeded), ...}, _) = simpset_of ctxt;
+      val Simpset ({depth = (depth, exceeded, _), ...}, _) = simpset_of ctxt;
       val depth_limit = Config.get ctxt simp_trace_depth_limit;
     in
       if depth > depth_limit then
@@ -1210,7 +1406,8 @@ fun flipped_rews ctxt rews =
 
 (*leave out each rule that adds nothing to one of its conditions A: mksimps makes of A \<Longrightarrow> A the
   same rule, up to the names of schematic variables and further conditions of the rule.  To prove
-  A, the simplifier would meet the rule again, down to simp_depth_limit*)
+  A, the simplifier would meet the rule again (without simp_conditions_once down to
+  simp_depth_limit)*)
 fun leave_out_given ctxt rews =
   let
     val thy = Proof_Context.theory_of ctxt;
@@ -1726,47 +1923,6 @@ fun mk_procrule ctxt thm =
   end;
 
 
-(* terms keyed by a hash *)
-
-(*a hash of t that the terms equal to t up to the names of bound variables share.  With SOME n
-  it reads t from the left and, unless that read all of it, from the right, no more than n nodes
-  each way: its cost does not grow with large arguments, and keys that differ near either end get
-  different hashes.  With NONE it reads all of t*)
-fun key_hash limit t =
-  let
-    fun name s =
-      let val n = size s in
-        if n = 0 then 0w0
-        else
-          Word.fromInt
-            (n + 64 * (Char.ord (String.sub (s, n - 1)) + 256 * Char.ord (String.sub (s, n div 2))))
-      end;
-    fun step h x = h * 0w1000003 + x;
-    fun walk left t (h, k) =
-      if k = 0 then (h, k)
-      else
-        (case t of
-          f $ u =>
-            if left then walk left u (walk left f (step h 0w6, k - 1))
-            else walk left f (walk left u (step h 0w6, k - 1))
-        | Abs (_, _, b) => walk left b (step h 0w5, k - 1)
-        | Const (c, _) => (step h (0w1 + name c), k - 1)
-        | Free (x, _) => (step h (0w2 + name x), k - 1)
-        | Var ((x, i), _) => (step h (0w3 + name x + Word.fromInt i), k - 1)
-        | Bound i => (step h (0w4 + Word.fromInt i), k - 1));
-    val n = the_default ~1 limit;  (*~1: k never reaches 0*)
-    val (h1, k) = walk true t (0w0, n);
-    val h2 = if k <> 0 then h1 else #1 (walk false t (h1, n));  (*k <> 0: all of t was read*)
-  in Word.toInt (Word.andb (h2, 0wx3FFFFFFF)) end;
-
-(*terms with a hash: two terms are compared only on equal hashes*)
-structure Hashed_Termtab =
-  Table(type key = int * term val ord = prod_ord int_ord Term_Ord.fast_term_ord);
-
-(*t with the hash of all of it*)
-fun hashed t = (key_hash NONE t, t);
-
-
 (* marks (extended_cong) *)
 
 (*the knowledge handed down with a subterm (as two arguments skel, ext), and the mark handed back
@@ -2043,8 +2199,9 @@ fun rewrite_step ctxt rel t t1 t2 know watch began source prop continue leave =
 
 (* events for the bounds of Simp_Steps and Simp_Visits *)
 
-(*events of Simp_Visits beside the visits: the nodes of the term that a call begins with, and
-  those that a change from ct to ct' adds; parts that are not visited cost time too;
+(*events of Simp_Visits beside the visits and the simprocs called: the nodes of the term that a
+  call begins with, those of a condition that is answered (see condition), and those that a change
+  from ct to ct' adds; parts that are not visited cost time too;
   extended_cong: also the nodes of a condition (prove_condition) and of a relation (member_of,
   normal_form, premise_relations)*)
 fun count_nodes ctxt nodes =
@@ -2057,6 +2214,448 @@ fun count_growth ctxt ct ct' = count_nodes ctxt (fn () =>
 
 (*a change by a rule is one step too*)
 fun count_step ctxt ct ct' = (Simp_Steps.step ctxt; count_growth ctxt ct ct');
+
+
+(* conditions proved once *)
+
+(*Within one outermost call, a condition without schematic variables is not proved again where
+  the same condition is being proved, has failed or was proved.  A further hypothesis is assumed
+  never to make a condition unprovable.  A failure, and a condition being proved, answer only a
+  request that agrees with them in three points:
+
+  - The same simpset: the same number, and the same solver lists, which solve_all_tac puts at each
+    condition (a conversion in the reverse order of a tactic).  A simpset gets its number at the
+    outermost call, and where a call inside begins with options, or with a part of the simpset
+    other than the solver lists, that are not those of the call around it.  Premises that the
+    simplifier assumes afterwards, with the rules made from them, keep the number: the hypotheses
+    assumed since.
+  - The same condition, in beta-eta normal form, up to a renaming that keeps their order of the
+    variables made for binders since.
+  - The same or fewer hypotheses assumed since, as a set of groups (number_groups): neither their
+    order counts, nor a second group of the same shape.
+
+  A condition being proved fails at once.  A failure is kept with what it rests on: the conditions
+  being proved on whose account something was left out in it and, if something was refused for
+  simp_depth_limit in it, its simp depth.  It answers at that depth or deeper, where each of these
+  conditions is being proved or has a failure that answers there.
+
+  A theorem answers under the simpset that proved it, wherever its hypotheses are in force
+  (find_theorem) and it brings no sort hypothesis that would stay in the proof (sorts_hold).
+
+  This assumes, within one outermost call: a function that the simplifier was given (a simproc,
+  congproc, solver, subgoaler, looper, mksimps function or handler, the term order), called twice
+  on the same arguments, answers the second time as the first.  Two contexts count as the same
+  arguments also if they differ in the simp depth, in the records, in the counters of Simp_Steps
+  and Simp_Visits, in simp_trace, in context data other than the simpset and the options, and in
+  the names of variables made for binders.  A simproc with a state breaks this: code that adds one
+  turns the option off, and so does the interactive trace (Tools/simplifier_trace.ML).
+
+  The result can differ from that without the option
+
+  - where simp_depth_limit refuses a rule;
+  - where a further hypothesis does harm, since it rewrites a term before the rule that proves the
+    condition is tried: a theorem answers under more hypotheses than it was proved under, and a
+    condition is not tried again under fewer than it was tried under;
+  - where a condition is not tried again although its hypotheses were assumed in another order or
+    a second group of the same shape has come: there the simplifier may prove it.*)
+
+val simp_conditions_once = Config.declare_bool ("simp_conditions_once", \<^here>) (K true);
+
+
+(* the records *)
+
+val key_ord = list_ord int_ord;
+
+fun records_of ctxt =
+  let val Simpset ({depth = (_, _, records), ...}, _) = simpset_of ctxt in records end;
+
+fun make_records (kept, being_proved, number, origin, context, hyps) : condition_records =
+  {kept = kept, being_proved = being_proved, number = number, origin = origin, context = context,
+    hyps = hyps};
+
+fun map_records f =
+  map_ss1' (fn (rules, prems, (depth, exceeded, records)) =>
+    (rules, prems, (depth, exceeded, records |> Option.map
+      (fn {kept, being_proved, number, origin, context, hyps} =>
+        make_records (f (kept, being_proved, number, origin, context, hyps))))));
+
+fun make_kept (numbers, solvers, groups, failures, failed_under, theorems) : kept_conditions =
+  {numbers = numbers, solvers = solvers, groups = groups, failures = failures,
+    failed_under = failed_under, theorems = theorems};
+
+(*all parts but the solver lists and the depth component*)
+fun same_simpset
+   (Simpset ({rules = rules1, prems = prems1, ...}, {congs = congs1, ext_congs = ext_congs1,
+      procs = procs1, mk_rews = mk_rews1, term_ord = term_ord1, subgoal_tac = subgoal_tac1,
+      loop_tacs = loop_tacs1, condition_solvers = condition_solvers1, ...}),
+    Simpset ({rules = rules2, prems = prems2, ...}, {congs = congs2, ext_congs = ext_congs2,
+      procs = procs2, mk_rews = mk_rews2, term_ord = term_ord2, subgoal_tac = subgoal_tac2,
+      loop_tacs = loop_tacs2, condition_solvers = condition_solvers2, ...})) =
+  pointer_eq (rules1, rules2) andalso pointer_eq (prems1, prems2) andalso
+  pointer_eq (congs1, congs2) andalso pointer_eq (ext_congs1, ext_congs2) andalso
+  pointer_eq (condition_solvers1, condition_solvers2) andalso pointer_eq (procs1, procs2) andalso
+  pointer_eq (mk_rews1, mk_rews2) andalso pointer_eq (term_ord1, term_ord2) andalso
+  pointer_eq (subgoal_tac1, subgoal_tac2) andalso pointer_eq (loop_tacs1, loop_tacs2);
+
+(*fixed values for the options that the simplifier puts itself*)
+val fix_options =
+  Variable.set_body true #> Context_Position.set_visible false #> Config.put simp_trace false;
+
+(*ctxt at the beginning of a call*)
+fun start_records ctxt =
+  let
+    fun take_number number kept being_proved =
+      let
+        val records =
+          make_records (kept, being_proved, number, ctxt, ctxt, ([], Synchronized.cache (K 0)));
+      in
+        ctxt |> map_ss1' (fn (rules, prems, (depth, exceeded, _)) =>
+          (rules, prems, (depth, exceeded, SOME records)))
+      end;
+  in
+    (case records_of ctxt of
+      NONE =>
+        if Config.get ctxt simp_conditions_once then
+          take_number 0 (Synchronized.var "simp_conditions" (make_kept (Prop_Numbers.empty, [],
+            Intlisttab.empty, Intlisttab.empty, Intlisttab.empty, Intlisttab.empty))) []
+        else ctxt
+    | SOME {kept, being_proved, context, ...} =>
+        if not (same_simpset (apply2 simpset_of (context, ctxt)) andalso
+          Cong_Entailment.same_rules (context, ctxt)) then
+          take_number (serial ()) kept being_proved
+        else if Config.eq_options (context, ctxt) then ctxt
+        else if Config.eq_options (apply2 fix_options (context, ctxt)) then
+          (*the next comparison finds this table*)
+          ctxt |> map_records (fn (kept, being_proved, number, origin, _, hyps) =>
+            (kept, being_proved, number, origin, ctxt, hyps))
+        else take_number (serial ()) kept being_proved)
+  end;
+
+(*not a lazy value: to force one takes the global lock of the futures, on which threads that
+  simplify at the same time would wait*)
+val number_of_set = Synchronized.cache_eval {persistent = true};
+
+(*ctxt after the simplifier has assumed the propositions props, with the rules made from them; a
+  mksimps handler may have changed options and other parts of the simpset*)
+fun assume_records props ctxt =
+  ctxt |> map_records
+    (fn (kept, being_proved, number, origin, _, (hyps, hyps_set)) =>
+      let
+        fun extend () =
+          let val s = number_of_set hyps_set in
+            Synchronized.change_result kept
+              (fn {numbers, solvers, groups, failures, failed_under, theorems} =>
+                let
+                  val (s', numbers') =
+                    numbers |> fold_map Prop_Numbers.number props
+                    |-> (fn is => Prop_Numbers.extend is s);
+                in
+                  (s', make_kept (numbers', solvers, groups, failures, failed_under, theorems))
+                end)
+          end;
+        val hyps_set' = if null props then hyps_set else Synchronized.cache extend;
+      in
+        (kept, being_proved, number, origin, ctxt, (props @ hyps, hyps_set'))
+      end);
+
+
+(* what was left out *)
+
+(*left out on ctxt: a mark of the attempt at the condition being proved*)
+fun leave_out ctxt ({left, limit}: marks) =
+  (case records_of ctxt of
+    SOME {being_proved = (_, marks) :: _, ...} =>
+      Synchronized.change marks (fn {left = left', limit = limit'} =>
+        {left = Ord_List.union key_ord left left', limit = limit orelse limit'})
+  | _ => ());
+
+fun exceeds_simp_depth_limit ctxt =
+  simp_depth ctxt > Config.get ctxt simp_depth_limit andalso
+    (leave_out ctxt {left = [], limit = true}; true);
+
+(*code inside has gone on after an open counter has reached its bound*)
+fun out_of_room ctxt =
+  exists (fn SOME n => n < 0 | NONE => false) [Simp_Steps.room ctxt, Simp_Visits.room ctxt];
+
+
+(* the numbers of a condition and of its hypotheses *)
+
+val bound_ord = string_ord o apply2 (#1: string * typ -> string);
+
+(*the variables of t made for binders since, in the order in which they were made*)
+fun bounds_since is_new t =
+  Term.fold_aterms
+    (fn Free (x, T) =>
+        if Name.is_bound x andalso is_new x
+        then Ord_List.insert bound_ord (x, T) else I
+      | _ => I) t [];
+
+(*propositions here have no schematic variables, so these are new*)
+fun number_vars xs = map_index (fn (i, x as (_, T)) => (x, Var (("x", i), T))) xs;
+
+fun rename_bounds tab = Term_Subst.instantiate_frees (TFrees.empty, tab);
+
+(*the hypotheses hyps, for a condition with the variables xs, as a set of groups.  The hypotheses
+  that share a variable made since other than xs, directly or through others, are one group; a
+  hypothesis without such a variable is a group by itself.  A group is the set of its hypotheses,
+  its variables renamed by their places among them and xs; so neither the order of the groups
+  counts, nor a second group of the same shape*)
+fun number_groups is_new xs hyps =
+  let
+    val hyps' = map (`(Ord_List.subtract bound_ord xs o bounds_since is_new)) hyps;
+    val hyps_about =
+      Symtab.build (hyps' |> fold (fn hyp as (ys, _) =>
+        fold (fn (y, _) => Symtab.cons_list (y, hyp)) ys));
+
+    (*moves a variable, and what is connected with it, from the table to the group; a hypothesis
+      goes with the first of its variables*)
+    fun collect (y, T) ((ys, hs), tab) =
+      (case Symtab.lookup tab y of
+        NONE => ((ys, hs), tab)
+      | SOME found =>
+          let val hs' = fold (fn (zs, h) => #1 (hd zs) = y ? cons h) found hs
+          in fold (fold collect o #1) found (((y, T) :: ys, hs'), Symtab.delete y tab) end);
+    fun group (ys, h) tab = fold collect ys (([], if null ys then [h] else []), tab);
+    val groups = filter_out (null o #2) (#1 (fold_map group hyps' hyps_about));
+
+    (*the place of y among xs and the variables of its group, of which i come before it*)
+    fun rename_own (i, y as (_, T)) =
+      let val n = length (take_prefix (fn x => is_less (bound_ord (x, y))) xs)
+      in Frees.add (y, Var (("y", i + n), T)) end;
+    val fixed = Frees.make (number_vars xs);
+    fun number_group (ys, hs) =
+      let val tab = fold_index rename_own (Ord_List.make bound_ord ys) fixed in
+        fold_map (Prop_Numbers.number o rename_bounds tab) hs
+        #-> (fn is => Prop_Numbers.extend is 0)
+      end;
+  in fold_map number_group groups #-> (fn gs => Prop_Numbers.extend gs 0) end;
+
+
+(* requests *)
+
+(*the outermost of the keys that covers key: the same condition under the same or more hypotheses.
+  Its attempt ends last, so a failure that rests on it answers longest*)
+fun find_covering numbers keys key =
+  rev keys |> find_first (fn key' =>
+    tl key' = tl key andalso Prop_Numbers.subset numbers (hd key, hd key'));
+
+(*whether a kept failure answers a request for key, and what the attempt that asked takes over: the
+  names of the failures are followed; a condition met before counts as being proved.  Each condition
+  takes one failure, of those that cover it and whose depth allows it: its own, or else the newest.
+  To go back to the others could take exponential time*)
+fun find_failure ({numbers, failures, failed_under, ...}: kept_conditions) being_proved depth key =
+  let
+    fun failure_of k =
+      hd k :: Intlisttab.lookup_list failed_under (tl k)
+      |> get_first (fn gs =>
+          if Prop_Numbers.subset numbers (hd k, gs) then
+            (case Intlisttab.lookup failures (gs :: tl k) of
+              SOME (marks: marks, d) =>
+                if not (#limit marks) orelse depth >= d then SOME marks else NONE
+            | NONE => NONE)
+          else NONE);
+    fun follow [] _ marks = SOME marks
+      | follow (k :: ks) met (marks as {left, limit}) =
+          if Intlisttab.defined met k then follow ks met marks
+          else
+            (case find_covering numbers being_proved k of
+              SOME k' => follow ks met {left = Ord_List.insert key_ord k' left, limit = limit}
+            | NONE =>
+                (case failure_of k of
+                  SOME {left = names, limit = limit'} =>
+                    follow (names @ ks) (Intlisttab.insert_set k met)
+                      {left = left, limit = limit orelse limit'}
+                | NONE => NONE));
+  in follow [key] Intlisttab.empty {left = [], limit = false} end;
+
+(*the kept theorem that answers a request for the proposition with the number i, where the
+  hypotheses assumed since are the set s: all that it needs are among them, whatever else is*)
+fun find_theorem numbers theorems simpset_key s i =
+  Intlisttab.lookup_list theorems (i :: simpset_key)
+  |> Prop_Numbers.find_theorem numbers s;
+
+(*whether th brings no sort hypothesis that would stay in the proof: each is among the sorts of ct,
+  which are those of the rule instance that asks, or follows from one of them, or has an instance*)
+fun sorts_hold ctxt ct th =
+  let val sorts = Thm.shyps_of (Thm.trivial ct) in
+    Sorts.subtract sorts (Thm.shyps_of th)
+    |> Sign.witness_sorts (Proof_Context.theory_of ctxt) (map (pair propT) sorts)
+    |> #2 |> null
+  end;
+
+datatype answer =
+    Proved of thm
+  | Being_Proved of int list          (*the key of the one being proved that covers it*)
+  | Failed of marks                   (*what the attempt that asked takes over*)
+  | Not_Kept of int list * int list;  (*its key, the key of the simpset*)
+
+(*prop: the condition ct in beta-eta normal form.  The groups are described once for each set of
+  hypotheses and each set of variables that conditions under it mention*)
+fun request ctxt records ct prop =
+  let
+    val {kept, being_proved, number, origin, hyps = (hyps, hyps_set), ...} =
+      records: condition_records;
+    val s = number_of_set hyps_set;   (*before the access to kept, which it needs itself*)
+    val is_new = Variable.is_newly_fixed ctxt origin;   (*opening a binder fixes its variable*)
+    val xs = bounds_since is_new prop;
+    val eq_solvers = eq_list eq_solver;
+  in
+    Synchronized.change_result kept
+      (fn kept_conditions as
+          {numbers, solvers = known_solvers, groups, failures, failed_under, theorems} =>
+        let
+          val solvers_here = solvers ctxt;
+          val (solvers_number, known_solvers') =
+            (case AList.lookup (eq_pair eq_solvers eq_solvers) known_solvers solvers_here of
+              SOME i => (i, known_solvers)
+            | NONE =>
+                let val i = length known_solvers
+                in (i, (solvers_here, i) :: known_solvers) end);
+          val simpset_key = [solvers_number, number];
+
+          val opt_number = Prop_Numbers.lookup numbers prop;
+          val opt_thm =
+            Option.mapPartial (find_theorem numbers theorems simpset_key s) opt_number
+            |> Option.mapPartial (Option.filter (sorts_hold ctxt ct));
+        in
+          (case opt_thm of
+            SOME th => (Proved th, kept_conditions)
+          | NONE =>
+              let
+                val (xs_number, numbers1) =
+                  numbers |> fold_map (Prop_Numbers.number o Free) xs
+                  |-> (fn is => Prop_Numbers.extend is 0);
+                val groups_key = [xs_number, s, number];
+                val (groups_number, numbers2) =
+                  (case Intlisttab.lookup groups groups_key of
+                    SOME g => (g, numbers1)
+                  | NONE => number_groups is_new xs hyps numbers1);
+                val (prop_number, numbers3) =
+                  (case (xs, opt_number) of
+                    ([], SOME i) => (i, numbers2)
+                  | _ =>
+                      Prop_Numbers.number
+                        (rename_bounds (Frees.make (number_vars xs)) prop) numbers2);
+
+                val kept_conditions' =
+                  make_kept (numbers3, known_solvers',
+                    Intlisttab.update (groups_key, groups_number) groups,
+                    failures, failed_under, theorems);
+
+                val key = groups_number :: prop_number :: simpset_key;
+                val keys = map #1 being_proved;
+                val answer =
+                  (case find_covering numbers3 keys key of
+                    SOME key' => Being_Proved key'
+                  | NONE =>
+                      (case find_failure kept_conditions' keys (simp_depth ctxt) key of
+                        SOME marks => Failed marks
+                      | NONE => Not_Kept (key, simpset_key)));
+              in (answer, kept_conditions') end)
+        end)
+  end;
+
+
+(* what is kept *)
+
+fun keep_failure ({kept, ...}: condition_records) key failure =
+  Synchronized.change kept (fn {numbers, solvers, groups, failures, failed_under, theorems} =>
+    let
+      val failures' = Intlisttab.update (key, failure) failures;
+      val failed_under' =
+        if hd key = 0 then failed_under   (*the empty set covers no other*)
+        else failed_under |> Intlisttab.map_default (tl key, []) (take 64 o update (op =) (hd key));
+    in make_kept (numbers, solvers, groups, failures', failed_under', theorems) end);
+
+(*th is not kept if it rests on a hypothesis that is neither assumed since nor declared where the
+  number was taken: nothing would discharge it where th answers.  One assumed since is recorded
+  also if it is declared there: a call can begin while a premise is rewritten, which the context
+  declares and which is not in force there*)
+fun keep_theorem ({kept, origin, hyps = (hyps, _), ...}: condition_records) simpset_key prop th =
+  let
+    val undeclared = Thm.undeclared_hyps (Context.Proof origin) th;
+    val assumed = inter (op aconv) hyps (Thm.hyps_of th);
+  in
+    if subset (op aconv) (undeclared, assumed) then
+      Synchronized.change kept (fn {numbers, solvers, groups, failures, failed_under, theorems} =>
+        let
+          val ((i, needed), numbers') =
+            numbers |> Prop_Numbers.number prop ||>> fold_map Prop_Numbers.number assumed;
+          val theorems' =
+            theorems |> Intlisttab.map_default (i :: simpset_key, [])
+              (Prop_Numbers.add_theorem (th, needed));
+        in make_kept (numbers', solvers, groups, failures, failed_under, theorems') end)
+    else ()
+  end;
+
+
+(* condition *)
+
+(*th as a theorem of exactly ct: the same proposition, or the same after beta-eta*)
+fun conform ct th =
+  let val t = Thm.term_of ct and p = Thm.prop_of th in
+    if p aconv t then SOME th
+    else if Envir.beta_eta_contract p aconv Envir.beta_eta_contract t then
+      SOME (Thm.equal_elim (Thm.symmetric (Drule.beta_eta_conversion ct))
+        (Thm.equal_elim (Drule.beta_eta_conversion (Thm.cprop_of th)) th))
+    else NONE
+  end;
+
+fun check_proposition ctxt ct th =
+  (case conform ct th of
+    NONE =>
+     (cond_tracing ctxt (fn () =>
+        print_thm0 ctxt "Proved wrong theorem (bad subgoaler?)" th ^ "\n" ^
+        print_term ctxt "Should have proved:" (Thm.term_of ct));
+      NONE)
+  | some => some);
+
+fun attempt_condition ctxt records (key, simpset_key) ct prop prove =
+  let
+    val marks = Synchronized.var "simp_condition" {left = [], limit = false};
+    val ctxt' =
+      ctxt |> map_records (fn (kept, being_proved, number, origin, context, hyps) =>
+        (kept, (key, marks) :: being_proved, number, origin, context, hyps));
+    (*its own recurrences do not count*)
+    fun left_out () =
+      let val {left, limit} = Synchronized.value marks
+      in {left = Ord_List.remove key_ord key left, limit = limit} end;
+    val result =
+      Option.mapPartial (check_proposition ctxt ct) (prove ctxt')
+        handle exn => (leave_out ctxt (left_out ()); Exn.reraise exn);
+    val _ =
+      (case result of
+        SOME th => keep_theorem records simpset_key prop th
+      | NONE =>
+          let val marks' = left_out () in
+            leave_out ctxt marks';
+            if out_of_room ctxt then () else keep_failure records key (marks', simp_depth ctxt)
+          end);
+  in result end;
+
+(*an answer counts the nodes of the condition, as the attempt in its place would*)
+fun condition ctxt ct prove =
+  (case records_of ctxt of
+    NONE => prove ctxt
+  | SOME records =>
+      let
+        val prop = Envir.beta_eta_contract (Thm.term_of ct);
+        fun answered msg =
+         (count_term ctxt ct;
+          cond_tracing ctxt (fn () => print_term ctxt msg (Thm.term_of ct)));
+      in
+        (case request ctxt records ct prop of
+          Proved th => (answered "The condition was proved before:"; conform ct th)
+        | Being_Proved key =>
+           (leave_out ctxt {left = [key], limit = false};
+            answered "The condition is being proved - not tried again:";
+            NONE)
+        | Failed marks =>
+           (leave_out ctxt marks;
+            answered "The condition has failed before - not tried again:";
+            NONE)
+        | Not_Kept keys => attempt_condition ctxt records keys ct prop prove)
+      end);
 
 
 (* rewritec: conversion to apply the meta simpset to a term *)
@@ -2212,16 +2811,6 @@ fun with_mark (r as Same m0) m = if pointer_eq (m0, m) then r else same m
 fun of_option NONE m = same m
   | of_option (SOME th) m = Eq (th, m);
 
-(*th as a theorem of exactly ct: the same proposition, or the same after beta-eta*)
-fun conform ct th =
-  let val t = Thm.term_of ct and p = Thm.prop_of th in
-    if p aconv t then SOME th
-    else if Envir.beta_eta_contract p aconv Envir.beta_eta_contract t then
-      SOME (Thm.equal_elim (Thm.symmetric (Drule.beta_eta_conversion ct))
-        (Thm.equal_elim (Drule.beta_eta_conversion (Thm.cprop_of th)) th))
-    else NONE
-  end;
-
 (*th as a theorem of ct when it states it up to beta-eta; else th itself*)
 fun fit ct th = the_default th (conform ct th);
 
@@ -2315,7 +2904,6 @@ val no_report: report = {eq_matched = false, rel_out = true, dep = []};
 (* what a call of rewrite_cterm carries, and its cache *)
 
 structure Intpairtab = Table(type key = int * int val ord = prod_ord int_ord int_ord);
-structure Intlisttab = Table(type key = int list val ord = list_ord int_ord);
 
 (*answers: valid under exactly one set of assumed propositions (its number) at one depth*)
 structure Answertab =
@@ -2329,15 +2917,11 @@ type 'a store = {theorems: ('a * int list) list Termtab.table, answers: 'a Answe
 val empty_store = {theorems = Termtab.empty, answers = Answertab.empty};
 
 (*the sets of assumed propositions of a call.  Those assumed where the call began hold
-  throughout it: they are the root, the empty set 0.  Each proposition assumed inside the call
-  has a number from 1, and each set one number, whatever the route*)
+  throughout it: they are the root, the empty set 0.  Each proposition assumed inside the call,
+  and each set of them, has its number in #numbers*)
 type sets =
  {root: unit Termtab.table lazy Unsynchronized.ref,
-  props: int Hashed_Termtab.table Unsynchronized.ref,
-  next_prop: int Unsynchronized.ref,
-  members: (unit Inttab.table * int) Inttab.table Unsynchronized.ref,   (*with their hash*)
-  numbers: int list Inttab.table Unsynchronized.ref,    (*key: the hash of the members*)
-  next_set: int Unsynchronized.ref,
+  numbers: Prop_Numbers.T Unsynchronized.ref,
   steps: int Intlisttab.table Unsynchronized.ref,       (*key: a set, then new propositions*)
   subsets: bool Intpairtab.table Unsynchronized.ref,    (*memo: s1 is a subset of s2*)
   last: (thm list * int) option Unsynchronized.ref};    (*memo: a premise list described*)
@@ -2357,16 +2941,28 @@ datatype entailment =
   | No_Path;                           (*the engine has none; nothing but \<equiv> entails \<equiv>;
                                          \<equiv> entails only a relation with a member*)
 
+(*what the engine answers from its rules alone, whatever is assumed: no path (key: the two
+  relations), and the relations that entail one by one rule.  For the rules that rules_of has: a
+  mksimps handler can declare one within the call*)
+type engine_answers =
+ {rules_of: Proof.context option,
+  no_paths: unit Termtab.table,
+  premise_relations: cterm list Termtab.table};
+
+fun no_engine_answers rules_of : engine_answers =
+  {rules_of = rules_of, no_paths = Termtab.empty, premise_relations = Termtab.empty};
+
 (*one per call, never in a context: a theorem or cterm kept here can carry sorts of any term or
-  rule of the call, beyond those it contains*)
+  rule of the call, beyond those it contains.  Its failures need no marks as those of the records
+  have (simp_conditions_once): the conditions being proved are the same for the whole call, and
+  the marks of the innermost only grow until its attempt ends*)
 type cache =
  {conditions: thm option store Unsynchronized.ref,     (*key: the condition, beta-eta contracted*)
   normal_forms: thm option store Unsynchronized.ref,   (*key: the relation; answers only*)
   members: member option store Unsynchronized.ref,     (*key: the relation term*)
   entails: (entailment * int list) store Unsynchronized.ref,   (*key: the two relations*)
   same: (bool * int list) store Unsynchronized.ref,      (*same_relation; key: the relations*)
-  no_paths: unit Termtab.table Unsynchronized.ref,       (*the engine's "no path", for the call*)
-  premise_relations: cterm list Termtab.table Unsynchronized.ref,  (*the engine's; as no_paths*)
+  engine: engine_answers Unsynchronized.ref,
   rthms: (thm * (cterm * cterm) * (cterm * cterm list) * bool) Inttab.table Unsynchronized.ref,
     (*rthm_of; by id*)
   typed_rules: typed_rule list Inttab.table Unsynchronized.ref,   (*by id*)
@@ -2378,30 +2974,25 @@ fun new_cache () : cache =
   {conditions = Unsynchronized.ref empty_store, normal_forms = Unsynchronized.ref empty_store,
    members = Unsynchronized.ref empty_store, entails = Unsynchronized.ref empty_store,
    same = Unsynchronized.ref empty_store,
-   no_paths = Unsynchronized.ref Termtab.empty,
-   premise_relations = Unsynchronized.ref Termtab.empty, rthms = Unsynchronized.ref Inttab.empty,
+   engine = Unsynchronized.ref (no_engine_answers NONE), rthms = Unsynchronized.ref Inttab.empty,
    typed_rules = Unsynchronized.ref Inttab.empty,
    specific = Unsynchronized.ref Intpairtab.empty, kept = Unsynchronized.ref Kept_Tab.empty,
    sets =
     {root = Unsynchronized.ref (Lazy.value Termtab.empty),
-     props = Unsynchronized.ref Hashed_Termtab.empty, next_prop = Unsynchronized.ref 1,
-     members = Unsynchronized.ref (Inttab.make [(0, (Inttab.empty, 0))]),
-     numbers = Unsynchronized.ref (Inttab.make [(0, [0])]),
-     next_set = Unsynchronized.ref 1, steps = Unsynchronized.ref Intlisttab.empty,
+     numbers = Unsynchronized.ref Prop_Numbers.empty,
+     steps = Unsynchronized.ref Intlisttab.empty,
      subsets = Unsynchronized.ref Intpairtab.empty, last = Unsynchronized.ref NONE}};
 
 (*the cache as it is now, and a function that puts it back (the debug comparison of choose)*)
 fun snapshot (cache: cache) =
   let
-    val {conditions, normal_forms, members, entails, same, no_paths, premise_relations, rthms,
-      typed_rules, specific, kept, sets = {root, props, next_prop, members = set_members,
-      numbers, next_set, steps, subsets, last}} = cache;
+    val {conditions, normal_forms, members, entails, same, engine, rthms,
+      typed_rules, specific, kept, sets = {root, numbers, steps, subsets, last}} = cache;
     fun keep r = let val x = ! r in fn () => r := x end;
     val restores =
       [keep conditions, keep normal_forms, keep members, keep entails, keep same,
-       keep no_paths, keep premise_relations, keep rthms, keep typed_rules, keep specific,
-       keep kept, keep root, keep props, keep next_prop, keep set_members, keep numbers,
-       keep next_set, keep steps, keep subsets, keep last];
+       keep engine, keep rthms, keep typed_rules, keep specific,
+       keep kept, keep root, keep numbers, keep steps, keep subsets, keep last];
   in fn () => List.app (fn restore => restore ()) restores end;
 
 (*what a call has when its simpset has extended rules; eq_conv and root_step take the counters
@@ -2554,52 +3145,18 @@ fun under_hyps (m as Mark (skel, ext)) =
 
 (*the numbers of sets and propositions*)
 
-fun set_entry (sets: sets) s = the (Inttab.lookup (! (#members sets)) s);
-fun set_members sets s = #1 (set_entry sets s);
+fun set_members (sets: sets) = Prop_Numbers.members (! (#numbers sets));
 
-(*the members with the proposition i, and their hash: the exclusive or of one value per member*)
-fun add_member i (entry as (ms, h)) =
-  if Inttab.defined ms i then entry
-  else
-    let val w = Word.fromInt i * 0wx5BD1E995 in
-      (Inttab.update (i, ()) ms,
-        Word.toInt (Word.xorb (Word.fromInt h, Word.xorb (w, Word.>> (w, 0w15)))))
-    end;
+fun change_numbers (sets: sets) f =
+  let val (x, numbers) = f (! (#numbers sets)) in #numbers sets := numbers; x end;
 
-(*the number of the set with these members and hash; members compared only on equal hashes*)
-fun set_number (sets: sets) (entry as (ms, h)) =
-  let
-    fun same s =
-      let val ms' = set_members sets s
-      in pointer_eq (ms', ms) orelse Inttab.keys ms' = Inttab.keys ms end;
-  in
-    (case find_first same (Inttab.lookup_list (! (#numbers sets)) h) of
-      SOME s => s
-    | NONE =>
-        let val s = ! (#next_set sets) in
-          #next_set sets := s + 1;
-          #members sets := Inttab.update (s, entry) (! (#members sets));
-          #numbers sets := Inttab.cons_list (h, s) (! (#numbers sets));
-          s
-        end)
-  end;
-
-fun prop_number (sets: sets) t =
-  let val key = hashed t in
-    (case Hashed_Termtab.lookup (! (#props sets)) key of
-      SOME i => i
-    | NONE =>
-        let val i = ! (#next_prop sets) in
-          #next_prop sets := i + 1;
-          #props sets := Hashed_Termtab.update (key, i) (! (#props sets));
-          i
-        end)
-  end;
+(*the set s with the propositions ps, by number*)
+fun extend_set sets ps s = change_numbers sets (Prop_Numbers.extend ps s);
 
 (*the numbers of the propositions that premises assume, except those of the root*)
 fun local_numbers (sets: sets) props =
   let val root = Lazy.force (! (#root sets)) in
-    props |> filter_out (Termtab.defined root) |> map (prop_number sets)
+    props |> filter_out (Termtab.defined root) |> map (change_numbers sets o Prop_Numbers.number)
     |> sort_distinct int_ord
   end;
 
@@ -2609,7 +3166,7 @@ fun describe (sets: sets) prems =
     fun compute () =
       let
         val ps = local_numbers sets (assumed_props_of prems);
-        val s = set_number sets (fold add_member ps (Inttab.empty, 0));
+        val s = extend_set sets ps 0;
       in #last sets := SOME (prems, s); s end;
   in
     (case ! (#last sets) of
@@ -2662,7 +3219,7 @@ fun assume_set (run: run) ctxt0 asms ctxt =
           (case Intlisttab.lookup (! (#steps sets)) key of
             SOME s => s
           | NONE =>
-              let val s = set_number sets (fold add_member news (set_entry sets parent))
+              let val s = extend_set sets news parent
               in #steps sets := Intlisttab.update (key, s) (! (#steps sets)); s end)
         end;
     val assumed = Lazy.map (fold Termtab.insert_set props) (assumed_of ctxt0);
@@ -2678,9 +3235,7 @@ fun subset_of (run: run) s1 s2 =
       (case Intpairtab.lookup (! (#subsets sets)) (s1, s2) of
         SOME b => b
       | NONE =>
-          let
-            val members2 = set_members sets s2;
-            val b = Inttab.forall (fn (i, _) => Inttab.defined members2 i) (set_members sets s1);
+          let val b = Prop_Numbers.subset (! (#numbers sets)) (s1, s2)
           in #subsets sets := Intpairtab.update ((s1, s2), b) (! (#subsets sets)); b end)
     end;
 
@@ -2690,8 +3245,7 @@ fun assumed_numbers (run: run) ctxt =
 
 fun dep_assumed run ctxt dep =
   null dep orelse
-    let val members = set_members (#sets (cache_of run)) (set_here run ctxt)
-    in forall (Inttab.defined members) dep end;
+    Prop_Numbers.all_members (! (#numbers (#sets (cache_of run)))) (set_here run ctxt) dep;
 
 (*the node's own dep and its parts' deps, as far as assumed at the node*)
 fun assumed_part run ctxt own_dep form =
@@ -2708,12 +3262,11 @@ fun locally_assumed run ctxt hyps =
     let
       val sets = #sets (cache_of run);
       val members = set_members sets (set_here run ctxt);
-      val props = ! (#props sets);
+      val numbers = ! (#numbers sets);
     in
       distinct (op =) (hyps |> map_filter (fn h =>
-        (case Hashed_Termtab.lookup props (hashed h) of
-          SOME i => if Inttab.defined members i then SOME i else NONE
-        | NONE => NONE)))
+        Prop_Numbers.lookup numbers h
+        |> Option.mapPartial (Option.filter (Inttab.defined members))))
     end;
 
 
@@ -2807,25 +3360,17 @@ fun lookup_record run ctxt ({theorems, answers}: 'a store) key =
       (case Termtab.lookup theorems key of
         NONE => NONE
       | SOME records =>
-          get_first (fn (x, dep) => if dep_assumed run ctxt dep then SOME x else NONE) records));
+          Prop_Numbers.find_theorem (! (#numbers (#sets (cache_of run)))) (set_here run ctxt)
+            records));
 
-(*a theorem, valid where dep is assumed; no more than 64 of a key, the newest first*)
+(*a theorem, valid where dep is assumed*)
 fun add_theorem key (x, dep) ({theorems, answers}: 'a store) : 'a store =
-  {theorems = Termtab.map_default (key, []) (fn records => (x, dep) :: take 63 records) theorems,
+  {theorems = Termtab.map_default (key, []) (Prop_Numbers.add_theorem (x, dep)) theorems,
    answers = answers};
 
 (*an answer of the set and depth here*)
 fun add_answer run ctxt key x ({theorems, answers}: 'a store) : 'a store =
   {theorems = theorems, answers = Answertab.update (answer_key run ctxt key, x) answers};
-
-fun check_proposition ctxt ct th =
-  (case conform ct th of
-    NONE =>
-     (cond_tracing ctxt (fn () =>
-        print_thm0 ctxt "Proved wrong theorem (bad subgoaler?)" th ^ "\n" ^
-        print_term ctxt "Should have proved:" (Thm.term_of ct));
-      NONE)
-  | some => some);
 
 (*R \<equiv> R', or NONE when R is in normal form: Cong_Entailment.normal_form with this call's
   traversal at \<equiv>, kept for the set of assumed propositions here and this depth*)
@@ -2959,38 +3504,49 @@ fun entailment_condition ctxt ct =
         end
   | _ => NONE);
 
-(*The engine found no path from A to B, taken as they are.  That rests on the registered rules
-  alone, so it is kept for the whole call, whatever is assumed; a path
-  whose conditions fail is kept per set of assumed propositions, by entailment_staged*)
-val no_path_key = pair_key "extended_cong no path";
+(*the kept answers of the engine that hold in ctxt*)
+fun engine_answers (run: run) ctxt =
+  let val answers = ! (#engine (cache_of run)) in
+    (case #rules_of answers of
+      SOME ctxt' =>
+        if Cong_Entailment.same_rules (ctxt', ctxt) then answers
+        else no_engine_answers (SOME ctxt)
+    | NONE => no_engine_answers (SOME ctxt))
+  end;
 
-fun no_path (run: run) A B =
-  Termtab.defined (! (#no_paths (cache_of run))) (no_path_key A B);
-
-fun note_no_path (run: run) A B =
-  let val no_paths = #no_paths (cache_of run)
-  in no_paths := Termtab.update (no_path_key A B, ()) (! no_paths) end;
-
-(*the engine's paths from A into B, taken as they are*)
+(*The engine's paths from A into B, taken as they are.  Only that there is none is kept here; a
+  path whose conditions fail is kept per set of assumed propositions, by entailment_staged*)
 fun engine_paths (run: run) ctxt A B =
-  if no_path run A B then NONE
-  else
-   (tick run Simp_Stats.Engine_Questions;
-    (case Cong_Entailment.entailed ctxt A B of
-      Cong_Entailment.Entails e => SOME e
-    | Cong_Entailment.No_Rule => (note_no_path run A B; NONE)));
+  let
+    val key = pair_key "extended_cong no path" A B;
+    val {rules_of, no_paths, premise_relations} = engine_answers run ctxt;
+  in
+    if Termtab.defined no_paths key then NONE
+    else
+     (tick run Simp_Stats.Engine_Questions;
+      (case Cong_Entailment.entailed ctxt A B of
+        Cong_Entailment.Entails e => SOME e
+      | Cong_Entailment.No_Rule =>
+         (#engine (cache_of run) :=
+            {rules_of = rules_of, no_paths = Termtab.update (key, ()) no_paths,
+              premise_relations = premise_relations};
+          NONE)))
+  end;
 
-(*the relations that entail N by one rule, from the engine: kept as no_paths*)
+(*the relations that entail N by one rule, from the engine*)
 fun premise_relations (run: run) ctxt N =
-  let val known = #premise_relations (cache_of run) in
-    (case Termtab.lookup (! known) (Thm.term_of N) of
+  let val {rules_of, no_paths, premise_relations = known} = engine_answers run ctxt in
+    (case Termtab.lookup known (Thm.term_of N) of
       SOME Rs => Rs
     | NONE =>
         let
           val Rs = Cong_Entailment.premise_relations ctxt N;
           (*events of Simp_Visits: they can be larger than N, at each level*)
           val _ = count_nodes ctxt (fn () => fold (Integer.add o size_of_term o Thm.term_of) Rs 0);
-          val _ = known := Termtab.update (Thm.term_of N, Rs) (! known);
+          val _ =
+            #engine (cache_of run) :=
+              {rules_of = rules_of, no_paths = no_paths,
+                premise_relations = Termtab.update (Thm.term_of N, Rs) known};
         in Rs end)
   end;
 
@@ -3140,13 +3696,15 @@ and entailment_staged (run: run) ctxt A B : (entailment * int list) staged =
   entailment between two relations, the slot, the closure step, the prover; the theorem counts
   only if it states the condition asked*)
 and prove_condition (run: run) ctxt ct =
-  if simp_depth ctxt > Config.get ctxt simp_depth_limit then NONE
+  if exceeds_simp_depth_limit ctxt then NONE
   else
     let
       val key = Envir.beta_eta_contract (Thm.term_of ct);
       val conditions = #conditions (cache_of run);
+      fun answers (SOME th) = sorts_hold ctxt ct th
+        | answers NONE = true;
     in
-      (case lookup_record run ctxt (! conditions) key of
+      (case Option.mapPartial (Option.filter answers) (lookup_record run ctxt (! conditions) key) of
         SOME answer =>
           (*the answer states the first request, equal to ct up to beta-eta*)
           (tick run Simp_Stats.Condition_Cache_Hits; Option.mapPartial (conform ct) answer)
@@ -4105,7 +4663,7 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
             trace_rrule trace_args ctxt (fn ctxt' => result true ctxt' thm'))
           else
            (cond_tracing ctxt (fn () => print_thm0 ctxt "Trying to rewrite:" thm');
-            if simp_depth ctxt > Config.get ctxt simp_depth_limit
+            if exceeds_simp_depth_limit ctxt
             then (cond_tracing ctxt (fn () => "simp_depth_limit exceeded - giving up"); NONE)
             else
               trace_rrule trace_args ctxt (fn ctxt' =>
@@ -4270,7 +4828,8 @@ fun rewritec (run: run) (rel: rel) tried ctxt t m =
     fun proc_rews [] = NONE
       | proc_rews (Procedure {name, proc, lhs, ...} :: ps) =
           if Pattern.matches (Proof_Context.theory_of ctxt) (lhs, Thm.term_of t) then
-            (cond_tracing' ctxt simp_debug (fn () =>
+            (Simp_Visits.charge 2 ctxt;  (*a simproc called; the number: see simp_steps.ML*)
+             cond_tracing' ctxt simp_debug (fn () =>
               print_term ctxt ("Trying procedure " ^ quote name ^ " on:") eta_t);
              (let
                 val ctxt' = Config.put simp_trace (Config.get ctxt simp_debug) ctxt
@@ -5229,7 +5788,8 @@ and rules_of_prem prem ctxt =
 and add_rrules run (rrss, asms) ctxt =
   let
     val asms' = map_filter I asms;
-    val ctxt' = (fold o fold) insert_rrule rrss ctxt |> put_prems true asms';
+    val ctxt' = (fold o fold) insert_rrule rrss ctxt
+      |> put_prems true asms' |> assume_records (map Thm.prop_of asms');
   in if is_some (#ext run) then assume_set run ctxt asms' ctxt' else ctxt' end
 
 and disch r prem eq =
@@ -5438,6 +5998,7 @@ fun rewrite_cterm_observed observe mode prover raw_ctxt raw_ct =
       raw_ctxt
       |> Variable.set_body true
       |> Context_Position.set_visible false
+      |> start_records
       |> inc_simp_depth
       |> start_loop_detection (Context_Position.is_really_visible raw_ctxt)
       |> (fn ctxt => trace_invoke {depth = simp_depth ctxt, cterm = ct} ctxt);
@@ -5510,8 +6071,9 @@ fun rewrite_premises prover ctxt prems =
   in (eq, Option.mapPartial of_step (! last)) end;
 
 (*extended_cong: a run of its own for the conditions (the relation solvers)*)
-fun prove_conditions prover ctxt th =
+fun prove_conditions prover raw_ctxt th =
   let
+    val ctxt = start_records raw_ctxt;
     val cache = new_cache ();
     val id = serial ();
     fun run_of stats : run =
