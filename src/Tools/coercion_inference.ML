@@ -4795,15 +4795,16 @@ fun variable_types ctxt kinds ts =
   in fold add_types ts [] end;
 
 (*the parameters that state types expected of terms (7.3): those of the table of the preparation of
-  raw_ts, without those of the position constraints, which the trailing TYPE terms carry
-  (Syntax_Phases.check_terms)*)
+  raw_ts, without those of the position constraints: the arguments that are a parameter among the
+  trailing TYPE terms (Syntax_Phases.check_terms), of which an earlier check may have typed some*)
 fun expected_params ({params, ...}: tables) raw_ts =
   let
     fun position t =
-      (case try Logic.dest_type t of
-        SOME (TVar (xi, _)) => if Type_Infer.is_param xi then SOME xi else NONE
+      (case Logic.dest_type t of
+        TVar (xi, _) => if Type_Infer.is_param xi then SOME xi else NONE
       | _ => NONE);
-    val positions = Vartab.make_set (map the (take_prefix is_some (map position (rev raw_ts))));
+    val positions =
+      Vartab.make_set (map_filter position (take_suffix (can Logic.dest_type) raw_ts));
   in
     Vartab.fold (fn (xi, TVar (xi', _)) =>
         if Vartab.defined positions xi then I else Vartab.insert_set xi'
