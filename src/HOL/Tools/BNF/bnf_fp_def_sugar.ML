@@ -2263,7 +2263,8 @@ fun derive_coinduct_corecs_thms_for_types ctxt pre_bnfs
      (corec_sel_thmsss, simp_attrs))
   end;
 
-fun define_co_datatypes prepare_plugins prepare_constraint prepare_typ prepare_term fp construct_fp
+fun define_co_datatypes prepare_plugins prepare_constraint prepare_param prepare_typ prepare_term
+    fp construct_fp
     ((raw_plugins, discs_sels0), specs) lthy =
   let
     val plugins = prepare_plugins lthy raw_plugins;
@@ -2278,7 +2279,7 @@ fun define_co_datatypes prepare_plugins prepare_constraint prepare_typ prepare_t
     val pred_bs = map pred_binding_of_spec specs;
 
     fun prepare_type_arg (_, (ty, c)) =
-      let val TFree (s, _) = prepare_typ lthy ty in
+      let val TFree (s, _) = prepare_param lthy ty in
         TFree (s, prepare_constraint lthy c)
       end;
 
@@ -2901,11 +2902,22 @@ fun define_co_datatypes prepare_plugins prepare_constraint prepare_typ prepare_t
     lthy
   end;
 
-fun co_datatypes fp = define_co_datatypes (K I) (K I) (K I) (K I) fp;
+fun co_datatypes fp = define_co_datatypes (K I) (K I) (K I) (K I) (K I) fp;
 
-fun co_datatype_cmd fp construct_fp options lthy =
-  define_co_datatypes Plugin_Name.make_filter Typedecl.read_constraint Syntax.parse_typ
-    Syntax.parse_term fp construct_fp options lthy
+fun co_datatype_cmd fp construct_fp (options as (_, specs)) lthy =
+  let
+    val params = maps (map (fst o snd) o type_args_named_constrained_of_spec) specs;
+    fun inputs spec =
+      maps (map snd o args_of_ctr_spec o fst) (mixfixed_ctr_specs_of_spec spec) @
+      sel_default_eqs_of_spec spec;
+    val (rename, reading) =
+      Typedecl.shadow_type_parameters lthy params (fn () => maps inputs specs);
+    (*The outer syntax already identified the binders, even where a body literal has that name.*)
+    fun read_param ctxt = Syntax.parse_typ ctxt o rename;
+  in
+    define_co_datatypes Plugin_Name.make_filter Typedecl.read_constraint read_param
+      (Syntax.parse_typ o reading) (Syntax.parse_term o reading) fp construct_fp options lthy
+  end
   handle EMPTY_DATATYPE s => error ("Cannot define empty datatype " ^ quote s);
 
 val parse_ctr_arg =

@@ -155,7 +155,7 @@ declare Float.rep_eq[simp]
 code_datatype Float
 
 lemma compute_real_of_float[code]:
-  "real_of_float (Float m e) = (if e \<ge> 0 then m * 2 ^ nat e else m / 2 ^ (nat (-e)))"
+  "real_of_float (Float m e) = (if e \<ge> 0 then real_of_int m * 2 ^ nat e else m / 2 ^ (nat (-e)))"
   by (simp add: powr_int)
 
 
@@ -618,10 +618,10 @@ lemmas int_of_reals = real_of_ints[symmetric]
 subsection \<open>Rounding Real Numbers\<close>
 
 definition round_down :: "int \<Rightarrow> real \<Rightarrow> real"
-  where "round_down prec x = \<lfloor>x * 2 powr prec\<rfloor> * 2 powr -prec"
+  where "round_down prec x = \<lfloor>x * 2 powr prec\<rfloor> * 2 powr - real_of_int prec"
 
 definition round_up :: "int \<Rightarrow> real \<Rightarrow> real"
-  where "round_up prec x = \<lceil>x * 2 powr prec\<rceil> * 2 powr -prec"
+  where "round_up prec x = \<lceil>x * 2 powr prec\<rceil> * 2 powr - real_of_int prec"
 
 lemma round_down_float[simp]: "round_down prec x \<in> float"
   unfolding round_down_def
@@ -643,7 +643,7 @@ lemma round_up_0[simp]: "round_up p 0 = 0"
 lemma round_down_0[simp]: "round_down p 0 = 0"
   unfolding round_down_def by simp
 
-lemma round_up_diff_round_down: "round_up prec x - round_down prec x \<le> 2 powr -prec"
+lemma round_up_diff_round_down: "round_up prec x - round_down prec x \<le> 2 powr - real_of_int prec"
 proof -
   have "round_up prec x - round_down prec x = (\<lceil>x * 2 powr prec\<rceil> - \<lfloor>x * 2 powr prec\<rfloor>) * 2 powr -prec"
     by (simp add: round_up_def round_down_def field_simps)
@@ -748,7 +748,7 @@ lemma compute_mod_twopow[code]:
 lift_definition float_up :: "int \<Rightarrow> float \<Rightarrow> float" is round_up by simp
 declare float_up.rep_eq[simp]
 
-lemma round_up_correct: "round_up e f - f \<in> {0..2 powr -e}"
+lemma round_up_correct: "round_up e f - f \<in> {0..2 powr - real_of_int e}"
   unfolding atLeastAtMost_iff
 proof
   have "round_up e f - f \<le> round_up e f - round_down e f"
@@ -759,13 +759,13 @@ proof
     by simp
 qed (simp add: algebra_simps round_up)
 
-lemma float_up_correct: "real_of_float (float_up e f) - real_of_float f \<in> {0..2 powr -e}"
+lemma float_up_correct: "real_of_float (float_up e f) - real_of_float f \<in> {0..2 powr - real_of_int e}"
   by transfer (rule round_up_correct)
 
 lift_definition float_down :: "int \<Rightarrow> float \<Rightarrow> float" is round_down by simp
 declare float_down.rep_eq[simp]
 
-lemma round_down_correct: "f - (round_down e f) \<in> {0..2 powr -e}"
+lemma round_down_correct: "f - (round_down e f) \<in> {0..2 powr - real_of_int e}"
   unfolding atLeastAtMost_iff
 proof
   have "f - round_down e f \<le> round_up e f - round_down e f"
@@ -776,7 +776,7 @@ proof
     by simp
 qed (simp add: algebra_simps round_down)
 
-lemma float_down_correct: "real_of_float f - real_of_float (float_down e f) \<in> {0..2 powr -e}"
+lemma float_down_correct: "real_of_float f - real_of_float (float_down e f) \<in> {0..2 powr - real_of_int e}"
   by transfer (rule round_down_correct)
 
 context
@@ -811,10 +811,10 @@ next
     by transfer (auto simp add: round_down_def field_simps powr_add powr_minus)
 qed
 
-lemma abs_round_down_le: "\<bar>f - (round_down e f)\<bar> \<le> 2 powr -e"
+lemma abs_round_down_le: "\<bar>f - (round_down e f)\<bar> \<le> 2 powr - real_of_int e"
   using round_down_correct[of f e] by simp
 
-lemma abs_round_up_le: "\<bar>f - (round_up e f)\<bar> \<le> 2 powr -e"
+lemma abs_round_up_le: "\<bar>f - (round_up e f)\<bar> \<le> 2 powr - real_of_int e"
   using round_up_correct[of e f] by simp
 
 lemma round_down_nonneg: "0 \<le> s \<Longrightarrow> 0 \<le> round_down p s"
@@ -1278,7 +1278,7 @@ lemma truncate_down_rat_precision:
   by (cases x; cases y) (auto simp: floor_log_divide_eq algebra_simps bitlen_alt_def)
 
 lift_definition lapprox_posrat :: "nat \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> float"
-  is "\<lambda>prec (x::nat) (y::nat). truncate_down prec (x / y)"
+  is "\<lambda>prec (x::nat) (xa::nat). truncate_down prec (x / xa)"
   by simp
 
 context
@@ -1288,8 +1288,8 @@ qualified lemma compute_lapprox_posrat[code]:
   "lapprox_posrat prec x y =
    (let
       l = rat_precision prec x y;
-      d = if 0 \<le> l then x * 2^nat l div y else x div 2^nat (- l) div y
-    in normfloat (Float d (- l)))"
+      x = if 0 \<le> l then x * 2^nat l div y else x div 2^nat (- l) div y
+    in normfloat (Float x (- l)))"
     unfolding div_mult_twopow_eq
     by transfer
       (simp add: round_down_def powr_int real_div_nat_eq_floor_of_divide field_simps Let_def
@@ -1298,7 +1298,7 @@ qualified lemma compute_lapprox_posrat[code]:
 end
 
 lift_definition rapprox_posrat :: "nat \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> float"
-  is "\<lambda>prec (x::nat) (y::nat). truncate_up prec (x / y)"
+  is "\<lambda>prec (x::nat) (xa::nat). truncate_up prec (x / xa)"
   by simp
 
 context
@@ -1310,7 +1310,7 @@ qualified lemma compute_rapprox_posrat[code]:
   shows "rapprox_posrat prec x y =
    (let
       l = l;
-      (r, s) = if 0 \<le> l then (x * 2^nat l, y) else (x, y * 2^nat(-l));
+      (r, s) = if 0 \<le> l then (int x * 2^nat l, int y) else (int x, int y * 2^nat(-l));
       d = r div s;
       m = r mod s
     in normfloat (Float (d + (if m = 0 \<or> y = 0 then 0 else 1)) (- l)))"
@@ -1376,7 +1376,7 @@ lemma rapprox_posrat_less1:
   by transfer (simp add: rat_precision_pos round_up_less1 truncate_up_rat_precision)
 
 lift_definition lapprox_rat :: "nat \<Rightarrow> int \<Rightarrow> int \<Rightarrow> float" is
-  "\<lambda>prec (x::int) (y::int). truncate_down prec (x / y)"
+  "\<lambda>prec (x::int) (xa::int). truncate_down prec (x / xa)"
   by simp
 
 context
@@ -1395,7 +1395,7 @@ qualified lemma compute_lapprox_rat[code]:
   by transfer (simp add: truncate_up_uminus_eq)
 
 lift_definition rapprox_rat :: "nat \<Rightarrow> int \<Rightarrow> int \<Rightarrow> float" is
-  "\<lambda>prec (x::int) (y::int). truncate_up prec (x / y)"
+  "\<lambda>prec (x::int) (xa::int). truncate_up prec (x / xa)"
   by simp
 
 lemma "rapprox_rat = rapprox_posrat"
@@ -1468,8 +1468,8 @@ lemma plus_down: "plus_down prec x y \<le> x + y"
   and plus_up: "x + y \<le> plus_up prec x y"
   by (auto simp: plus_down_def truncate_down plus_up_def truncate_up)
 
-lemma float_plus_down: "real_of_float (float_plus_down prec x y) \<le> x + y"
-  and float_plus_up: "x + y \<le> real_of_float (float_plus_up prec x y)"
+lemma float_plus_down: "real_of_float (float_plus_down prec x y) \<le> real_of_float x + real_of_float y"
+  and float_plus_up: "real_of_float x + real_of_float y \<le> real_of_float (float_plus_up prec x y)"
   by (transfer; rule plus_down plus_up)+
 
 lemmas plus_down_le = order_trans[OF plus_down]

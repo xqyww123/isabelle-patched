@@ -1566,7 +1566,7 @@ lemma join_eq_bind_pmf: "join_pmf M = bind_pmf M id"
 lemma pmf_join: "pmf (join_pmf N) i = (\<integral>M. pmf M i \<partial>measure_pmf N)"
   unfolding join_pmf_def pmf_bind ..
 
-lemma ennreal_pmf_join: "ennreal (pmf (join_pmf N) i) = (\<integral>\<^sup>+M. pmf M i \<partial>measure_pmf N)"
+lemma ennreal_pmf_join: "ennreal (pmf (join_pmf N) i) = (\<integral>\<^sup>+x. pmf x i \<partial>measure_pmf N)"
   unfolding join_pmf_def ennreal_pmf_bind ..
 
 lemma set_pmf_join_pmf[simp]: "set_pmf (join_pmf f) = (\<Union>p\<in>set_pmf f. set_pmf p)"
