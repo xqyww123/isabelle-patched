@@ -431,7 +431,7 @@ type first_use_data =
   table: typ list,  (*the types of the untyped variables (section 0) not yet handled*)
   not_taken: typ list,  (*those of the variables whose first-use types C0 did not take*)
   start: typ Vartab.table};  (*the substitution the pass starts from: the equations of the text
-    and the first-use types C0 took*)
+    and the first-use types C0 took; the guard's place is found from it too*)
 
 type state =
  {tye: typ Vartab.table,
@@ -574,12 +574,6 @@ fun equate (env: env) TU st =
 fun fresh_walk S (st: state) =
   (Type_Infer.mk_param (#idx st) S, map_tye_idx (apsnd (Integer.add 1)) st);
 
-(*a parameter the solver creates*)
-fun fresh (env: env) S (st: state) =
-  if #created st >= #limit env () then
-    clash 6 (K "Coercion inference stopped: the types needed here nest too deeply")
-  else fresh_walk S (map_created (Integer.add 1) st);
-
 
 (* what an inference hands out for the audit of R1 (draft 4.5) *)
 
@@ -605,14 +599,6 @@ val audit_tried = Deferred_Node.audit_tried;
 fun audit_state ctxt (st: state) =
   (audited ctxt (fn a => Unsynchronized.change (#states a) (cons st));
    Deferred_Node.audit_nodes ctxt (#nodes st));
-
-(*the parameter xi gets head h applied to fresh parameters of the sorts Ss*)
-fun assign_instance env xi h Ss st =
-  let val (Ts, st') = fold_map (fresh env) Ss st
-  in map_tye_idx (apfst (Vartab.update_new (xi, Type (h, Ts)))) st' end;
-
-fun assign_head env (TVar (xi, S)) h st = assign_instance env xi h (arity_sorts env h S) st
-  | assign_head _ _ _ _ = raise Fail "assign_head";
 
 val marker_prefix = "_coercion_point_";
 fun marker_name i = marker_prefix ^ string_of_int i;
@@ -787,13 +773,16 @@ fun at_places (env: env) (st: state) places f =
 (*f, whose clash gets the application at the marker m of st*)
 fun at_marker env st m = at_places env st (fn () => marker_places (#tye st) st [m]);
 
-(*the guard (6): the first insertion point or obligation, in the order of the markers, at which
-  the types of the batch, taken as equal, fail the occurs check, with the types reached there; st:
-  the generated state, whose substitution holds the equations of the text*)
+(*the text of the guard (6) met at st, with the first insertion point or obligation, in the order of
+  the markers, at which the types of the places (those of the other errors), taken as equal from
+  the substitution the first-use pass starts from (7.3), fail the occurs check, with the types
+  reached there*)
 fun guard_text (env: env) (st: state) =
   let
-    val ts = working_batch st (#batch (the (#first_use st)));
-    val points = fold (fold_points (fn ((m, S, T), _, _) => cons (m, (S, T))) []) ts [];
+    val {batch, start, ...} = the (#first_use st);
+    val bts = place_terms st batch;
+    val points =
+      fold (fn (bs, t) => fold_points (fn ((m, S, T), _, _) => cons (m, (S, T))) bs t) bts [];
     fun try_point _ (SOME found, tye_idx) = (SOME found, tye_idx)
       | try_point (m, TU) (NONE, tye_idx) =
           (NONE, Type_Infer_Context.unify (#ctxt env) (K true) TU tye_idx)
@@ -801,13 +790,26 @@ fun guard_text (env: env) (st: state) =
               (if msg () = Type_Infer_Context.occurs_check_message
                then SOME (m, #1 tye_idx) else NONE, tye_idx);
     val (found, _) =
-      fold try_point (sort (int_ord o apply2 #1) points) (NONE, (#tye st, #idx st));
+      fold try_point (sort_distinct (int_ord o apply2 #1) points) (NONE, (start, #idx st));
   in
-    (case found of
-      SOME (m, tye) =>
-        places_text true (#ctxt env) tye (the_list (find_place tye m (map (pair []) ts)))
-    | NONE => "")
+    "Coercion inference stopped: the types needed here nest too deeply" ^
+      (case found of
+        SOME (m, tye) => places_text true (#ctxt env) tye (the_list (find_place tye m bts))
+      | NONE => "")
   end;
+
+(*a parameter the solver creates*)
+fun fresh (env: env) S (st: state) =
+  if #created st >= #limit env () then clash 6 (fn () => guard_text env st)
+  else fresh_walk S (map_created (Integer.add 1) st);
+
+(*the parameter xi gets head h applied to fresh parameters of the sorts Ss*)
+fun assign_instance env xi h Ss st =
+  let val (Ts, st') = fold_map (fresh env) Ss st
+  in map_tye_idx (apfst (Vartab.update_new (xi, Type (h, Ts)))) st' end;
+
+fun assign_head env (TVar (xi, S)) h st = assign_instance env xi h (arity_sorts env h S) st
+  | assign_head _ _ _ _ = raise Fail "assign_head";
 
 fun no_coercion (env: env) tye (L, R) () =
   "No coercion from " ^ typ_string env tye L ^ " to " ^ typ_string env tye R;
@@ -4463,7 +4465,10 @@ fun examine_nodes (env: env) (ops: 'st node_ops) ids st =
       fun fits i t =
         (count (#trials (#counts env)) 1;
          is_some (in_trial env (forced_after (#forced ops) (#decide ops i t))
-           (#without_first_use ops st)));
+           (#without_first_use ops st))
+         handle CLASH (6, _) =>
+           (*the trial has no first-use data: the place as the decision gives it on st*)
+           clash 6 (fn () => guard_text env (#core ops (#decide ops i t st))));
       val (answers, tables_idx) =
         fold_map (fn i =>
             Deferred_Node.examine_node (#node_env env) (write_markers NONE) tye nodes (fits i) i
@@ -5024,10 +5029,7 @@ fun infer_prepared report out ctxt expected tables (idx, ts) =
             | "auto" => solve_auto st2
             | _ => solve_by env (nodes_of reference_nodes) (K ()) st2)
             |> with_nodes ? tap (last_check env ts')
-            handle CLASH (code, msg) =>
-              (counts NONE;
-               if code = 6 then clash code (fn () => msg () ^ guard_text env st2)
-               else clash code msg);
+            handle exn as CLASH _ => (counts NONE; Exn.reraise exn);
           val ts'' = insert_coercions env st3 ts';
           val _ = counts (SOME (#created st3));
           val _ =
