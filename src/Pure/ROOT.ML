@@ -114,6 +114,7 @@ subsection "Fundamental structures";
 ML_file "name.ML";
 ML_file "term.ML";
 ML_file "context.ML";
+ML_file "hooks.ML";
 ML_file "config.ML";
 ML_file "context_position.ML";
 ML_file "General/completion.ML";
@@ -241,6 +242,7 @@ ML_file "type_infer.ML";
 ML_file "Syntax/local_syntax.ML";
 ML_file "Isar/proof_context.ML";
 ML_file "type_infer_context.ML";
+ML_file "deferred_node.ML";
 ML_file "Syntax/syntax_phases.ML";
 ML_file "Isar/args.ML";
 
@@ -263,6 +265,7 @@ ML_file "search_visibility_export.ML";
 
 
 section "Bootstrap phase 3: towards theory Pure and final ML toplevel setup";
+ML_file "template_rules_export.ML";
 
 (*basic proof engine*)
 ML_file "par_tactical.ML";

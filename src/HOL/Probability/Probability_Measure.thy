@@ -433,7 +433,7 @@ qed
 lemma (in prob_space) prob_EX_countable:
   assumes sets: "\<And>i. i \<in> I \<Longrightarrow> {x\<in>space M. P i x} \<in> sets M" and I: "countable I"
   assumes disj: "AE x in M. \<forall>i\<in>I. \<forall>j\<in>I. P i x \<longrightarrow> P j x \<longrightarrow> i = j"
-  shows "\<P>(x in M. \<exists>i\<in>I. P i x) = (\<integral>\<^sup>+i. \<P>(x in M. P i x) \<partial>count_space I)"
+  shows "\<P>(x in M. \<exists>i\<in>I. P i x) = (\<integral>\<^sup>+x. \<P>(xa in M. P x xa) \<partial>count_space I)"
 proof -
   let ?N= "\<lambda>x. \<exists>!i\<in>I. P i x"
   have "ennreal (\<P>(x in M. \<exists>i\<in>I. P i x)) = \<P>(x in M. (\<exists>i\<in>I. P i x \<and> ?N x))"
@@ -448,7 +448,7 @@ proof -
     by (rule emeasure_UN_countable)
        (auto intro!: sets.sets_Collect_countable_Ex' sets.sets_Collect_conj sets.sets_Collect_countable_Ex1' I sets
              simp: disjoint_family_on_def)
-  also have "\<dots> = (\<integral>\<^sup>+i. \<P>(x in M. P i x) \<partial>count_space I)"
+  also have "\<dots> = (\<integral>\<^sup>+x. \<P>(xa in M. P x xa) \<partial>count_space I)"
     unfolding emeasure_eq_measure using disj
     by (intro nn_integral_cong ennreal_inj[THEN iffD2] prob_eq_AE)
        (auto intro!: sets.sets_Collect_countable_Ex' sets.sets_Collect_conj sets.sets_Collect_countable_Ex1' I sets measure_nonneg)+
