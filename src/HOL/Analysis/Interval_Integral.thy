@@ -730,7 +730,7 @@ theorem interval_integral_FTC2:
   and contf: "continuous_on {a..b} f"
   fixes x :: real
   assumes "a \<le> x" and "x \<le> b"
-  shows "((\<lambda>u. LBINT y=c..u. f y) has_vector_derivative (f x)) (at x within {a..b})"
+  shows "((\<lambda>x. LBINT y=c..x. f y) has_vector_derivative (f x)) (at x within {a..b})"
 proof -
   let ?F = "(\<lambda>u. LBINT y=a..u. f y)"
   have intf: "set_integrable lborel {a..b} f"
@@ -881,12 +881,12 @@ proof -
   qed
   have "A \<le> B" and un: "einterval A B = (\<Union>i. {g(l i)<..<g(u i)})"
   proof -
-    have A2: "(\<lambda>i. g (l i)) \<longlonglongrightarrow> A"
+    have A2: "(\<lambda>x. g (l x)) \<longlonglongrightarrow> A"
       using A apply (auto simp: einterval_def tendsto_at_iff_sequentially comp_def)
       by (drule_tac x = "\<lambda>i. ereal (l i)" in spec, auto)
     hence A3: "\<And>i. g (l i) \<ge> A"
       by (intro decseq_ge, auto simp: decseq_def)
-    have B2: "(\<lambda>i. g (u i)) \<longlonglongrightarrow> B"
+    have B2: "(\<lambda>x. g (u x)) \<longlonglongrightarrow> B"
       using B apply (auto simp: einterval_def tendsto_at_iff_sequentially comp_def)
       by (drule_tac x = "\<lambda>i. ereal (u i)" in spec, auto)
     hence B3: "\<And>i. g (u i) \<le> B"
@@ -984,11 +984,11 @@ proof -
   qed
   have "A \<le> B" and un: "einterval A B = (\<Union>i. {g(l i)<..<g(u i)})"
   proof -
-    have A2: "(\<lambda>i. g (l i)) \<longlonglongrightarrow> A"
+    have A2: "(\<lambda>x. g (l x)) \<longlonglongrightarrow> A"
       using A by (force simp: einterval_def tendsto_at_iff_sequentially comp_def elim!: allE[where x = "\<lambda>i. ereal (l i)"])
     hence A3: "\<And>i. g (l i) \<ge> A"
       by (intro decseq_ge, auto simp: decseq_def)
-    have B2: "(\<lambda>i. g (u i)) \<longlonglongrightarrow> B"
+    have B2: "(\<lambda>x. g (u x)) \<longlonglongrightarrow> B"
       using B by (force simp: einterval_def tendsto_at_iff_sequentially comp_def elim!: allE[where x = "\<lambda>i. ereal (u i)"])
     hence B3: "\<And>i. g (u i) \<le> B"
       by (intro incseq_le, auto simp: incseq_def)

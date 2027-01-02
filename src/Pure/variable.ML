@@ -24,6 +24,7 @@ sig
   val declare_typ: typ -> Proof.context -> Proof.context
   val declare_prf: Proofterm.proof -> Proof.context -> Proof.context
   val declare_thm: thm -> Proof.context -> Proof.context
+  val bind_abbrev: indexname * term -> Proof.context -> Proof.context
   val bind_term: indexname * term -> Proof.context -> Proof.context
   val unbind_term: indexname -> Proof.context -> Proof.context
   val maybe_bind_term: indexname * term option -> Proof.context -> Proof.context
@@ -243,19 +244,21 @@ fun constrain_tvar (xi, raw_S) =
   let val S = #2 (Term_Position.decode_positionS raw_S)
   in if S = dummyS then Vartab.delete_safe xi else Vartab.update (xi, S) end;
 
-fun declare_constraints t = map_constraints (fn (types, sorts) =>
+fun gen_constraints tfree tvar t = map_constraints (fn (types, sorts) =>
   let
     val types' = fold_aterms
       (fn Free (x, T) => Vartab.update ((x, ~1), T)
         | Var v => Vartab.update v
         | _ => I) t types;
     val sorts' = (fold_types o fold_atyps)
-      (fn TFree (x, S) => constrain_tvar ((x, ~1), S)
-        | TVar v => constrain_tvar v
+      (fn TFree (x, S) => tfree ((x, ~1), S)
+        | TVar v => tvar v
         | _ => I) t sorts;
   in (types', sorts') end)
   #> declare_type_occsT t
   #> declare_type_names t;
+
+val declare_constraints = gen_constraints constrain_tvar constrain_tvar;
 
 
 (* common declarations *)
@@ -280,11 +283,23 @@ val declare_thm = Thm.fold_terms {hyps = true} declare_internal;
 
 (** term bindings **)
 
-fun bind_term ((x, i), t) =
+fun gen_bind declare (xi, t) =
   let
     val u = Term.close_schematic_term t;
     val U = Term.fastype_of u;
-  in declare_term u #> map_binds (Vartab.update ((x, i), (U, u))) end;
+  in declare u #> map_binds (Vartab.update (xi, (U, u))) end;
+
+(* Keep private schemes and proof-only frees out of theorem export. Declare only the types of
+   free variables; the sorts that the context gives to them take precedence. *)
+fun declare_abbrev t =
+  declare_maxidx (Term.maxidx_of_term t) #>
+  fold_aterms (fn x as Free _ => declare_names x #> gen_constraints Vartab.default (K I) x
+    | _ => I) t;
+
+fun bind_abbrev (b as (xi, _)) =
+  gen_bind declare_abbrev b #>
+  map_constraints (apfst (Vartab.delete_safe xi));
+val bind_term = gen_bind declare_term;
 
 val unbind_term = map_binds o Vartab.delete_safe;
 

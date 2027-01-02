@@ -2136,7 +2136,7 @@ qed auto
 
 subsection \<open>Extended reals and nats\<close>
 
-lemma summable_on_ennreal[simp]: \<open>(f::_ \<Rightarrow> ennreal) summable_on S\<close> and summable_on_enat[simp]: \<open>(f::_ \<Rightarrow> enat) summable_on S\<close>
+lemma summable_on_ennreal[simp]: \<open>(\<lambda>x. ennreal_of_enat (f x)) summable_on S\<close> and summable_on_enat[simp]: \<open>(f::_ \<Rightarrow> enat) summable_on S\<close>
   by (simp_all add: nonneg_summable_on_complete)
 
 lemma has_sum_superconst_infinite_ennreal:

@@ -717,7 +717,7 @@ theorem (in function_ring_on) Stone_Weierstrass:
   assumes f: "continuous_on S f"
   shows "\<exists>F\<in>UNIV \<rightarrow> R. LIM n sequentially. F n :> uniformly_on S f"
 proof -
-  define h where "h \<equiv> \<lambda>n::nat. SOME g. g \<in> R \<and> (\<forall>x\<in>S. \<bar>f x - g x\<bar> < 1 / (1 + n))"
+  define h where "h \<equiv> \<lambda>x::nat. SOME g. g \<in> R \<and> (\<forall>xa\<in>S. \<bar>f xa - g xa\<bar> < 1 / (1 + real x))"
   show ?thesis
   proof
     { fix e::real

@@ -21,6 +21,7 @@ sig
   val includes: Bundle.xname list parser
   val opening: Bundle.xname list parser
   val locale_fixes: (binding * string option * mixfix) list parser
+  val abbrevs: (indexname * string) list parser
   val locale_insts: (string option list * (Attrib.binding * string) list) parser
   val class_expression: string list parser
   val locale_prefix: (string * bool) parser
@@ -107,10 +108,15 @@ val locale_insts =
     (Parse.$$$ "[" |-- Parse.!!! (Scan.repeat1 (Parse.maybe Parse.term) --| Parse.$$$ "]")) [] --
   Scan.optional (Parse.where_ |-- Parse.and_list1 (opt_thm_name ":" -- Parse.prop)) [];
 
+val abbrevs =
+  let val var = Parse.term_var >> (the o Lexicon.read_variable)
+  in Parse.and_list1 (var --| Parse.$$$ "=" -- Parse.term) end;
+
 local
 
 val loc_element =
   Parse.$$$ "fixes" |-- Parse.!!! locale_fixes >> Element.Fixes ||
+  Parse.$$$ "abbrevs" |-- Parse.!!! abbrevs >> Element.Abbrevs ||
   Parse.$$$ "constrains" |--
     Parse.!!! (Parse.and_list1 (Parse.name -- (Parse.$$$ "::" |-- Parse.typ)))
     >> Element.Constrains ||
@@ -137,8 +143,8 @@ val locale_prefix =
     ("", false);
 
 val locale_keyword =
-  Parse.$$$ "fixes" || Parse.$$$ "constrains" || Parse.$$$ "assumes" ||
-  Parse.$$$ "defines" || Parse.$$$ "notes";
+  Parse.$$$ "fixes" || Parse.$$$ "abbrevs" || Parse.$$$ "constrains" ||
+  Parse.$$$ "assumes" || Parse.$$$ "defines" || Parse.$$$ "notes";
 
 val locale_keyword' =
   Parse.$$$ "includes" || locale_keyword;

@@ -139,11 +139,11 @@ next
     qed
   qed
   also have "\<dots> = ennreal (unit_ball_vol (real (card A))) *
-                    (\<integral>\<^sup>+ (y::real). indicator {-r..r} y * (sqrt (r ^ 2 - y ^ 2)) ^ card A \<partial>lborel)"
+                    (\<integral>\<^sup>+ (x::real). indicator {-r..r} x * (sqrt (r ^ 2 - x ^ 2)) ^ card A \<partial>lborel)"
     by (subst nn_integral_cmult [symmetric])
        (auto simp: mult_ac ennreal_mult' [symmetric] indicator_def intro!: nn_integral_cong)
-  also have "(\<integral>\<^sup>+ (y::real). indicator {-r..r} y * (sqrt (r ^ 2 - y ^ 2)) ^ card A \<partial>lborel) =
-               (\<integral>\<^sup>+ (y::real). r ^ card A * indicator {-1..1} y * (sqrt (1 - y ^ 2)) ^ card A
+  also have "(\<integral>\<^sup>+ (x::real). indicator {-r..r} x * (sqrt (r ^ 2 - x ^ 2)) ^ card A \<partial>lborel) =
+               (\<integral>\<^sup>+ (x::real). r ^ card A * indicator {-1..1} x * (sqrt (1 - x ^ 2)) ^ card A
                \<partial>(distr lborel borel ((*) (1/r))))" using \<open>r > 0\<close>
     by (subst nn_integral_distr)
        (auto simp: indicator_def field_simps real_sqrt_divide intro!: nn_integral_cong)

@@ -528,7 +528,7 @@ lemma T_merge_bound:
   defines "n\<^sub>1 \<equiv> size (mset_forest ts\<^sub>1)"
   defines "n\<^sub>2 \<equiv> size (mset_forest ts\<^sub>2)"
   assumes "invar ts\<^sub>1" "invar ts\<^sub>2"
-  shows "T_merge ts\<^sub>1 ts\<^sub>2 \<le> 4*log 2 (n\<^sub>1 + n\<^sub>2 + 1) + 1"
+  shows "T_merge ts\<^sub>1 ts\<^sub>2 \<le> 4*log 2 (real n\<^sub>1 + real n\<^sub>2 + 1) + 1"
 proof -
   note n_defs = assms(1,2)
 
@@ -592,7 +592,7 @@ lemma T_del_min_bound:
   fixes ts
   defines "n \<equiv> size (mset_forest ts)"
   assumes "invar ts" and "ts\<noteq>[]"
-  shows "T_del_min ts \<le> 6 * log 2 (n+1) + 2"
+  shows "T_del_min ts \<le> 6 * log 2 (real n+1) + 2"
 proof -
   obtain r x ts\<^sub>1 ts\<^sub>2 where GM: "get_min_rest ts = (Node r x ts\<^sub>1, ts\<^sub>2)"
     by (metis surj_pair tree.exhaust_sel)
