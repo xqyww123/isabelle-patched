@@ -28,6 +28,7 @@ sig
   val get_prefix: prtabs -> Symtab.key -> string option
   val get_binder: prtabs -> Symtab.key -> string option
   val get_infix: prtabs -> string -> {assoc: assoc, delim: string, pri: int} option
+  val get_format: prtab list -> string -> int -> string option list option
   val empty_prtabs: prtabs
   val update_prtabs: string -> Syntax_Ext.xprod list -> prtabs -> prtabs
   val remove_prtabs: string -> Syntax_Ext.xprod list -> prtabs -> prtabs
@@ -89,6 +90,12 @@ fun print_mode_tabs prtabs = mode_tabs prtabs (print_mode_value ());
 
 fun lookup_default prtabs = lookup_prtab (mode_tab prtabs "");
 
+(*the entry that an application of c to nargs arguments is printed by: the first one that fits*)
+fun find_entry {type_mode} prtabs c nargs =
+  prtabs |> get_first (fn prtab =>
+    lookup_prtab prtab c |> find_first (fn (_, n, _) =>
+      nargs = n orelse nargs > n andalso not type_mode));
+
 
 (* approximative syntax *)
 
@@ -135,6 +142,12 @@ fun get_infix prtabs c =
       else if p1 = p andalso p2 = p + 1 then SOME {assoc = Left_Assoc, delim = d, pri = p}
       else if p1 = p + 1 andalso p2 = p then SOME {assoc = Right_Assoc, delim = d, pri = p}
       else NONE);
+
+(*for terms: SOME for a delimiter, NONE for an argument; without layout*)
+fun get_format prtabs c nargs =
+  find_entry {type_mode = false} prtabs c nargs
+  |> Option.map (fn (symbs, _, _) =>
+      clean symbs |> map (fn String (_, d) => SOME d | _ => NONE));
 
 end;
 
@@ -267,12 +280,8 @@ fun pretty {type_mode, curried} ctxt prtabs (ops: pretty_ops) =
           let
             val cc = the_default c constraint;
             val nargs = length args;
-            val entry =
-              prtabs |> get_first (fn prtab =>
-                lookup_prtab prtab a |> find_first (fn (_, n, _) =>
-                  nargs = n orelse nargs > n andalso not type_mode));
           in
-            (case entry of
+            (case find_entry {type_mode = type_mode} prtabs a nargs of
               NONE =>
                 if nargs = 0 then
                   (case Option.mapPartial constrain_trans constraint of

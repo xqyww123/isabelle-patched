@@ -99,11 +99,14 @@ sig
     Proof.context -> Ast.ast list -> Ast.ast  (*exception Match*)
   val prtabs: syntax -> Printer.prtabs
   val print_mode_tabs: syntax -> Printer.prtab list
+  val print_format: syntax -> string -> int -> string option list option
   type mode
   val mode_default: mode
   val mode_input: mode
   val empty_syntax: syntax
-  val remove_xprods: (Syntax_Ext.xprod -> bool) -> syntax -> Syntax_Ext.xprod list * syntax
+  val get_xprods: (Syntax_Ext.xprod -> bool) -> syntax -> Syntax_Ext.xprod list
+  val remove_xprods: {keep_formats: Syntax_Ext.xprod -> bool} -> (Syntax_Ext.xprod -> bool) ->
+    syntax -> Syntax_Ext.xprod list * syntax
   val merge_syntax: syntax * syntax -> syntax
   val print_gram: syntax -> unit
   val print_trans: syntax -> unit
@@ -553,6 +556,11 @@ fun print_ast_translation (Syntax ({print_ast_trtab, ...}, _)) = apply_ast_tr' p
 fun prtabs (Syntax ({prtabs, ...}, _)) = prtabs;
 val print_mode_tabs = Printer.print_mode_tabs o prtabs;
 
+(*the format by which the printer writes an application of c (Lexicon.mark_const for a logical
+  constant) to a number of arguments in the current print modes, where no translation applies:
+  its delimiters, and NONE for each argument*)
+val print_format = Printer.get_format o print_mode_tabs;
+
 type mode = string * bool;
 val mode_default = ("", true);
 val mode_input = (Print_Mode.input, true);
@@ -664,15 +672,20 @@ fun remove_syntax (mode, inout) syn_ext (Syntax (tabs, _)) =
   end;
 
 
-(* remove_xprods *)
+(* get_xprods, remove_xprods *)
 
-(*the productions that satisfy pred, and the syntax without them: they leave the grammar and
-  the print tables of every print mode; translations stay*)
-fun remove_xprods pred (syn as Syntax (tabs, _)) =
+(*the productions of the grammar that satisfy pred, latest first*)
+fun get_xprods pred (Syntax ({input, ...}, _)) = filter pred input;
+
+(*the productions that satisfy pred, and the syntax without them: they leave the grammar and,
+  except for those that satisfy keep_formats, the print tables of every print mode; translations
+  stay*)
+fun remove_xprods {keep_formats} pred (syn as Syntax (tabs, _)) =
   let
     val {input, keywords = _, gram = _, consts, prmodes, parse_ast_trtab, parse_ruletab,
       parse_trtab, print_trtab, print_ruletab, print_ast_trtab, prtabs} = tabs;
     val (xprods, input') = List.partition pred input;
+    val xprods' = filter_out keep_formats xprods;
   in
     if null xprods then ([], syn)
     else
@@ -690,7 +703,7 @@ fun remove_xprods pred (syn as Syntax (tabs, _)) =
           print_trtab = print_trtab,
           print_ruletab = print_ruletab,
           print_ast_trtab = print_ast_trtab,
-          prtabs = fold (fn mode => Printer.remove_prtabs mode xprods) prmodes prtabs}, stamp ()))
+          prtabs = fold (fn mode => Printer.remove_prtabs mode xprods') prmodes prtabs}, stamp ()))
   end;
 
 

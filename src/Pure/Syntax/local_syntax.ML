@@ -10,6 +10,9 @@ sig
   type T
   val syntax_of: T -> Syntax.syntax
   val init: theory -> T
+  structure Const_Declarations: HOOKS
+    where type arg = theory * bool
+    and type state = (Syntax.mode * (string * typ * mixfix) list) list
   val rebuild: Proof.context -> T -> T
   datatype kind = Type | Const | Fixed
   val add_syntax: Proof.context -> (kind * (string * typ * mixfix)) list ->
@@ -53,6 +56,30 @@ fun is_consistent ctxt (Syntax {thy_syntax, ...}) =
 fun syntax_of (Syntax {local_syntax, ...}) = local_syntax;
 
 
+(* declarations of logical constants *)
+
+(*Sees the stored declarations of logical constants that add productions to the grammar of a
+  context (true) or remove them (false), with the theory of the context, whenever that grammar is
+  built: the state is the declarations left to Isabelle, in groups with their modes, applied in
+  this order.  A handler may take declarations out or pass them on with another mode; where the
+  flag of the mode is false, they affect printing only.*)
+structure Const_Declarations = Hooks
+(
+  type arg = theory * bool
+  type state = (Syntax.mode * (string * typ * mixfix) list) list
+);
+
+(*neighbours of the same mode make one group again: each group is one update of the grammar*)
+fun const_declarations thy add mode decls =
+  map (fn decl as (c, _, _) => (Lexicon.is_const c, decl)) decls
+  |> AList.coalesce (op =)
+  |> maps (fn (logical, decls') =>
+      [(mode, decls')]
+      |> logical ? Const_Declarations.invoke (Context.Theory thy) (thy, add))
+  |> AList.coalesce (op =)
+  |> map (apsnd flat);
+
+
 (* build syntax *)
 
 fun build_syntax ctxt mode mixfixes consts translations =
@@ -62,7 +89,8 @@ fun build_syntax ctxt mode mixfixes consts translations =
     fun update_gram ({is_type = true, add, mode}, decls) =
           Syntax.update_type_gram ctxt add mode decls
       | update_gram ({is_type = false, add, mode}, decls) =
-          Syntax.update_const_gram ctxt add (Sign.logical_types thy) mode decls;
+          const_declarations thy add mode decls
+          |> fold (uncurry (Syntax.update_const_gram ctxt add (Sign.logical_types thy)));
 
     val local_syntax = thy_syntax
       |> fold update_gram (AList.coalesce (op =) (rev (map snd mixfixes)))

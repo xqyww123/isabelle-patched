@@ -844,9 +844,10 @@ fun unparse_t t_to_ast pretty_flags language_markup ctxt0 t =
     val pretty_entity_cache =
       Symtab.apply_unsynchronized_cache (fn a =>
         let
-          val m1 = if Syntax.is_const syn a then [Markup.bad ()] else [];
-          val m2 = markup_entity ctxt a;
-        in Pretty.marks_str (m1 @ m2, Proof_Context.extern_entity ctxt a) end);
+          val c = perhaps (try Lexicon.unmark_extern) a;
+          val m1 = if Syntax.is_const syn c then [Markup.bad ()] else [];
+          val m2 = markup_entity ctxt c;
+        in Pretty.marks_str (m1 @ m2, Proof_Context.extern_entity ctxt c) end);
 
     val cache1 = Unsynchronized.ref (Ast.Table.empty: Markup.output Pretty.block Ast.Table.table);
     val cache2 = Unsynchronized.ref (Ast.Table.empty: Markup.output Pretty.block Ast.Table.table);

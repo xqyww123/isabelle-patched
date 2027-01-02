@@ -74,6 +74,7 @@ sig
     case_fixed: string -> 'a,
     case_default: string -> 'a} -> string -> 'a
   val is_marked_entity: string -> bool
+  val mark_extern: string -> string val unmark_extern: string -> string
   val dummy_type: term
   val fun_type: term
 end;
@@ -513,6 +514,10 @@ fun unmark_entity {case_class, case_type, case_const, case_fixed, case_default} 
 
 fun is_marked_entity s =
   is_class s orelse is_type s orelse is_const s orelse is_fixed s;
+
+(*a marked class, type or constant that prints by its external name, whatever mixfix syntax it has:
+  its formats, print translations and print rules do not apply to the name marked so*)
+val (mark_extern, unmark_extern, _) = marker "\<^extern>";
 
 val dummy_type = Syntax.const (mark_type "dummy");
 val fun_type = Syntax.const (mark_type "fun");
