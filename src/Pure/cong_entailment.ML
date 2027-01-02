@@ -131,6 +131,9 @@ sig
   val same_shape: term -> term -> bool
     (*false: the relations differ whatever their parameters are, and so do
       their normal forms*)
+  val same_rules: Proof.context * Proof.context -> bool
+    (*true: the same relations are registered and the same rules declared, so
+      every question has the same answer; compared by pointer*)
   val trace: bool Config.T
     (*"cong_entailment_trace": stores, silent refusals; for a question to
       entailed the lookup at S, what each walk takes, arrivals, the stop, the
@@ -600,6 +603,10 @@ structure Data = Generic_Data
    {registry = Item_Net.merge (#registry data1, #registry data2),
     table = merge_tables (#table data1, #table data2)};
 );
+
+fun same_rules (ctxt1, ctxt2) =
+  pointer_eq
+    (Data.get (Context.Proof ctxt1), Data.get (Context.Proof ctxt2));
 
 fun map_table f context =
   let val {registry, table} = Data.get context
