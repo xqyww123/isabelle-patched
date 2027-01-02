@@ -49,6 +49,14 @@ sig
   val simproc_setup_cmd: (string, morphism -> proc, thm list) simproc_spec -> simproc
   val simproc_setup_command: (local_theory -> local_theory) parser
   val pretty_simpset: bool -> Proof.context -> Pretty.T
+  (*read_simp_pattern: a pattern for simps_matching etc.  = (the equality of the object logic) at
+    the top of the conclusion is read as \<equiv>, and A \<Longrightarrow> c, where c is no equation, as A \<Longrightarrow> c \<equiv> _.*)
+  val read_simp_pattern: Proof.context -> string -> term
+  (*the rules by such a pattern: the matching ones, then the others that unify; only the matching
+    ones; all that unify*)
+  val pretty_simps: Proof.context -> term -> Pretty.T
+  val pretty_simps_matching: Proof.context -> term -> Pretty.T
+  val pretty_simps_unifying: Proof.context -> term -> Pretty.T
   val set_mksimps: (Proof.context -> thm -> thm list) -> Proof.context -> Proof.context
   val rewrite: Proof.context -> conv
   val asm_rewrite: Proof.context -> conv
@@ -372,6 +380,75 @@ fun pretty_simpset verbose ctxt =
       Pretty.strs ("safe solvers:" :: map quote (#safe_solvers ss))]
     |> Pretty.chunks
   end;
+
+
+
+(** rules by a pattern **)
+
+(* read *)
+
+(*from the [atomize] rule for \<equiv>; Pure.eq if there is none*)
+fun object_eq ctxt T =
+  let val x = Free ("x", T)
+  in head_of (Object_Logic.atomize_term ctxt (Logic.mk_equals (x, x))) end;
+
+fun read_simp_pattern ctxt s =
+  let
+    val pat = Proof_Context.read_term_pattern ctxt s;
+    val (conds, concl) = Logic.strip_horn pat;
+    fun equation t = Logic.list_implies (conds, Logic.mk_equals t);
+    fun no_equation t =
+      if null conds then pat
+      else
+        #1 (Term.replace_dummy_patterns (equation (t, Term.dummy_pattern (fastype_of t)))
+          (maxidx_of_term pat + 1));
+  in
+    (case Object_Logic.drop_judgment ctxt concl of
+      Const ("Pure.eq", _) $ _ $ _ => pat
+    | t as eq $ l $ r =>
+        if eq aconv object_eq ctxt (fastype_of l) then equation (l, r) else no_equation t
+    | t => no_equation t)
+  end;
+
+
+(* print *)
+
+local
+
+fun pretty_rules ctxt option pat groups =
+  let
+    fun pretty_rule (name, thm) =
+      if Thm_Name.is_empty name then Thm.pretty_thm_item ctxt thm
+      else
+        Pretty.item [Proof_Context.pretty_thm_name ctxt name, Pretty.str ":", Pretty.brk 1,
+          Thm.pretty_thm ctxt thm];
+    val query =
+      Pretty.keyword1 "print_simpset" :: map (Pretty.enclose "(" ")" o single o Pretty.str) option @
+        [Pretty.quote (Syntax.pretty_term ctxt (Term.show_dummy_patterns pat))];
+  in
+    Pretty.chunks (Pretty.block (Pretty.breaks query) ::
+      map (fn (heading, rules) => Pretty.big_list heading (map pretty_rule rules)) groups)
+  end;
+
+val matching_rules = pair "simplification rules that match the pattern:";
+
+in
+
+fun pretty_simps ctxt pat =
+  let val (matching, others) = simps_unifying ctxt pat in
+    pretty_rules ctxt [] pat
+     [matching_rules matching,
+      ("other simplification rules that unify with the pattern:", others)]
+  end;
+
+fun pretty_simps_matching ctxt pat =
+  pretty_rules ctxt ["match"] pat [matching_rules (simps_matching ctxt pat)];
+
+fun pretty_simps_unifying ctxt pat =
+  pretty_rules ctxt ["unify"] pat
+    [("simplification rules that unify with the pattern:", op @ (simps_unifying ctxt pat))];
+
+end;
 
 
 
@@ -1726,12 +1803,20 @@ val simplified = conv_mode -- Attrib.thms >>
 end;
 
 
+(* rules by a pattern *)
+
+val del_pattern =
+  Scan.lift (Args.del -- Args.colon) |--
+    Scan.repeat1 (Scan.peek (Args.named_term o read_simp_pattern o Context.proof_of))
+  >> (fn pats => Thm.declaration_attribute (K (map_simpset (fold del_simps_matching pats))));
+
+
 (* setup attributes *)
 
 val cong_format = Scan.succeed (Thm.rule_attribute [] (Context.proof_of #> mk_cong));
 
 val _ = Theory.setup
- (Attrib.setup \<^binding>\<open>simp\<close> (Attrib.add_del simp_add simp_del)
+ (Attrib.setup \<^binding>\<open>simp\<close> (del_pattern || Attrib.add_del simp_add simp_del)
     "declaration of Simplifier rewrite rule" #>
   Attrib.setup \<^binding>\<open>cong\<close> cong_att
     "declaration of Simplifier congruence rule" #>
