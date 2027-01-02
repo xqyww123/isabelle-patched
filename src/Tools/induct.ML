@@ -324,12 +324,9 @@ val find_coinductP = find_rules (#2 o #3) I;
 
 end;
 
-(*the rules of the first chained fact that is neither a concept fact nor _*)
+(*the rules of the first chained fact that is for no concept premise*)
 fun rules_of_chained_facts find ctxt facts =
-  (case
-    find_first (fn fact =>
-      not (Rule_Cases.is_dummy_fact fact orelse Concept.is_concept_fact ctxt fact)) facts
-  of
+  (case find_first (not o Rule_Cases.for_concept_prem ctxt) facts of
     SOME fact => find ctxt (Thm.concl_of fact)
   | NONE => []);
 

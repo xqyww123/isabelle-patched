@@ -1228,11 +1228,20 @@ val _ =
     "print attributes of this theory"
     (Parse.opt_bang >> (fn b => Toplevel.keep (Attrib.print_attributes b o Toplevel.context_of)));
 
+val print_simps =
+  Scan.optional
+    (Parse.$$$ "(" |--
+      Parse.!!! ((Parse.reserved "match" >> K Simplifier.pretty_simps_matching ||
+        Parse.reserved "unify" >> K Simplifier.pretty_simps_unifying) --| Parse.$$$ ")"))
+    Simplifier.pretty_simps;
+
 val _ =
   Outer_Syntax.command \<^command_keyword>\<open>print_simpset\<close>
     "print context of Simplifier"
-    (Parse.opt_bang >> (fn b =>
-      Toplevel.keep (Pretty.writeln o Simplifier.pretty_simpset b o Toplevel.context_of)));
+    ((print_simps -- Parse.term >> (fn (pretty, s) => fn ctxt =>
+        pretty ctxt (Simplifier.read_simp_pattern ctxt s)) ||
+      Parse.opt_bang >> Simplifier.pretty_simpset)
+      >> (fn pretty => Toplevel.keep (Pretty.writeln o pretty o Toplevel.context_of)));
 
 val _ =
   Outer_Syntax.command \<^command_keyword>\<open>print_rules\<close> "print intro/elim rules"

@@ -24,10 +24,18 @@ counters of ctxt: it counts as they do, refuses nothing, and is never closed.
 
 A bounded run alone, "limited_alone N f ctxt" or "counting_alone N f ctxt",
 gives f a context with a new counter in place of the open counters of ctxt,
-meters included.  No other operation takes an open counter away (inherit only
-adds), so an event on a context derived from the one that a bounded run gave
-counts on the counter of that run, or on the counter of a bounded run alone
-inside it.
+meters included.
+
+A bounded run outside another one, "limited_outside from N f ctxt", gives f a
+context with a new counter in place of the counter of that one: the bounded
+run that gave its f the context from.  Every other open counter of ctxt stays,
+also one opened inside that run.
+
+Only these two kinds of bounded run take an open counter away (inherit only
+adds), each with a new counter in its place.  So an event on a context derived
+from the one that a bounded run gave counts, while these runs last, on the
+counter of that run, or on the counter of a bounded run inside it that is alone
+or outside another one.
 
 Simp_Steps is the instance for the steps of the simplifier.  A step is a
 change of the term that the simplifier has made: a rule instance applied,
@@ -47,10 +55,17 @@ Simp_Visits is the instance for the work of the simplifier.  Its events are
   (Raw_Simplifier.rewrite_cterm) begins; simp makes a call for a subgoal, for
   each subgoal that a looper makes, and for each attempt at a condition of a
   rewrite rule or a premise of a congruence rule;
-- the nodes by which a step or a beta step makes the term larger.
+- the nodes by which a step or a beta step makes the term larger;
+- two events for each simproc called (Raw_Simplifier.rewritec), whether it
+  gives a rule or not; a congruence procedure counts nothing itself.
 
 The nodes count since the parts of a term that are not visited, being in
-normal form or left alone by a congruence rule, cost time too.
+normal form or left alone by a congruence rule, cost time too.  The number
+for a simproc is measured: with two to four the count follows the time about
+equally well, and two needs the smallest bounds.  It is not the time of a
+simproc: nearly all calls of simprocs are those of two of HOL's record package,
+whose patterns match every term, so they mark the positions where no rule
+applies.
 
 A simplification without end makes visits without end.  So a bound ends every
 simplification, but for a single ML function that does not return (a simproc,
@@ -67,6 +82,8 @@ sig
   val counting_alone: int -> (Proof.context -> 'a) -> Proof.context ->
     'a Exn.result * int
   val limited_alone: int -> (Proof.context -> 'a) -> Proof.context -> 'a option
+  val limited_outside: Proof.context -> int -> (Proof.context -> 'a) ->
+    Proof.context -> 'a option
   val meter: Proof.context -> Proof.context * (unit -> int)
   val step: Proof.context -> unit
   val charge: int -> Proof.context -> unit
@@ -195,10 +212,20 @@ fun limited bound f ctxt =
 
 (*counting and limited with the new counter in place of the open counters of
   ctxt, meters included: f counts on it alone, and no counter of ctxt counts
-  what f does or ends it.  The only way to leave the open counters of a
-  context.*)
+  what f does or ends it.*)
 fun counting_alone bound f = counting bound f o Data.put [];
 fun limited_alone bound f = limited bound f o Data.put [];
+
+
+(* bounded runs outside another one *)
+
+(*limited with the new counter in place of one counter of ctxt: that of the
+  bounded run that gave its f the context from, the first counter of from.
+  That counter neither counts what f does nor ends it; every other open
+  counter of ctxt does, also one opened inside that run.  Where ctxt has no
+  such open counter, this is limited.*)
+fun limited_outside from bound f =
+  limited bound f o Data.map (remove (op =) (hd (Data.get from)));
 
 
 (* meters *)

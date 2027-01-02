@@ -77,6 +77,9 @@ sig
   val add_nonterminals: Proof.context -> binding list -> theory -> theory
   val add_nonterminals_global: binding list -> theory -> theory
   val add_type_abbrev: Proof.context -> binding * string list * typ -> theory -> theory
+  structure Syntax_Declarations: HOOKS
+    where type arg = Proof.context * bool
+    and type state = theory * (Syntax.mode * (string * typ * mixfix) list) list
   val syntax: Proof.context -> bool -> Syntax.mode -> (string * typ * mixfix) list ->
     theory -> theory
   val syntax_global: bool -> Syntax.mode -> (string * typ * mixfix) list -> theory -> theory
@@ -389,11 +392,26 @@ fun add_type_abbrev ctxt abbr thy = thy |> map_sign (fn (syn, tsig, consts) =>
 
 (* modify syntax *)
 
+(*Sees the declarations that add productions to the grammar of a theory (true) or remove them
+  (false), of constants and syntax constants alike: the state is the theory and the declarations
+  left to Isabelle, in groups with their modes, applied in this order.  A handler may change the
+  theory, take declarations out, or pass them on with another mode; where the flag of the mode is
+  false, they affect printing only.  It changes the grammar by map_syn: a call of syntax would run
+  all handlers again on that call.*)
+structure Syntax_Declarations = Hooks
+(
+  type arg = Proof.context * bool
+  type state = theory * (Syntax.mode * (string * typ * mixfix) list) list
+);
+
 fun syntax ctxt add mode args thy =
   let
     fun prep (c, T, mx) = (c, certify_typ_mode Type.mode_syntax thy T, mx)
       handle ERROR msg => cat_error msg ("in syntax declaration " ^ quote c);
-  in thy |> map_syn (Syntax.update_const_gram ctxt add (logical_types thy) mode (map prep args)) end;
+    val (thy', decls) =
+      Syntax_Declarations.invoke (Context.Theory thy) (ctxt, add) (thy, [(mode, map prep args)]);
+    val update = Syntax.update_const_gram ctxt add (logical_types thy');
+  in fold (map_syn o uncurry update) decls thy' end;
 
 fun syntax_global add mode args thy =
   let

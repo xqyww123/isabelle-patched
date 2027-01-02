@@ -49,6 +49,8 @@ sig
   val concept_default_consumes: Proof.context -> int -> thm -> thm
   val concept_get: Proof.context -> thm ->
     {cases: info, positions: int list, consumes: int, own_consumes: int}
+  val for_concept_prem: Proof.context -> thm -> bool
+  val concept_consume_facts: Proof.context -> int -> int list -> thm list -> thm list
   val concept_consume: Proof.context -> thm list -> thm list ->
     ('a * {consumes: int, positions: int list}) * thm ->
     (('a * {more_consumes: int, more_facts: thm list, moved: int}) * thm) Seq.seq
@@ -492,26 +494,46 @@ fun params xss =
 
 (** concept premises **)
 
-(*consume, then the concept premises no fact filled (filled with _, not given, beyond consumes)
-  moved behind the others; more_consumes counts the own premises; moved, how many moved*)
-fun concept_consume ctxt defs facts ((a, {consumes = k, positions = ps}), th) =
-  consume ctxt defs facts ((a, k), th)
-  |> Seq.map (fn ((a', (rest, facts')), th') =>
-    let
-      val used = take (k - rest) facts;
-      val m = length used;
-      (*the premises each filled position leaves: the fact's premises, one for _*)
-      val widths = map Thm.nprems_of used;
-      fun now p =
-        if p > m then SOME (Integer.sum widths + p - m)
-        else if is_dummy_fact (nth used (p - 1)) then SOME (Integer.sum (take (p - 1) widths) + 1)
-        else NONE;
-      val left = map_filter (fn p => Option.map (pair p) (now p)) ps;
-      val more = rest - length (filter (fn p => m < p andalso p <= k) ps);
-    in
-      ((a', {more_consumes = more, more_facts = facts', moved = length left}),
-        Concept.move_prems_last (map #2 left) th')
-    end);
+(*a chained fact for a concept premise: _, or one that concludes a concept fact*)
+fun for_concept_prem ctxt th =
+  is_dummy_fact th orelse Concept.is_concept_prop ctxt (Thm.prop_of th);
+
+(*the facts as they meet the first k premises of a rule with concept premises at ps: any other
+  fact passes over a concept premise, which is left as by _*)
+fun concept_consume_facts ctxt k ps facts =
+  let
+    fun meet p (facts as th :: ths) =
+          if p > k then facts
+          else if member (op =) ps p andalso not (for_concept_prem ctxt th)
+          then Drule.asm_rl :: meet (p + 1) facts
+          else th :: meet (p + 1) ths
+      | meet _ [] = [];
+  in if null ps then facts else meet 1 facts end;
+
+(*consume, then the concept premises no fact filled (filled with _, passed over, not given,
+  beyond consumes) moved behind the others; more_consumes counts the own premises; moved, how
+  many moved*)
+fun concept_consume ctxt defs given ((a, {consumes = k, positions = ps}), th) =
+  let val facts = concept_consume_facts ctxt k ps given in
+    consume ctxt defs facts ((a, k), th)
+    |> Seq.map (fn ((a', (rest, facts')), th') =>
+      let
+        val used = take (k - rest) facts;
+        val m = length used;
+        (*the premises each filled position leaves: the fact's premises, one for _*)
+        val widths = map Thm.nprems_of used;
+        fun now p =
+          if p > m then SOME (Integer.sum widths + p - m)
+          else if is_dummy_fact (nth used (p - 1))
+          then SOME (Integer.sum (take (p - 1) widths) + 1)
+          else NONE;
+        val left = map_filter (fn p => Option.map (pair p) (now p)) ps;
+        val more = rest - length (filter (fn p => m < p andalso p <= k) ps);
+      in
+        ((a', {more_consumes = more, more_facts = facts', moved = length left}),
+          Concept.move_prems_last (map #2 left) th')
+      end)
+  end;
 
 (*the concept premises behind the own premises that the rule consumes: those counted by its case
   tags; without them, for an elimination rule those in front of its first case, for any other

@@ -133,7 +133,7 @@ fun plain_infer ctxt ts idx =
 (*operation counts of one inference: for the trace and infer_counts; the others for T14 (a)*)
 type counts =
  {rounds: int Unsynchronized.ref,
-  trials: int Unsynchronized.ref,  (*fit trials: single ones and combined assignments*)
+  trials: int Unsynchronized.ref,  (*fit trials: single ones, combined assignments, those of fits*)
   region_visits: int Unsynchronized.ref,  (*parameters that condition 3 visits*)
   steps: int Unsynchronized.ref,  (*a constraint taken from the worklist*)
   index_updates: int Unsynchronized.ref,  (*an entry of the occurrence index added or removed*)
@@ -365,6 +365,10 @@ fun in_trial (env: env) f x =
     val result = Exn.result f x;
     val _ = count depth ~1;
   in Exn.release result end;
+
+(*f on st, then forced, the forced steps; a clash: NONE, but the guard (6) ends the inference*)
+fun forced_after forced f st =
+  SOME (forced (f st)) handle CLASH (code, msg) => if code = 6 then clash code msg else NONE;
 
 fun le_head ({closed, ...}: env) (a, b) = a = b orelse Graph.is_edge closed (a, b);
 (*a head and the heads above it (below it), in an order that extends the order of the heads
@@ -1364,12 +1368,9 @@ fun round (env: env) (ops: 'st ops) (chosen: chosen)
       let val (hs, fits) = candidates x
       in map (fn h => (h, once (fn () => fits h))) hs end;
 
-    fun assign_all values st' =
-      #forced ops (fold (fn (x, h) => #assign ops (param x) h) values st');
-    (*the guard (6) ends the inference; it is not "no fit"*)
+    fun assign values = fold (fn (x, h) => #assign ops (param x) h) values;
     fun attempt values =
-      (count trials 1; SOME (in_trial env (assign_all values) st))
-        handle CLASH (code, msg) => if code = 6 then clash code msg else NONE;
+      (count trials 1; in_trial env (forced_after (#forced ops) (assign values)) st);
     val choices = map (fn x => (x, tests x)) selected;
     val least = map (apsnd (extremal (fn (_, test) => test ()))) choices;
     val unique = forall (fn (_, hs) => length hs = 1) least;
@@ -1416,8 +1417,7 @@ fun round (env: env) (ops: 'st ops) (chosen: chosen)
                   val (inside, outside) = List.partition (Vartab.defined part o #1) rest;
                 in if is_some (attempt inside) then conflict outside else conflicting inside end;
         in
-          (count trials 1; in_trial env (assign_all values) st)
-            handle CLASH (code, msg) => if code = 6 then clash code msg else conflict values
+          (case attempt values of SOME st' => st' | NONE => conflict values)
         end)
     |> tap (fn _ => note_round env sel (fn () => #view ops st))
   end;
@@ -2365,10 +2365,6 @@ fun swept_first_use_heads (env: env) (sw: sweep) at (st: state) (TVar (x, S)) =
 (*the same, st swept for this test alone*)
 fun first_use_heads env at st X = swept_first_use_heads env (sweep env st) at st X;
 
-(*f on st, then the forced steps; a clash: NONE, but the guard (6) ends the inference*)
-fun forced_after (ops: 'st ops) f st =
-  SOME (#forced ops (f st)) handle CLASH (code, msg) => if code = 6 then clash code msg else NONE;
-
 (*step C: the first-use type F imposed on the type T of an entry from the outside in, on the trial
   tr at a fixpoint; at: the variance of the place, the top being covariant.  A head is tested by
   the bounds alone (conditions 1 to 3; where a typed term flows in, it must be the extremal head
@@ -2389,7 +2385,7 @@ fun impose (env: env) (ops: 'st ops) at (T, F) (tr, heads) =
                   (fn (g, ()) => passes g) (map (rpair ()) hs) = [h]);
         in
           if passes h andalso extremal_ok then
-            (case forced_after ops (#assign ops X h) tr1 of
+            (case forced_after (#forced ops) (#assign ops X h) tr1 of
               SOME tr2 => impose env ops at (T, F) (tr2, xi :: heads)
             | NONE => NONE)
           else NONE
@@ -2403,7 +2399,7 @@ fun impose (env: env) (ops: 'st ops) at (T, F) (tr, heads) =
       if T' = F' orelse Type_Infer.is_paramT F' then SOME (tr, heads)
       else if Type_Infer.is_paramT T' then
         (*F' a fixed type variable, as F4*)
-        Option.map (rpair heads) (forced_after ops (#unify ops (T', F')) tr)
+        Option.map (rpair heads) (forced_after (#forced ops) (#unify ops (T', F')) tr)
       else NONE);
 
 (*coercion_trace: C0 took the entries Ts of its table, each with its first-use type, or not, each
@@ -4382,7 +4378,9 @@ type 'st node_ops =
     its stamps, and the tables and the index after its calls of inst*)
   decide: int list -> term -> 'st -> 'st,
   refine: int list -> typ -> 'st -> 'st,
-  forced: 'st -> 'st};
+  forced: 'st -> 'st,
+  without_first_use: 'st -> 'st};  (*the copy a trial of fits starts from: a trial reads no
+    first-use data*)
 
 (*the stamps of an examination, and the tables and the index its calls of inst left*)
 fun stamp_nodes stamps tables_idx =
@@ -4391,7 +4389,8 @@ fun stamp_nodes stamps tables_idx =
 
 fun reference_node_ops (env: env) : state node_ops =
  {core = I, map_nodes = map_nodes, stamp = stamp_nodes, decide = fn i => #1 oo decide_node env i,
-  refine = fn i => #1 oo refine_node env i, forced = forced env};
+  refine = fn i => #1 oo refine_node env i, forced = forced env,
+  without_first_use = map_first_use (K NONE)};
 
 (*node i leaves the undecided nodes of the incremental state: decided, or dropped from a copy*)
 fun close_node (m: machine) i =
@@ -4441,7 +4440,9 @@ fun fast_node_ops (env: env) : fstate node_ops =
     on_core_with env m (fn core =>
       let val (core', olds) = refine_node env i U core
       in (core', #headT (node_entry core i) :: olds) end)),
-  forced = forced_fast env};
+  forced = forced_fast env,
+  without_first_use = fn fst =>
+    edit fst (fn m => #core m := map_first_use (K NONE) (! (#core m)))};
 
 (*Decide t applied to node i, for the audit too*)
 fun audited_decide (env: env) (ops: 'st node_ops) i t st =
@@ -4452,15 +4453,21 @@ fun audited_decide (env: env) (ops: 'st node_ops) i t st =
 
 (*the examination of the nodes ids at a fixpoint (11.4): each is stamped with its type and what inst
   read, and the Decide and Refine answers are applied together, each to a node that is still
-  undecided; true: one was applied*)
+  undecided; true: one was applied.  fits tries a decision on the fixpoint st, without its
+  first-use data*)
 fun examine_nodes (env: env) (ops: 'st node_ops) ids st =
   if null ids then (false, st)
   else
     let
       val {tye, nodes, tables, idx, ...} = #core ops st;
+      fun fits i t =
+        (count (#trials (#counts env)) 1;
+         is_some (in_trial env (forced_after (#forced ops) (#decide ops i t))
+           (#without_first_use ops st)));
       val (answers, tables_idx) =
         fold_map (fn i =>
-            Deferred_Node.examine_node (#node_env env) (write_markers NONE) tye nodes i #>> pair i)
+            Deferred_Node.examine_node (#node_env env) (write_markers NONE) tye nodes (fits i) i
+            #>> pair i)
           ids (tables, idx);
       val stamps =
         map (fn (i, (_, reads)) => (i, (norm_typ tye (#headT (#1 (the (Nodetab.lookup nodes i)))),
@@ -4788,15 +4795,16 @@ fun variable_types ctxt kinds ts =
   in fold add_types ts [] end;
 
 (*the parameters that state types expected of terms (7.3): those of the table of the preparation of
-  raw_ts, without those of the position constraints, which the trailing TYPE terms carry
-  (Syntax_Phases.check_terms)*)
+  raw_ts, without those of the position constraints: the arguments that are a parameter among the
+  trailing TYPE terms (Syntax_Phases.check_terms), of which an earlier check may have typed some*)
 fun expected_params ({params, ...}: tables) raw_ts =
   let
     fun position t =
-      (case try Logic.dest_type t of
-        SOME (TVar (xi, _)) => if Type_Infer.is_param xi then SOME xi else NONE
+      (case Logic.dest_type t of
+        TVar (xi, _) => if Type_Infer.is_param xi then SOME xi else NONE
       | _ => NONE);
-    val positions = Vartab.make_set (map the (take_prefix is_some (map position (rev raw_ts))));
+    val positions =
+      Vartab.make_set (map_filter position (take_suffix (can Logic.dest_type) raw_ts));
   in
     Vartab.fold (fn (xi, TVar (xi', _)) =>
         if Vartab.defined positions xi then I else Vartab.insert_set xi'
